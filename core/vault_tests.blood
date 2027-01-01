@@ -70,3 +70,65 @@ test "retarget reaches links in properties" {
     let text = retarget(ix.texts[1], ix.notes[1], ix.backlinks(0), "Top")
     assert text == "---\nparent: \"[[Top]]\"\n---\nand [[Top]]"
 }
+
+/// Files of the same names in several folders. What the links lead to was read from Obsidian 1.16.2.
+priv fn twins() -> Index {
+    let ix = Index.new()
+    for path in ["A/Readme.md", "B/Readme.md", "B/Deep/Note.md", "Note.md", "Projects/Über.md", "attachments/Foto 1.png", "AB/Deep/Long.md", "B/Deep/Long.md", "v1.2.md"] { let _ = ix.put(path, "", 1) }
+    ix
+}
+
+priv fn leads(ix: Index, target: str, r#from: str) -> str { if ix.resolve(target, r#from) is .Some(f) { ix.files[f].path.clone() } else { "-" } }
+
+test "links with dots count from the note's folder, and with a slash from the top" {
+    let ix = twins()
+    assert leads(ix, "../Readme", "B/Deep/Note.md") == "B/Readme.md" && leads(ix, "../../A/Readme.md", "B/Deep/Note.md") == "A/Readme.md"
+    assert leads(ix, "./Note", "B/Deep/Long.md") == "B/Deep/Note.md" && leads(ix, "./../Readme", "B/Deep/Long.md") == "B/Readme.md"
+    // Above the top is the top, and what isn't there is looked for by name.
+    assert leads(ix, "./Foto 1.png", "B/Readme.md") == "-" && leads(ix, "../Readme", "B/Readme.md") == "A/Readme.md"
+    assert leads(ix, "/Note", "B/Deep/Long.md") == "Note.md" && leads(ix, "/Readme", "A/Readme.md") == "-"
+}
+
+test "of several files with one name, a link leads to the one Obsidian picks" {
+    let ix = twins()
+    assert leads(ix, "Readme", "Note.md") == "A/Readme.md" && leads(ix, "Readme", "B/Deep/Note.md") == "A/Readme.md"
+    assert leads(ix, "Readme", "B/Readme.md") == "B/Readme.md"
+    // The exact path comes first, even from beside another.
+    assert leads(ix, "Note", "B/Deep/Long.md") == "Note.md" && leads(ix, "Long", "Note.md") == "B/Deep/Long.md"
+    assert leads(ix, "v1.2", "Note.md") == "v1.2.md" && leads(ix, "V1.2.MD", "Note.md") == "v1.2.md"
+}
+
+test "links pass over case and the way accents are stored" {
+    let ix = twins()
+    assert leads(ix, "über", "Note.md") == "Projects/Über.md" && leads(ix, "ÜBER", "Note.md") == "Projects/Über.md"
+    assert leads(ix, "U\u{308}ber", "Note.md") == "Projects/Über.md" && leads(ix, "foto 1.PNG", "Note.md") == "attachments/Foto 1.png"
+    let _ = ix.put("Cafe\u{301}.md", "", 1)
+    assert leads(ix, "Café", "Note.md") == "Cafe\u{301}.md" && leads(ix, "CAFÉ", "Note.md") == "Cafe\u{301}.md"
+    assert compose("e\u{323}\u{302} \u{1112}\u{1161}\u{11AB} か\u{3099}") == "ệ 한 が" && compose("plain x\u{301}") == "plain x\u{301}"
+    assert folded("İX") == "i\u{307}x"
+}
+
+test "link text follows the vault's link format" {
+    let ix = twins()
+    assert ix.link_text(4, "B/Readme.md") == "Über" && ix.link_text(0, "B/Readme.md") == "A/Readme"
+    assert ix.link_text(4, "B/Readme.md", .Absolute) == "Projects/Über" && ix.link_text(4, "B/Readme.md", .Relative) == "../Projects/Über"
+    assert ix.link_text(2, "B/Readme.md", .Relative) == "Deep/Note" && ix.link_text(5, "Note.md", .Relative) == "attachments/Foto 1.png"
+    // `[[Note]]` would lead to the one at the top.
+    assert ix.link_text(2, "B/Deep/Long.md", .Relative) == "./Note"
+}
+
+priv fn renamed(text: str, to: str) -> str {
+    let ix = Index.new()
+    let _ = ix.put("Old Name.md", "", 1)
+    let _ = ix.put("A.md", text.clone(), 1)
+    ix.link()
+    retarget(text, ix.notes[1], ix.backlinks(0), to)
+}
+
+test "a new address leaves the rest of a link as it was written" {
+    assert renamed("| [[Old Name\\|cell]] | ![[Old Name#H\\|x]] |", "New One") == "| [[New One\\|cell]] | ![[New One#H\\|x]] |"
+    assert renamed("[a](Old%20Name.md \"A title\") [b](<Old Name.md#H I> 'x') [c](Old%20Name.md#H%20I)", "New One") == "[a](New%20One.md \"A title\") [b](<New One.md#H I> 'x') [c](New%20One.md#H%20I)"
+    assert renamed("[Old Name](Old%20Name.md) [[Old Name|Old Name]]", "New One") == "[New One](New%20One.md) [[New One|Old Name]]"
+    assert renamed("[a](Old%20Name.md)", "50% (1)") == "[a](50%25%20(1).md)" && renamed("[a](Old%20Name.md)", "a (b") == "[a](a%20%28b.md)"
+    assert renamed("%% [[Old Name]] %% and^[see [[Old Name|it]]]", "N") == "%% [[N]] %% and^[see [[N|it]]]"
+}

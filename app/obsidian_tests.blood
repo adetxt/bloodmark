@@ -1,0 +1,136 @@
+/// A vault made in Obsidian, worked on here. Only what was edited may change, links must lead where
+/// they do in Obsidian, and its settings folder is never written to.
+namespace bloodmark.app
+
+const TARGET: str = "---\ntags:\n  - deep\n---\n# First\nUp [[Home]], [md](../../Home.md), [[Sibling]], ![](../../attachments/image.png)\n\n## Second Heading\nWords ^block-1\n"
+const HOME: str = "---\ntitle: \"Home: start\"\n# mine\nversion: \"1.10\" # kept\nzip: 01234\ndate: 2024-03-01\ntags: [b, 'a']   # flow\nrelated: \"[[Target Note]]\"\nsource: # nested\n  deep: {x: 1}\n---\n[[Target Note]] [[Target Note|alias]] [[Target Note#Second Heading]] [[target note#^block-1|b]]\n![[image.png|200]] ![[Target Note]] ![](attachments/image.png) [t](Projects/Deep/Target%20Note.md#Second%20Heading \"Title\")\n\n| [[Target Note\\|cell]] |\n`[[Target Note]]` [[#Lists]] [[über]]   \n\n## Lists\n*  odd\n"
+const WINDOWS: str = "---\r\na: 1\r\n---\r\n[[Target Note]]  \r\n\r\nend"
+
+priv fn obsidian(app: str) -> Vec<(str, str)> {
+    [
+        ("Home.md", HOME), ("Projects/Deep/Target Note.md", TARGET), ("Projects/Deep/Sibling.md", "See [[Target Note]]"), ("Projects/Über.md", "no end"), ("Windows.md", WINDOWS)
+        ("Messy.md", "\n\n*  odd   \n\t\n***\n\n\n"), ("attachments/image.png", "png"), ("日本語 ノート.md", "[[Über|ü]]\n"), (".obsidian/app.json", app.clone())
+        (".obsidian/workspace.json", "{\"main\": {}}"), (".obsidian/types.json", "{\"types\":{\"version\":\"text\"}}"), (".obsidian/plugins/x/data.json", "{ }\n")
+    ]
+}
+
+priv fn open_obsidian(app: str) -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in obsidian(app) { put("/v", f.0, f.1)? }
+    let s = State.new("/v")
+    s.config = read_config("/v")
+    let _ = scan(mut s)?
+    s
+}
+
+priv fn saves(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    s.flush_all()
+    for j in std.mem.take(mut s.jobs) { if j is .Save { path, text, base } { save(mut s, path, text, base)? } }
+}
+
+/// Checks that every file but `edited` is as it was, byte for byte.
+priv fn untouched(app: str, edited: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for f in obsidian(app) { if !edited.contains(f.0) { assert std.sys.Fs.read_text("/v/${f.0}")? == f.1 } }
+    assert std.sys.Fs.list("/v/.obsidian")?.len() == 4
+}
+
+const SHORT: str = "{\"attachmentFolderPath\": \"attachments\"}"
+
+test "looking at an Obsidian vault changes no file" {
+    provide { std.sys.MemFs } {
+        let s = open_obsidian(SHORT)?
+        for f in obsidian(SHORT) {
+            if !bloodmark.core.is_note_path(f.0) { continue }
+            update(mut s, .Open { path: f.0.clone(), tab: true })
+            for _ in 0..2 { update(mut s, .SourceMode); update(mut s, .ToggleMode) }
+        }
+        saves(mut s)?
+        untouched(SHORT, [])?
+    }
+}
+
+test "edits change only their own lines" {
+    provide { std.sys.MemFs } {
+        let s = open_obsidian(SHORT)?
+        write_prop(mut s, "Home.md", "version", ["1.20"], false)
+        saves(mut s)?
+        write_prop(mut s, "Home.md", "tags", ["b", "a", "new"], true)
+        saves(mut s)?
+        assert std.sys.Fs.read_text("/v/Home.md")? == HOME.replace("1.10", "1.20").replace("'a']", "'a', new]")
+        update(mut s, .Open { path: "Windows.md", tab: false })
+        update(mut s, .Edit { act: .Insert("one"), scroll: 0.0 })
+        update(mut s, .Edit { act: .Newline, scroll: 0.0 })
+        saves(mut s)?
+        assert std.sys.Fs.read_text("/v/Windows.md")? == WINDOWS.replace("---\r\n[[", "---\r\none\r\n[[")
+        untouched(SHORT, ["Home.md", "Windows.md"])?
+    }
+}
+
+test "renaming and moving update links as Obsidian does" {
+    provide { std.sys.MemFs } {
+        let s = open_obsidian(SHORT)?
+        let count = s.index.backlinks(s.index.find_path("Projects/Deep/Target Note.md") ?? 99).len()
+        rename(mut s, "Projects/Deep/Target Note.md", "Projects/Deep/Goal (1).md")?
+        let home = HOME.replace("Projects/Deep/Target%20Note.md", "Goal%20(1).md").replace("[[Target Note", "[[Goal (1)").replace("[[target note", "[[Goal (1)").replace("`[[Goal (1)]]`", "`[[Target Note]]`")
+        assert std.sys.Fs.read_text("/v/Home.md")? == home
+        assert std.sys.Fs.read_text("/v/Windows.md")? == WINDOWS.replace("Target Note", "Goal (1)")
+        rename(mut s, "Projects/Deep/Goal (1).md", "Goal (1).md")?
+        assert std.sys.Fs.read_text("/v/Home.md")? == home && std.sys.Fs.read_text("/v/Goal (1).md")? == TARGET
+        rename(mut s, "attachments/image.png", "Projects/red box.png")?
+        assert std.sys.Fs.read_text("/v/Goal (1).md")? == TARGET.replace("../../attachments/image.png", "red%20box.png")
+        assert std.sys.Fs.read_text("/v/Home.md")?.contains("![[red box.png|200]]") && s.index.backlinks(s.index.find_path("Goal (1).md") ?? 99).len() == count
+        rename(mut s, "Projects/Über.md", "Projects/Ärger.md")?
+        assert std.sys.Fs.read_text("/v/日本語 ノート.md")? == "[[Ärger|ü]]\n" && std.sys.Fs.read_text("/v/Home.md")?.contains("[[#Lists]] [[Ärger]]   \n")
+        assert s.index.missing.is_empty()
+        untouched(SHORT, ["Home.md", "Windows.md", "日本語 ノート.md", "Projects/Deep/Target Note.md", "Projects/Deep/Sibling.md", "Projects/Über.md", "attachments/image.png"])?
+    }
+}
+
+test "a note that moves nearer doesn't take another's links" {
+    provide { std.sys.MemFs } {
+        for f in [("A/Note.md", "a"), ("Far/Away/Note.md", "b"), ("Top.md", "[[Note]]"), ("B/In.md", "[[A/Note]]")] { put("/v", f.0, f.1)? }
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        rename(mut s, "Far/Away/Note.md", "Note.md")?
+        assert std.sys.Fs.read_text("/v/Top.md")? == "[[A/Note]]" && std.sys.Fs.read_text("/v/B/In.md")? == "[[A/Note]]"
+    }
+}
+
+test "attachments go where Obsidian's setting says" {
+    // The setting, the note, and where the file lands.
+    let all: [(str, str, str); 7] = [
+        ("attachments", "Projects/Über.md", "attachments/image 1.png"), ("/", "Projects/Über.md", "image.png"), ("./", "Projects/Über.md", "Projects/image.png")
+        ("./media", "Projects/Über.md", "Projects/media/image.png"), ("./media", "Home.md", "media/image.png"), ("new/deep", "Home.md", "new/deep/image.png"), ("../out", "Home.md", "image.png")
+    ]
+    for c in all {
+        provide { std.sys.MemFs } {
+            let app = "{\"attachmentFolderPath\": \"${c.0}\"}"
+            let s = open_obsidian(app)?
+            put("/else", "image.png", "new")?
+            update(mut s, .Open { path: c.1.clone(), tab: false })
+            attach(mut s, ["/else/image.png"])?
+            assert std.sys.Fs.read_text("/v/${c.2}")? == "new" && std.sys.Fs.exists("/else/image.png")?
+            let shown = [r.link.target.clone() for r in bloodmark.core.parse_note(s.tabs[s.active].buf.text).refs if r.link.embed]
+            assert s.index.resolve(shown[0], c.1) == s.index.find_path(c.2)
+            saves(mut s)?
+            untouched(app, [c.1.clone()])?
+        }
+    }
+}
+
+test "links to attachments are written as Obsidian is set to" {
+    for c in [("\"newLinkFormat\": \"shortest\"", "![[My (1) pic.png]]"), ("\"newLinkFormat\": \"relative\"", "![[../attachments/My (1) pic.png]]"), ("\"useMarkdownLinks\": true, \"newLinkFormat\": \"absolute\"", "![](attachments/My%20(1)%20pic.png)")] {
+        provide { std.sys.MemFs } {
+            let s = open_obsidian("{\"attachmentFolderPath\": \"attachments\", ${c.0}}")?
+            put("/else", "My (1) pic.png", "new")?
+            update(mut s, .Open { path: "Projects/Über.md", tab: false })
+            attach(mut s, ["/else/My (1) pic.png"])?
+            assert s.tabs[s.active].buf.text == "${c.1}no end"
+            // One that is in the vault already isn't copied again.
+            attach(mut s, ["/v/attachments/My (1) pic.png"])?
+            assert s.tabs[s.active].buf.text == "${c.1}${c.1}no end" && std.sys.Fs.list("/v/attachments")?.len() == 2
+            update(mut s, .ToggleMode)
+            attach(mut s, ["/else/My (1) pic.png"])?
+            assert std.sys.Fs.list("/v/attachments")?.len() == 2
+        }
+    }
+}

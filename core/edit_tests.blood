@@ -102,3 +102,37 @@ test "a change made elsewhere leaves the caret by its words" {
     b.become("")
     assert b.text.is_empty() && b.caret == 0
 }
+
+test "a file from Windows keeps its line endings" {
+    let b = Buffer.new("- one\r\nlast\r\n")
+    b.go(.LineEnd, false)
+    assert b.caret == 5
+    b.newline()
+    b.insert("two\nthree")
+    assert b.text == "- one\r\n- two\r\nthree\r\nlast\r\n"
+    // Never between the two bytes of a line ending.
+    b.place(6, false)
+    assert b.caret == 5
+    b.go(.Right, false)
+    assert b.caret == 7
+    b.place(0, false)
+    b.erase(.LineEnd)
+    assert b.text == "\r\n- two\r\nthree\r\nlast\r\n"
+    let empty = Buffer.new("- \r\nnext")
+    empty.go(.LineEnd, false)
+    empty.newline()
+    assert empty.text == "\r\nnext"
+}
+
+test "a byte order mark stays first" {
+    let b = Buffer.new("\u{FEFF}Top")
+    b.insert("X")
+    b.go(.DocStart, false)
+    b.erase(.Left)
+    b.insert("Y")
+    assert b.text == "\u{FEFF}YXTop"
+    b.place(0, false)
+    b.go(.DocEnd, true)
+    b.erase(.Left)
+    assert b.text == "\u{FEFF}"
+}

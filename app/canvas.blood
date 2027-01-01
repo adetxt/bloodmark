@@ -266,11 +266,11 @@ pub fn Desk.grip(d: Desk, x: f32, y: f32, k: f32) -> Grip {
 /// The part of a note a card is narrowed to by `#Heading`, down to the next heading as high.
 fn under_heading(text: str, sub: str) -> str {
     if !sub.starts_with("#") { return text.clone() }
-    let want = std.text.ascii_lower_str(bloodmark.core.base_name(bloodmark.core.cut(sub, 1, sub.len()).replace("#", "/")))
+    let want = bloodmark.core.last_part(sub)
     let note = bloodmark.core.parse_note(text)
     for i in 0..note.headings.len() {
         let h = note.headings[i]
-        if std.text.ascii_lower_str(h.text) != want { continue }
+        if bloodmark.core.folded(h.text) != want { continue }
         let end = text.len()
         for j in i + 1..note.headings.len() { if note.headings[j].level <= h.level { end = note.lines[note.headings[j].line].start; break } }
         return bloodmark.core.cut(text, note.lines[h.line].start, end)

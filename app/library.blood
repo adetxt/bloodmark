@@ -153,7 +153,7 @@ fn link_loose(mut s: State, at: u64) {
     // Text typed since the list was made may have moved the words.
     if now != old { say(mut s, "${bare_name(path)} is being edited. Try again once it is saved."); return }
     let word = bloodmark.core.cut(old, m.start, m.end)
-    let to = s.index.link_text(me)
+    let to = s.index.link_text(me, path, s.config.links)
     let link = if to == word { "[[$word]]" } else { "[[$to|$word]]" }
     put_text(mut s, path, .Some("${bloodmark.core.cut(old, 0, m.start)}$link${bloodmark.core.cut(old, m.end, old.len())}"))
     s.loose = [o for o in s.loose if o != m]

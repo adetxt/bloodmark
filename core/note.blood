@@ -77,9 +77,14 @@ pub struct Note {
     pub words: u64
 }
 
+/// How many bytes the byte order mark takes that some Windows programs start a file with. It is no
+/// part of the text, and has to stay first.
+pub fn bom(text: str) -> u64 { if at_text(text, 0, "\u{FEFF}") { 3 } else { 0 } }
+
 /// Finds the properties by Obsidian's rule: `---` alone on the first line, up to the next `---`.
 pub fn front_of(text: str) -> Option<Front> {
-    let open: u64 = if at_text(text, 0, "---\n") { 4 } else if at_text(text, 0, "---\r\n") { 5 } else { return .None }
+    let top = bom(text)
+    let open = top + (if at_text(text, top, "---\n") { 4 } else if at_text(text, top, "---\r\n") { 5 } else { return .None })
     let at = open
     loop {
         let nl = find_at(text, "\n", at) ?? text.len()
@@ -88,6 +93,12 @@ pub fn front_of(text: str) -> Option<Front> {
         if end == nl { return .None }
         at = end
     }
+}
+
+/// The last heading or `^block` a link names after `#`, in the form they are compared in.
+pub fn last_part(sub: str) -> str {
+    let parts = sub.split("#")
+    folded(parts[parts.len() - 1].trim())
 }
 
 /// Whether the YAML between the `---` lines says something that isn't properties.
@@ -170,7 +181,7 @@ priv fn classify(text: str, start: u64, end: u64) -> Line {
 pub fn scan_lines(text: str) -> Vec<Line> {
     let out: Vec<Line> = []
     let n = text.len()
-    let start: u64 = 0
+    let start = bom(text)
     let front = front_of(text)
     let fence: u8 = 0
     let fence_len: u64 = 0
@@ -273,16 +284,96 @@ priv fn count_words(s: str) -> u64 {
     n
 }
 
+/// Whether link `l` is the whole of a quoted value. In the properties nothing else is a link to Obsidian.
+priv fn is_value(line: str, l: Link) -> bool {
+    if l.start == 0 || l.end >= line.len() { return false }
+    let quote = line.byte(l.start - 1)
+    (quote == '"' || quote == '\'') && line.byte(l.end) == quote
+}
+
+/// The links inside a comment or a footnote written in the text. They count, though they aren't drawn as links.
+priv fn inner_links(body: str, r: Run, mut all: Vec<Link>) {
+    let from = if at_text(body, r.start, "%%") { r.start + 2 } else { r.start }
+    for l in parse_inline(cut(body, from, r.end)).links {
+        if !l.sub.starts_with("[^") { all.push(Link { start: l.start + from, end: l.end + from, ..l.clone() }) }
+    }
+}
+
+const BLOCKS: [str; 30] = [
+    "div", "p", "table", "details", "summary", "section", "article", "aside", "header", "footer", "main", "nav", "center", "form", "figure", "figcaption"
+    "ul", "ol", "li", "dl", "dt", "dd", "tr", "td", "th", "h1", "h2", "h3", "iframe", "fieldset"
+]
+
+/// Keeps track of text that Markdown takes as it is, where `[[brackets]]` are no link: code that is
+/// indented or in a quote, and HTML.
+@derive(Copy)
+priv struct Plain {
+    /// The line above is empty, or there is none.
+    gap: bool = true
+    list: bool = false
+    code: bool = false
+    fence: bool = false
+    html: bool = false
+    /// Inside `<!--`.
+    note: bool = false
+}
+
+/// Whether the line `ln` is such text. Call it for every line in turn.
+priv fn Plain.takes(mut p: Plain, text: str, ln: Line) -> bool {
+    let gap = p.gap
+    p.gap = ln.kind is .Blank
+    if ln.kind is .Blank { p.html = false; p.fence = false; return false }
+    let item = ln.kind is .Bullet || ln.kind is .Ordered || ln.kind is .Task(_)
+    if !item && ln.indent == 0 && (gap || ln.kind is .Heading(_)) { p.list = false }
+    p.code = ln.indent >= 4 && !p.list && (gap || p.code)
+    if p.code { return true }
+    if item { p.list = true }
+    if ln.kind is .Quote || ln.kind is .Callout {
+        let said = cut(text, ln.text, ln.end)
+        while said.starts_with(">") || said.starts_with(" ") { said = cut(said, 1, said.len()) }
+        let mark = said.starts_with("```") || said.starts_with("~~~")
+        let inside = p.fence || mark
+        if mark { p.fence = !p.fence }
+        return inside
+    }
+    p.fence = false
+    if !p.html && at_text(text, ln.text, "<") {
+        let at = ln.text + (if at_text(text, ln.text, "</") { 2 } else { 1 })
+        let end = at
+        while end < ln.end && is_word(text.byte(end)) { end += 1 }
+        let name = std.text.ascii_lower_str(cut(text, at, end))
+        for b in BLOCKS { if b == name { p.html = true } }
+    }
+    p.html
+}
+
+/// Whether byte `at` of a line is in an HTML comment.
+priv fn Plain.commented(p: Plain, body: str, at: u64) -> bool {
+    let inside = p.note
+    let i: u64 = 0
+    while find_at(body, if inside { "-->" } else { "<!--" }, i) is .Some(next) {
+        if next >= at { return inside }
+        inside = !inside
+        i = next + 3
+    }
+    inside
+}
+
+/// Takes in the comments that begin or end on a line.
+priv fn Plain.pass(mut p: Plain, body: str) { p.note = p.commented(body, body.len()) }
+
 pub fn parse_note(text: str) -> Note {
     let note = Note { lines: scan_lines(text), headings: [], refs: [], tags: [], aliases: [], props: [], broken: false, words: 0 }
+    let plain = Plain {}
     for ix in 0..note.lines.len() {
         let ln = note.lines[ix]
         if ln.kind is .Front {
-            for l in parse_inline(cut(text, ln.start, ln.end)).links {
-                if l.wiki { note.refs.push(Ref { link: l.clone(), line: ix }) }
-            }
+            let line = cut(text, ln.start, ln.end)
+            if line.trim().starts_with("#") { continue }
+            for l in parse_inline(line).links { if is_value(line, l) { note.refs.push(Ref { link: l.clone(), line: ix }) } }
             continue
         }
+        let quiet = plain.takes(text, ln)
         if ln.kind is .Code || ln.kind is .Fence || ln.kind is .Math || ln.kind is .Blank { continue }
         let body = cut(text, ln.text, ln.end)
         note.words += count_words(body)
@@ -291,7 +382,13 @@ pub fn parse_note(text: str) -> Note {
             if (r.flags & TAG) != 0 { add_unique(mut note.tags, cut(body, r.start + 1, r.end)) }
         }
         // A footnote leads nowhere but within its own note.
-        for l in p.links { if !l.sub.starts_with("[^") { note.refs.push(Ref { link: l.clone(), line: ix }) } }
+        if !quiet {
+            let all = [l.clone() for l in p.links if !l.sub.starts_with("[^")]
+            for r in p.runs { if (r.flags & COMMENT) != 0 || (r.flags & (FOOT | LINK | MARKER)) == FOOT { inner_links(body, r, mut all) } }
+            all.sort_by { a, b => a.start.cmp(b.start) }
+            for l in all { if !plain.commented(body, l.start) { note.refs.push(Ref { link: l.clone(), line: ix }) } }
+        }
+        plain.pass(body)
         if ln.kind is .Heading(level) { note.headings.push(Heading { level, text: body.trim(), line: ix }) }
     }
     if front_of(text) is .Some(f) {

@@ -150,3 +150,31 @@ test "a day is read in the order it is shown" {
     assert read_date("DD/MM/YYYY", "1997-01-15") == .Some("1997-01-15")
     for bad in ["", "soon", "31/02/1997", "15/01/97", "1/2", "1997-01-15T10:00"] { assert read_date("DD/MM/YYYY", bad) is .None }
 }
+
+test "a changed property keeps its quotes, brackets, indents and comments" {
+    let note = "---\nversion: \"1.10\" # from the box\nstatus: 'draft'   # soon\n\"my key\": it's # so\nempty: # fill me\nflow: [b, 'a', \"c d\"]   # letters\nflat:\n- \"[[A]]\" # first\n# between\n- two\n- three\ndate: 2024-01-02\n---\nBody\n"
+    assert set_prop(note, "version", ["1.20"], false) == note.replace("1.10", "1.20")
+    assert set_prop(note, "status", ["it's"], false) == note.replace("'draft'", "'it''s'")
+    assert set_prop(note, "my key", ["new"], false) == note.replace("it's", "new")
+    assert set_prop(note, "empty", ["a # b"], false) == note.replace("empty:", "empty: \"a # b\"")
+    assert set_prop(note, "version", [], false) == note.replace(" \"1.10\"", "")
+    assert set_prop(note, "flow", ["b", "c d"], true) == note.replace("'a', ", "")
+    assert set_prop(note, "flow", ["b", "a", "c d", "e, f"], true) == note.replace("\"c d\"]", "\"c d\", \"e, f\"]")
+    assert set_prop(note, "flow", [], true) == note.replace("b, 'a', \"c d\"", "")
+    assert set_prop(note, "flat", ["[[B]]", "two", "three"], true) == note.replace("[[A]]", "[[B]]")
+    assert set_prop(note, "flat", ["[[A]]", "three"], true) == note.replace("- two\n", "")
+    assert set_prop(note, "flat", ["[[A]]", "two", "three", "four"], true) == note.replace("- three\n", "- three\n- four\n")
+    assert set_prop(note, "flat", ["zero", "[[A]]", "two", "three"], true) == note.replace("flat:\n", "flat:\n- zero\n")
+    let changes: Vec<(str, Vec<str>, bool)> = [("version", ["2"], false), ("flow", ["x"], true), ("flat", ["y", "two", "z"], true)]
+    for p in changes {
+        let next = put_prop(note, p.0, p.1, p.2)
+        assert next is .Some(t) && parse_note(t).props.len() == 7
+    }
+    assert parse_note("---\nm: |\n  one\n    two\n\n  three\n---\n").props[0].values == ["one\n  two\n\nthree\n"]
+}
+
+test "a comment between items doesn't hide the ones after it" {
+    let note = "---\na:\n- 1\n# between\n- 2\n# about b\nb: 3\n---\n"
+    assert put_prop(note, "a", ["1", "4"], true) == .Some(note.replace("- 2", "- 4"))
+    assert drop_prop(note, "a") == .Some("---\n# about b\nb: 3\n---\n")
+}

@@ -89,10 +89,11 @@ pub fn Buffer.drop_lines(mut b: Buffer) {
 
 /// Puts `before` and `after` around the selection and leaves the caret between them. What takes
 /// more than one line starts on a line of its own.
-pub fn Buffer.surround(mut b: Buffer, before: str, after: str) {
+pub fn Buffer.surround(mut b: Buffer, lead_in: str, lead_out: str) {
+    let (before, after) = (b.native(lead_in), b.native(lead_out))
     let (a, z) = b.range()
     let inside = cut(b.text, a, z)
-    let lead = if after.contains("\n") && a > line_start(b.text, a) { "\n" } else { "" }
+    let lead = if after.contains("\n") && a > line_start(b.text, a) { b.native("\n") } else { "" }
     commit(mut b, a, z, "$lead$before$inside$after", .None)
     let at = a + lead.len() + before.len() + inside.len()
     b.caret = at
@@ -112,7 +113,7 @@ pub fn Buffer.footnote(mut b: Buffer) {
     let last = ""
     for l in lines { if !l.trim().is_empty() { last = l.clone() } }
     if last.starts_with("[^") && last.contains("]:") { gap = if tail.ends_with("\n") { "" } else { "\n" } }
-    let next = "$head[^$n]$tail$gap[^$n]: "
+    let next = "$head[^$n]$tail${b.native(gap)}[^$n]: "
     commit(mut b, 0, b.text.len(), next, .None)
     b.caret = b.text.len()
     b.anchor = b.caret

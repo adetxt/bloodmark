@@ -53,6 +53,12 @@ pub struct Config {
     pub daily_format: str = "YYYY-MM-DD"
     pub daily_template: str = ""
     pub homepage: str = ""
+    /// Where new attachments go: `/` for the top of the vault, a folder, or `./` and what is under
+    /// the note's own folder.
+    pub attach: str = "/"
+    /// How new links name files, and whether they are `[text](path)` rather than `[[name]]`.
+    pub links: bloodmark.core.LinkStyle = .Shortest
+    pub markdown: bool = false
     /// `PLACES` as the vault itself has them, before what is set in bloodmark.
     pub given: Vec<(str, str)> = []
     /// Enabled Obsidian plugins: id and name.
@@ -103,6 +109,10 @@ priv fn walk(ask: Ask, mut out: Sight) needs { std.sys.Fs } fails { std.sys.IoEr
             // Obsidian hides dot files too: `.obsidian`, `.trash`, `.git`.
             if e.name.starts_with(".") { continue }
             let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            // Obsidian writes names with their accents joined, in canvases and bookmarks too. A Mac
+            // opens the file by either form, but other disks may not.
+            let same = bloodmark.core.compose(path)
+            if same != path && (std.sys.Fs.exists("${ask.vault}/$same") catch { std.sys.IoError { .. } => false }) { path = move same }
             if e.kind is .Dir { out.folders.push(path.clone()); todo.push(move path); continue }
             if !(e.kind is .File) { continue }
             let meta = std.sys.Fs.stat("${ask.vault}/$path") catch {
@@ -221,6 +231,9 @@ pub fn read_config(vault: str) -> Config needs { std.sys.Fs } {
     let app = json_file("$home/app.json")
     if app.get_view("showInlineTitle") is .Some(on) { if on is .Bool { value: false } { c.title = false } }
     c.props = member(app, "propertiesInDocument", "visible")
+    c.attach = member(app, "attachmentFolderPath", "/")
+    c.links = match member(app, "newLinkFormat", "shortest") { "relative" => .Relative, "absolute" => .Absolute, _ => .Shortest }
+    if app.get_view("useMarkdownLinks") is .Some(on) { if on is .Bool { value: true } { c.markdown = true } }
     c.template_folder = member(json_file("$home/templates.json"), "folder", "Templates")
     read_marks(json_file("$home/bookmarks.json"), 0, mut c.marks)
     if json_file("$home/core-plugins.json").get_view("slash-command") is .Some(on) { if on is .Bool { value: true } { c.slash = true } }
@@ -427,10 +440,14 @@ pub fn rename(mut s: State, source: str, target: str) needs { std.sys.Fs } fails
         say(mut s, "A folder can't go inside itself")
         return
     }
+    // A link to another file can change too, when one that is called the same comes nearer.
+    let names: Set<str> = Set.new()
+    let _ = names.insert(bloodmark.core.folded(bloodmark.core.base_name(target)))
+    for f in s.index.files { if bloodmark.core.inside(f.path, source) { let _ = names.insert(bloodmark.core.folded(bloodmark.core.base_name(f.path))) } }
     let ties: Vec<Tie> = []
     for e in s.index.edges {
         let (a, b) = (s.index.files[e.source].path.clone(), s.index.files[e.target].path.clone())
-        if !bloodmark.core.inside(a, source) && !bloodmark.core.inside(b, source) { continue }
+        if !bloodmark.core.inside(a, source) && !bloodmark.core.inside(b, source) && !names.contains(bloodmark.core.folded(bloodmark.core.base_name(b))) { continue }
         ties.push(Tie { source: moved(a, source, target), target: moved(b, source, target), renamed: b == source, line: e.line, start: e.start })
     }
     let born: Vec<(str, i64)> = []
@@ -476,11 +493,12 @@ pub fn rename(mut s: State, source: str, target: str) needs { std.sys.Fs } fails
             if t.source != path { continue }
             let .Some(to) = s.index.find_path(t.target) else { continue }
             for r in s.index.notes[f].refs {
-                if r.line != t.line || r.link.start != t.start { continue }
+                // `[[#Heading]]` leads to its own note whatever that is called.
+                if r.line != t.line || r.link.start != t.start || r.link.target.is_empty() { continue }
                 let still = s.index.resolve(r.link.target, path) == .Some(to)
                 if still && !(new_name && t.renamed) { continue }
                 let edge = bloodmark.core.Edge { source: f, target: to, line: r.line, start: r.link.start, end: r.link.end }
-                text = bloodmark.core.retarget(text, s.index.notes[f], [edge], s.index.link_text(to), s.index.files[to].note)
+                text = bloodmark.core.retarget(text, s.index.notes[f], [edge], s.index.link_text(to, path, s.config.links), s.index.files[to].note)
             }
         }
         if text != before { edits.push((move path, move text, move before)) }
@@ -504,7 +522,7 @@ pub fn rename(mut s: State, source: str, target: str) needs { std.sys.Fs } fails
     else if n > 0 { say(mut s, "Updated links in $n ${if n == 1 { "file" } else { "files" }}") }
 }
 
-/// A link that touches what is being moved, by the paths its ends will have.
+/// A link that what is being moved may change, by the paths its ends will have.
 priv struct Tie {
     source: str
     target: str
@@ -660,6 +678,7 @@ pub fn script(mut s: State, step: str) {
         "zoom" => { update(mut s, .In { local: false, what: .Wheel { x: 0.0, y: 0.0, k: std.num.parse_u64(rest).to_f32() catch { std.Malformed { .. } => 1.0, std.Overflow { .. } => 1.0 } } }) }
         "hover" => { for i in 0..s.graph.names.len() { if s.graph.names[i] == rest { s.graph.hover = i } } }
         "save" => update(mut s, .SaveNow)
+        "attach" => s.jobs.push(.Attach { files: [move rest] })
         "run" => run_command(mut s, rest)
         "type" => update(mut s, .Edit { act: .Insert(move rest), scroll: 0.0 })
         "film" => update(mut s, .In { local: false, what: .Film })

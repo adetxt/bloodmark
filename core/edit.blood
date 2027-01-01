@@ -28,7 +28,8 @@ pub struct Buffer {
 pub enum Move { Left, Right, WordLeft, WordRight, LineStart, LineEnd, Up, Down, DocStart, DocEnd }
 
 pub fn Buffer.new(move text: str) -> Buffer {
-    Buffer { text: move text, caret: 0, anchor: 0, rev: 0, undo: [], redo: [], group: .None }
+    let top = bom(text)
+    Buffer { text: move text, caret: top, anchor: top, rev: 0, undo: [], redo: [], group: .None }
 }
 
 pub fn Buffer.can_undo(b: Buffer) -> bool { !b.undo.is_empty() }
@@ -46,7 +47,9 @@ pub fn Buffer.selected(b: Buffer) -> str {
 
 /// Puts the caret at `at`, clamped to the text; `extend` keeps the other end of the selection.
 pub fn Buffer.place(mut b: Buffer, at: u64, extend: bool) {
-    let to = b.text.floor_char_boundary(std.num.min(at, b.text.len()))
+    let to = std.num.max(b.text.floor_char_boundary(std.num.min(at, b.text.len())), bom(b.text))
+    // The two bytes of a Windows line ending belong together.
+    if to > 0 && at_text(b.text, to - 1, "\r\n") { to -= 1 }
     b.caret = to
     if !extend { b.anchor = to }
     b.group = .None
@@ -114,8 +117,16 @@ priv fn commit(mut b: Buffer, start: u64, end: u64, put: str, group: Group) {
     b.group = group
 }
 
-pub fn Buffer.insert(mut b: Buffer, put: str) {
+/// `put` with the line endings of the text, so that a file from Windows doesn't get two kinds.
+fn Buffer.native(b: Buffer, put: str) -> str {
+    let first = find_at(b.text, "\n", 0) ?? 0
+    if first == 0 || b.text.byte(first - 1) != '\r' || !put.contains("\n") { return put.clone() }
+    put.replace("\r\n", "\n").replace("\n", "\r\n")
+}
+
+pub fn Buffer.insert(mut b: Buffer, typed: str) {
     let (a, z) = b.range()
+    let put = b.native(typed)
     // A word at a time undoes better than a paragraph at a time.
     let group: Group = if a == z && put != " " && put != "\n" { .Type } else { .None }
     commit(mut b, a, z, put, group)
@@ -144,10 +155,16 @@ pub fn Buffer.redo(mut b: Buffer) -> bool {
 pub fn line_start(text: str, at: u64) -> u64 {
     let i = at
     while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
-    i
+    if i == 0 { bom(text) } else { i }
 }
 
 pub fn line_end(text: str, at: u64) -> u64 { find_at(text, "\n", at) ?? text.len() }
+
+/// Where the words of a line end, before a Windows line ending.
+priv fn words_end(text: str, at: u64) -> u64 {
+    let e = line_end(text, at)
+    if e > at && at_text(text, e - 1, "\r\n") { e - 1 } else { e }
+}
 
 priv fn word_left(text: str, at: u64) -> u64 {
     let i = at
@@ -169,25 +186,25 @@ pub fn Buffer.target(b: Buffer, m: Move) -> u64 {
     let at = b.caret
     let n = b.text.len()
     match m {
-        .Left => if at == 0 { 0 } else { std.text.prev_grapheme(b.text, at) }
+        .Left => if at == bom(b.text) { at } else { std.text.prev_grapheme(b.text, at) }
         .Right => if at >= n { n } else { std.text.next_grapheme(b.text, at) }
         .WordLeft => word_left(b.text, at)
         .WordRight => word_right(b.text, at)
         .LineStart => line_start(b.text, at)
-        .LineEnd => line_end(b.text, at)
-        .DocStart => 0
+        .LineEnd => words_end(b.text, at)
+        .DocStart => bom(b.text)
         .DocEnd => n
         .Up => {
             let s = line_start(b.text, at)
             if s == 0 { return 0 }
             let above = line_start(b.text, s - 1)
-            b.text.floor_char_boundary(std.num.min(above + (at - s), s - 1))
+            b.text.floor_char_boundary(std.num.min(above + (at - s), words_end(b.text, above)))
         }
         .Down => {
             let e = line_end(b.text, at)
             if e == n { return n }
             let col = at - line_start(b.text, at)
-            b.text.floor_char_boundary(std.num.min(e + 1 + col, line_end(b.text, e + 1)))
+            b.text.floor_char_boundary(std.num.min(e + 1 + col, words_end(b.text, e + 1)))
         }
     }
 }
@@ -217,7 +234,7 @@ pub fn Buffer.erase(mut b: Buffer, m: Move) {
 pub fn Buffer.newline(mut b: Buffer) {
     let (a, z) = b.range()
     let s = line_start(b.text, a)
-    let e = line_end(b.text, a)
+    let e = words_end(b.text, a)
     let ln = classify(b.text, s, e)
     let marker = match ln.kind {
         .Bullet => cut(b.text, s, ln.text)
@@ -228,14 +245,14 @@ pub fn Buffer.newline(mut b: Buffer) {
         _ => ""
     }
     if marker.is_empty() || a < ln.text {
-        commit(mut b, a, z, "\n", .None)
+        commit(mut b, a, z, b.native("\n"), .None)
         return
     }
     if ln.text == e && a == z {
         commit(mut b, s, e, "", .None)
         return
     }
-    commit(mut b, a, z, "\n$marker", .None)
+    commit(mut b, a, z, b.native("\n$marker"), .None)
 }
 
 priv fn next_number(marker: str) -> str {

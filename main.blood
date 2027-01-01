@@ -60,9 +60,19 @@ priv fn run_job(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.
         .Trash { path } => bloodmark.app.trash(mut s, path)?
         .Copy { text } => { let _ = r.with_window(.Main, { mut w => { let _ = w.clipboard_write(text) } }) }
         .Paste => {
+            // Files copied in Finder come with their names as text, so they are asked for first.
+            let takes = s.takes_files()
+            let files: Vec<str> = if takes { ui.desktop.clipboard_read_files()? } else { [] }
+            if !files.is_empty() { bloodmark.app.attach(mut s, files)?; return }
             let got = ""
             let _ = r.with_window(.Main, { mut w => { got = w.clipboard_read() ?? "" } })
+            if got.is_empty() && takes { if ui.desktop.clipboard_read_png()? is .Some(png) { bloodmark.app.attach_picture(mut s, png)? } }
             if !got.is_empty() { bloodmark.app.update(mut s, .Pasted(got.replace("\r\n", "\n"))) }
+        }
+        .Attach { files } => {
+            let all = files.clone()
+            if all.is_empty() { all = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Insert attachment"), prompt: .Some("Insert"), allows_multiple: true })? ?? [] }
+            bloodmark.app.attach(mut s, all)?
         }
         .OpenUrl { url } => ui.desktop.open_url(url)?
         .Reveal { path } => ui.desktop.reveal_file("${s.vault}/$path")?

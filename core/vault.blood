@@ -12,7 +12,7 @@ pub struct File {
     pub modified: i64 = 0
     /// When the file was first made, or the earliest time bloodmark knows of.
     pub created: i64 = 0
-    /// The path a link names, in small letters and without `.md`, so matching links is cheap.
+    /// The path as `folded` has it, so matching links is cheap.
     priv low: str = ""
 }
 
@@ -34,6 +34,7 @@ pub struct Index {
     pub missing: Vec<str>
     /// Goes up with every `link`, so a view can tell when it is out of date.
     pub version: u64
+    /// Files by their `folded` name, with its extension.
     priv by_name: Map<str, Vec<u64>>
     priv by_path: Map<str, u64>
 }
@@ -57,7 +58,7 @@ pub fn strip_md(path: str) -> str {
 }
 
 pub fn File.of(path: str, modified: i64) -> File {
-    File { path: path.clone(), name: strip_md(base_name(path)), folder: folder_of(path), note: is_note_path(path), modified, low: std.text.ascii_lower_str(strip_md(path)) }
+    File { path: path.clone(), name: strip_md(base_name(path)), folder: folder_of(path), note: is_note_path(path), modified, low: folded(path) }
 }
 
 pub fn Index.new() -> Index {
@@ -76,7 +77,7 @@ pub fn Index.put(mut ix: Index, path: str, move text: str, modified: i64, create
     let at = ix.files.len()
     let file = File.of(path, modified)
     file.created = if created > 0 { created } else { modified }
-    let key = std.text.ascii_lower_str(file.name)
+    let key = base_name(file.low)
     let same = ix.by_name.lookup(key) ?? []
     same.push(at)
     ix.by_name.insert(move key, move same)
@@ -91,28 +92,49 @@ pub fn Index.find_path(ix: Index, path: str) -> Option<u64> {
     ix.by_path.lookup(path)
 }
 
-/// Finds the file a link names, the way Obsidian does: an exact path first, then a file in
-/// the linking note's folder, then the shortest path that ends in the link's text.
+/// Finds the file a link names, the way Obsidian does: the only file of that name, then the exact
+/// path, then files below the linking note's folder, and of several the one with the shortest path.
+/// `./` and `../` count from the linking note's folder, and `/` from the top of the vault.
 pub fn Index.resolve(ix: Index, target: str, r#from: str) -> Option<u64> {
-    let want = std.text.ascii_lower_str(strip_md(target.trim()))
+    let want = folded(target.trim())
     if want.is_empty() { return ix.find_path(r#from) }
-    if want.starts_with("./") { want = cut(want, 2, want.len()) }
-    while want.starts_with("../") { want = cut(want, 3, want.len()) }
-    let near = std.text.ascii_lower_str(folder_of(r#from))
-    let best: Option<u64> = .None
-    let best_len: u64 = std.u64.MAX
-    let tail = "/$want"
-    for i in ix.by_name.lookup(base_name(want)) ?? [] {
-        let path = ix.files[i].low
-        if path == want { return .Some(i) }
-        if !path.ends_with(tail) { continue }
-        let len = if folder_of(path) == near { 0 } else { path.len() }
-        if len < best_len {
-            best = .Some(i)
-            best_len = len
+    let hits = ix.by_name.lookup(base_name(want)) ?? []
+    if hits.is_empty() {
+        want.push(".md")
+        hits = ix.by_name.lookup(base_name(want)) ?? []
+    }
+    if hits.is_empty() { return .None }
+    if hits.len() == 1 && !want.contains("/") { return .Some(hits[0]) }
+    let near = folded(folder_of(r#from))
+    if want.starts_with("./") || want.starts_with("../") {
+        let (base, rest) = (near.clone(), want.clone())
+        if rest.starts_with("./") { rest = cut(rest, 2, rest.len()) }
+        while rest.starts_with("../") {
+            rest = cut(rest, 3, rest.len())
+            base = folder_of(base)
         }
+        near = if base.is_empty() { "" } else { "$base/" }
+        want = "$near$rest"
+    }
+    let top = want.starts_with("/")
+    if top { want = cut(want, 1, want.len()) }
+    for i in hits { if ix.files[i].low == want { return .Some(i) } }
+    if top { return .None }
+    let best: Option<u64> = .None
+    for i in hits {
+        if !ix.files[i].low.ends_with(want) { continue }
+        let .Some(b) = best else { best = .Some(i); continue }
+        if ix.closer(i, b, near) { best = .Some(i) }
     }
     best
+}
+
+/// Whether a link from folder `near` leads to file `a` before file `b` of the same name.
+priv fn Index.closer(ix: Index, a: u64, b: u64, near: str) -> bool {
+    let (x, y): (view str, view str) = (ix.files[a].low, ix.files[b].low)
+    if x.starts_with(near) != y.starts_with(near) { return x.starts_with(near) }
+    let (n, m) = (std.text.char_count(x), std.text.char_count(y))
+    if n == m { x.cmp(y) == .Less } else { n < m }
 }
 
 /// Rebuilds every edge. Run it after a batch of `put`s.
@@ -157,11 +179,31 @@ pub fn Index.tags(ix: Index) -> Vec<(str, u64)> {
     out
 }
 
-/// The shortest link text that still resolves to `file` from anywhere in the vault.
-pub fn Index.link_text(ix: Index, file: u64) -> str {
-    let name = ix.files[file].name.clone()
-    let same = ix.by_name.lookup(std.text.ascii_lower_str(name)) ?? []
-    if same.len() <= 1 { move name } else { strip_md(ix.files[file].path) }
+/// How new links name a file, as Obsidian's "New link format" has it.
+@derive(Copy, Eq, Show)
+pub enum LinkStyle { Shortest, Relative, Absolute }
+
+/// What a link in the note at `from` calls `file`: its name if no other file has it, else its path.
+/// The other styles always give the path, from the note's folder or from the top of the vault.
+pub fn Index.link_text(ix: Index, file: u64, r#from: str = "", style: LinkStyle = .Shortest) -> str {
+    let path = strip_md(ix.files[file].path)
+    match style {
+        .Absolute => path
+        .Relative => {
+            let (up, dir) = ("", folder_of(r#from))
+            while !dir.is_empty() && !path.starts_with("$dir/") {
+                up.push("../")
+                dir = folder_of(dir)
+            }
+            let text = "$up${if dir.is_empty() { move path } else { cut(path, dir.len() + 1, path.len()) }}"
+            // A file at the top of the vault would be found before one of that name beside the note.
+            if ix.resolve(text, r#from) == .Some(file) { move text } else { "./$text" }
+        }
+        .Shortest => {
+            let same = ix.by_name.lookup(base_name(ix.files[file].low)) ?? []
+            if same.len() <= 1 { ix.files[file].name.clone() } else { move path }
+        }
+    }
 }
 
 /// Whether `path` is `root` or lies inside it.
@@ -186,18 +228,27 @@ pub fn retarget(text: str, note: Note, at: Vec<Edge>, target: str, to_note: bool
     out
 }
 
+/// Only the address changes: the heading, label, title, brackets and `\|` stay as they were written.
 priv fn relink(old: str, target: str, to_note: bool) -> str {
-    let bang = if old.starts_with("!") { "!" } else { "" }
     let p = parse_inline(old)
     if p.links.is_empty() { return old.clone() }
     let l = p.links[0]
-    let sub = if l.sub.is_empty() { "" } else { "#${l.sub}" }
     if l.wiki {
-        let label = if l.label.is_empty() { "" } else { "|${l.label}" }
-        return "$bang[[$target$sub$label]]"
+        let open: u64 = if l.embed { 3 } else { 2 }
+        let stop = open
+        while stop < old.len() - 2 && old.byte(stop) != '#' && old.byte(stop) != '|' { stop += 1 }
+        if stop > open && old.byte(stop) == '|' && old.byte(stop - 1) == '\\' { stop -= 1 }
+        return "${cut(old, 0, open)}$target${cut(old, stop, old.len())}"
     }
-    let path = (if to_note { "$target.md" } else { target.clone() }).replace(" ", "%20")
-    "$bang[${l.label}]($path$sub)"
+    let .Some(mid) = find_at(old, "](", 0) else { return old.clone() }
+    let (a, z) = address(old, mid + 2, old.len() - 1)
+    let hash = find_at(old, "#", a) ?? z
+    let angled = a > 0 && old.byte(a - 1) == '<'
+    let path = if to_note { "$target.md" } else { target.clone() }
+    // A label that was just the note's name follows it, as in Obsidian.
+    let named = to_note && !l.label.is_empty() && l.label == base_name(strip_md(l.target))
+    let front = if named { "${cut(old, 0, mid - l.label.len())}${base_name(target)}](${cut(old, mid + 2, a)}" } else { cut(old, 0, a) }
+    "$front${if angled { move path } else { escape_url(path) }}${cut(old, std.num.min(hash, z), old.len())}"
 }
 
 /// Whether the note carries `tag` or a tag nested under it.
