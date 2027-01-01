@@ -14,14 +14,14 @@ It's a native app written in [Blood](https://github.com/anomalyco/blood), and it
 ## Less than a song
 
 <p align="center">
-  <img src="docs/images/size.svg" alt="bloodmark, the whole app: 6.6 MB. One 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
+  <img src="docs/images/size.svg" alt="bloodmark, the whole app: 6.7 MB. One 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
 </p>
 
 Fonts, icons and a world map are included.
 
 | | bloodmark | which is about | Obsidian |
 |---|---|---|---|
-| App on disk | **6.6 MB** | 2 min 44 s of MP3 | 504 MB |
+| App on disk | **6.7 MB** | 2 min 47 s of MP3 | 504 MB |
 | Window on screen | **0.3 s** | a blink | 0.5 to 1 s |
 | Memory with 1,000 notes | **59 MB** | two uncompressed 4K pictures | 270 to 280 MB |
 | Memory with 10,000 notes | **159 MB** | five of them | 430 to 440 MB |
