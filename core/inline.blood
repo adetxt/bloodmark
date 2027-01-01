@@ -90,6 +90,8 @@ pub fn split_wiki(inner: str) -> (str, str, str) {
     let label = if bar < inner.len() { cut(inner, bar + 1, inner.len()) } else { "" }
     let hash = find_at(inner, "#", 0) ?? bar
     let stop = if hash < bar { hash } else { bar }
+    // In a table the bar is written `\|`, so that it doesn't end the cell.
+    if bar > 0 && bar < inner.len() && inner.byte(bar - 1) == '\\' { bar -= 1; stop = std.num.min(stop, bar) }
     let target = cut(inner, 0, stop).trim()
     let sub = if hash < bar { cut(inner, hash + 1, bar).trim() } else { "" }
     (move target, move sub, move label)
@@ -122,6 +124,28 @@ priv fn link_end(line: str, at: u64) -> Option<u64> {
     if depth > 0 { find_at(line, ")", from) } else { .None }
 }
 
+/// The `]` that ends what began before `at`. Brackets inside it come in pairs.
+priv fn bracket_end(line: str, at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for i in at..line.len() {
+        if line.byte(i) == '[' { depth += 1 }
+        if line.byte(i) == ']' { if depth == 0 { return .Some(i) }; depth -= 1 }
+    }
+    find_at(line, "]", at)
+}
+
+/// Where the address lies in `line[from..close]`, without the spaces, `<>` and title around it.
+fn address(line: str, r#from: u64, close: u64) -> (u64, u64) {
+    let (a, z) = (r#from, close)
+    while a < z && is_space(line.byte(a)) { a += 1 }
+    while z > a && is_space(line.byte(z - 1)) { z -= 1 }
+    if a < z && line.byte(a) == '<' { if find_at(line, ">", a) is .Some(end) && end < z { return (a + 1, end) } }
+    for form in [(" \"", "\""), (" '", "'"), (" (", ")")] {
+        if find_at(line, form.0, a) is .Some(q) && q + 2 < z && at_text(line, z - 1, form.1) { return (a, q) }
+    }
+    (a, z)
+}
+
 /// `[text](dest)` or `![alt](dest)` at `start`: where it ends, or `.None` when it isn't one.
 priv fn push_md_link(mut out: Inline, line: str, start: u64, on: u32) -> Option<u64> {
     let embed = line.byte(start) == '!'
@@ -129,10 +153,8 @@ priv fn push_md_link(mut out: Inline, line: str, start: u64, on: u32) -> Option<
     let mid = find_at(line, "](", open)?
     if find_at(line, "[", open) is .Some(other) && other < mid { return .None }
     let close = link_end(line, mid + 2)?
-    let raw = cut(line, mid + 2, close).trim()
-    let dest = match find_at(raw, " \"", 0) { .Some(q) => cut(raw, 0, q), .None => move raw }
-    if dest.starts_with("<") && dest.ends_with(">") { dest = cut(dest, 1, dest.len() - 1) }
-    let plain = unescape_url(dest)
+    let (from, to) = address(line, mid + 2, close)
+    let plain = unescape_url(cut(line, from, to))
     let external = plain.contains("://") || plain.starts_with("mailto:")
     let hash = if external { plain.len() } else { find_at(plain, "#", 0) ?? plain.len() }
     let sub = if hash < plain.len() { cut(plain, hash + 1, plain.len()) } else { "" }
@@ -170,6 +192,19 @@ pub fn unescape_url(s: str) -> str {
         i += 1
     }
     out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// `path` as a Markdown link's address. Obsidian escapes only the spaces; a `%` and a bracket without
+/// its partner would be read as something else, so they are escaped as well.
+pub fn escape_url(path: str) -> str {
+    let depth: i64 = 0
+    let even = true
+    for i in 0..path.len() {
+        if path.byte(i) == '(' { depth += 1 } else if path.byte(i) == ')' { depth -= 1 }
+        if depth < 0 { even = false }
+    }
+    let out = path.replace("%", "%25").replace(" ", "%20")
+    if even && depth == 0 { out } else { out.replace("(", "%28").replace(")", "%29") }
 }
 
 priv fn url_end(line: str, start: u64) -> u64 {
@@ -273,7 +308,7 @@ pub fn parse_inline(line: str) -> Inline {
             }
         }
         if at_text(line, i, "^[") {
-            if find_at(line, "]", i + 2) is .Some(close) && close > i + 2 {
+            if bracket_end(line, i + 2) is .Some(close) && close > i + 2 {
                 push_run(mut out, plain, i, on, 0)
                 push_run(mut out, i, i + 2, on | FOOT | MARKER, 0)
                 push_run(mut out, i + 2, close, on | FOOT, 0)

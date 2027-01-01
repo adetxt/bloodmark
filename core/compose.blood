@@ -1,0 +1,124 @@
+/// Letters with marks, in one character instead of two. A Mac can store `é` in a file's name as `e` and an
+/// accent, while a link to it is typed as one letter, and Obsidian takes them for the same. This does too.
+namespace bloodmark.core
+
+/// A combining mark, and the letters that take it, each followed by the two as one. From UnicodeData.txt.
+const MARKS: [(u32, str); 72] = [
+    (0x0300, "AÀEÈIÌOÒUÙaàeèiìoòuùÜǛüǜNǸnǹЕЀИЍеѐиѝĒḔēḕŌṐōṑWẀwẁÂẦâầĂẰăằÊỀêềÔỒôồƠỜơờƯỪưừYỲyỳἀἂἁἃἈἊἉἋἐἒἑἓἘἚἙἛἠἢἡἣἨἪἩἫἰἲἱἳἸἺἹἻὀὂὁὃὈὊὉὋὐὒὑὓὙὛὠὢὡὣὨὪὩὫαὰεὲηὴιὶοὸυὺωὼΑᾺΕῈΗῊ᾿῍ϊῒΙῚ῾῝ϋῢΥῪ¨῭ΟῸΩῺ")
+    (0x0301, "AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýCĆcćLĹlĺNŃnńRŔrŕSŚsśZŹzźÜǗüǘGǴgǵÅǺåǻÆǼæǽØǾøǿ¨΅ΑΆΕΈΗΉΙΊΟΌΥΎΩΏϊΐαάεέηήιίϋΰοόυύωώϒϓГЃКЌгѓкќÇḈçḉĒḖēḗÏḮïḯKḰkḱMḾmḿÕṌõṍŌṒōṓPṔpṕŨṸũṹWẂwẃÂẤâấĂẮăắÊẾêếÔỐôốƠỚơớƯỨưứἀἄἁἅἈἌἉἍἐἔἑἕἘἜἙἝἠἤἡἥἨἬἩἭἰἴἱἵἸἼἹἽὀὄὁὅὈὌὉὍὐὔὑὕὙὝὠὤὡὥὨὬὩὭ᾿῎῾῞")
+    (0x0302, "AÂEÊIÎOÔUÛaâeêiîoôuûCĈcĉGĜgĝHĤhĥJĴjĵSŜsŝWŴwŵYŶyŷZẐzẑẠẬạậẸỆẹệỌỘọộ")
+    (0x0303, "AÃNÑOÕaãnñoõIĨiĩUŨuũVṼvṽÂẪâẫĂẴăẵEẼeẽÊỄêễÔỖôỗƠỠơỡƯỮưữYỸyỹ")
+    (0x0304, "AĀaāEĒeēIĪiīOŌoōUŪuūÜǕüǖÄǞäǟȦǠȧǡÆǢæǣǪǬǫǭÖȪöȫÕȬõȭȮȰȯȱYȲyȳИӢиӣУӮуӯGḠgḡḶḸḷḹṚṜṛṝαᾱΑᾹιῑΙῙυῡΥῩ")
+    (0x0306, "AĂaăEĔeĕGĞgğIĬiĭOŎoŏUŬuŭУЎИЙийуўЖӁжӂАӐаӑЕӖеӗȨḜȩḝẠẶạặαᾰΑᾸιῐΙῘυῠΥῨ")
+    (0x0307, "CĊcċEĖeėGĠgġIİZŻzżAȦaȧOȮoȯBḂbḃDḊdḋFḞfḟHḢhḣMṀmṁNṄnṅPṖpṗRṘrṙSṠsṡŚṤśṥŠṦšṧṢṨṣṩTṪtṫWẆwẇXẊxẋYẎyẏſẛ𐗒𐗉𐗚𐗤")
+    (0x0308, "AÄEËIÏOÖUÜaäeëiïoöuüyÿYŸΙΪΥΫιϊυϋϒϔЕЁІЇеёіїАӒаӓӘӚәӛЖӜжӝЗӞзӟИӤиӥОӦоӧӨӪөӫЭӬэӭУӰуӱЧӴчӵЫӸыӹHḦhḧÕṎõṏŪṺūṻWẄwẅXẌxẍtẗ")
+    (0x0309, "AẢaảÂẨâẩĂẲăẳEẺeẻÊỂêểIỈiỉOỎoỏÔỔôổƠỞơởUỦuủƯỬưửYỶyỷ")
+    (0x030A, "AÅaåUŮuůwẘyẙ")
+    (0x030B, "OŐoőUŰuűУӲуӳ")
+    (0x030C, "CČcčDĎdďEĚeěLĽlľNŇnňRŘrřSŠsšTŤtťZŽzžAǍaǎIǏiǐOǑoǒUǓuǔÜǙüǚGǦgǧKǨkǩƷǮʒǯjǰHȞhȟ")
+    (0x030F, "AȀaȁEȄeȅIȈiȉOȌoȍRȐrȑUȔuȕѴѶѵѷ")
+    (0x0311, "AȂaȃEȆeȇIȊiȋOȎoȏRȒrȓUȖuȗ")
+    (0x0313, "αἀΑἈεἐΕἘηἠΗἨιἰΙἸοὀΟὈυὐωὠΩὨρῤ")
+    (0x0314, "αἁΑἉεἑΕἙηἡΗἩιἱΙἹοὁΟὉυὑΥὙωὡΩὩρῥΡῬ")
+    (0x031B, "OƠoơUƯuư")
+    (0x0323, "BḄbḅDḌdḍHḤhḥKḲkḳLḶlḷMṂmṃNṆnṇRṚrṛSṢsṣTṬtṭVṾvṿWẈwẉZẒzẓAẠaạEẸeẹIỊiịOỌoọƠỢơợUỤuụƯỰưựYỴyỵ")
+    (0x0324, "UṲuṳ")
+    (0x0325, "AḀaḁ")
+    (0x0326, "SȘsșTȚtț")
+    (0x0327, "CÇcçGĢgģKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţEȨeȩDḐdḑHḨhḩ")
+    (0x0328, "AĄaąEĘeęIĮiįUŲuųOǪoǫ")
+    (0x032D, "DḒdḓEḘeḙLḼlḽNṊnṋTṰtṱUṶuṷ")
+    (0x032E, "HḪhḫ")
+    (0x0330, "EḚeḛIḬiḭUṴuṵ")
+    (0x0331, "BḆbḇDḎdḏKḴkḵLḺlḻNṈnṉRṞrṟTṮtṯZẔzẕhẖ")
+    (0x0338, "←↚→↛↔↮⇐⇍⇔⇎⇒⇏∃∄∈∉∋∌∣∤∥∦∼≁≃≄≅≇≈≉=≠≡≢≍≭<≮>≯≤≰≥≱≲≴≳≵≶≸≷≹≺⊀≻⊁⊂⊄⊃⊅⊆⊈⊇⊉⊢⊬⊨⊭⊩⊮⊫⊯≼⋠≽⋡⊑⋢⊒⋣⊲⋪⊳⋫⊴⋬⊵⋭")
+    (0x0342, "ἀἆἁἇἈἎἉἏἠἦἡἧἨἮἩἯἰἶἱἷἸἾἹἿὐὖὑὗὙὟὠὦὡὧὨὮὩὯαᾶ¨῁ηῆ᾿῏ιῖϊῗ῾῟υῦϋῧωῶ")
+    (0x0345, "ἀᾀἁᾁἂᾂἃᾃἄᾄἅᾅἆᾆἇᾇἈᾈἉᾉἊᾊἋᾋἌᾌἍᾍἎᾎἏᾏἠᾐἡᾑἢᾒἣᾓἤᾔἥᾕἦᾖἧᾗἨᾘἩᾙἪᾚἫᾛἬᾜἭᾝἮᾞἯᾟὠᾠὡᾡὢᾢὣᾣὤᾤὥᾥὦᾦὧᾧὨᾨὩᾩὪᾪὫᾫὬᾬὭᾭὮᾮὯᾯὰᾲαᾳάᾴᾶᾷΑᾼὴῂηῃήῄῆῇΗῌὼῲωῳώῴῶῷΩῼ")
+    (0x0653, "اآ")
+    (0x0654, "اأوؤيئەۀہۂےۓ")
+    (0x0655, "اإ")
+    (0x093C, "नऩरऱळऴ")
+    (0x09BE, "েো")
+    (0x09D7, "েৌ")
+    (0x0B3E, "େୋ")
+    (0x0B56, "େୈ")
+    (0x0B57, "େୌ")
+    (0x0BBE, "ெொேோ")
+    (0x0BD7, "ஒஔெௌ")
+    (0x0C56, "ెై")
+    (0x0CC2, "ೆೊ")
+    (0x0CD5, "ಿೀೆೇೊೋ")
+    (0x0CD6, "ೆೈ")
+    (0x0D3E, "െൊേോ")
+    (0x0D57, "െൌ")
+    (0x0DCA, "ෙේොෝ")
+    (0x0DCF, "ෙො")
+    (0x0DDF, "ෙෞ")
+    (0x102E, "ဥဦ")
+    (0x1B35, "ᬅᬆᬇᬈᬉᬊᬋᬌᬍᬎᬑᬒᬺᬻᬼᬽᬾᭀᬿᭁᭂᭃ")
+    (0x3099, "かがきぎくぐけげこごさざしじすずせぜそぞただちぢつづてでとどはばひびふぶへべほぼうゔゝゞカガキギクグケゲコゴサザシジスズセゼソゾタダチヂツヅテデトドハバヒビフブヘベホボウヴワヷヰヸヱヹヲヺヽヾ")
+    (0x309A, "はぱひぴふぷへぺほぽハパヒピフプヘペホポ")
+    (0x110BA, "𑂙𑂚𑂛𑂜𑂥𑂫")
+    (0x11127, "𑄱𑄮𑄲𑄯")
+    (0x1133E, "𑍇𑍋")
+    (0x11357, "𑍇𑍌")
+    (0x113B8, "𑏅𑎸")
+    (0x113BB, "𑎄𑎅")
+    (0x113C2, "𑎋𑎎𑏅𑏂")
+    (0x113C9, "𑎂𑎃𑎐𑎑𑏅𑏉")
+    (0x114B0, "𑒹𑒼")
+    (0x114BA, "𑒹𑒻")
+    (0x114BD, "𑒹𑒾")
+    (0x115AF, "𑖸𑖺𑖹𑖻")
+    (0x11930, "𑤵𑤸")
+    (0x1611E, "𖄡𖄞")
+    (0x1611F, "𖄦𖄩𖄤𖄡𖄦𖄢𖄧")
+    (0x16120, "𖄨𖄡𖄨")
+    (0x16129, "𖄡𖄩")
+    (0x16D67, "𖵨𖵧𖵣𖵩𖵩𖵪")
+]
+
+const HANGUL: u32 = 0xAC00
+
+/// `s` with each letter and its marks in one character where there is one, as Unicode's NFC has them.
+pub fn compose(s: str) -> str {
+    let wide = false
+    for b in std.bytes.of_str(s) { if b >= 128 { wide = true } }
+    if !wide { return s.clone() }
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        if out.is_empty() { out.push(code); continue }
+        let last = out[out.len() - 1]
+        if joined(last, code) is .Some(one) { out[out.len() - 1] = one } else { out.push(code) }
+    }
+    let made = ""
+    for code in out { std.text.push_scalar(mut made, code) }
+    made
+}
+
+priv fn joined(a: u32, mark: u32) -> Option<u32> {
+    // Korean syllables follow a rule: a first letter and a vowel, and then a last letter.
+    if a >= 0x1100 && a < 0x1113 && mark >= 0x1161 && mark < 0x1176 { return .Some(HANGUL + ((a - 0x1100) * 21 + mark - 0x1161) * 28) }
+    if a >= HANGUL && a < 0xD7A4 && (a - HANGUL) % 28 == 0 && mark > 0x11A7 && mark < 0x11C3 { return .Some(a + mark - 0x11A7) }
+    if mark < 0x0300 { return .None }
+    for m in MARKS {
+        if m.0 != mark { continue }
+        let found = false
+        let base = true
+        for c in m.1.chars() {
+            let code: u32 = c
+            if found { return .Some(code) }
+            if base && code == a { found = true }
+            base = !base
+        }
+        return .None
+    }
+    .None
+}
+
+/// A path or link in the form two of them are compared in: small letters, and marks joined.
+pub fn folded(s: str) -> str {
+    // The one letter whose small form takes two characters, in Obsidian's language too.
+    std.text.lower(compose(s).replace("\u{130}", "i\u{307}"))
+}

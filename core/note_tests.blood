@@ -59,3 +59,26 @@ test "nested properties are shown and marked" {
     let p = parse_props("a:\n  b: 1\n  c: [x, y]\nd:\n  - e: 2\n  - f\ng: [h]\n")
     assert p[0].odd == "{\"b\": \"1\", \"c\": [\"x\", \"y\"]}" && p[1].odd == "[{\"e\": \"2\"}, \"f\"]" && p[2].odd.is_empty()
 }
+
+priv fn targets(text: str) -> str { std.text.join([r.link.label.clone() for r in parse_note(text).refs], " ") }
+
+test "links count where Obsidian counts them" {
+    assert targets("%% [[T|comment]] %% ^[a [[T|foot]]] [[T|plain]]") == "comment foot plain"
+    assert targets("<!-- [[T|no]] --> [[T|yes]]\n<!--\n[[T|no]]\n-->\n[[T|also]]") == "yes also"
+    assert targets("text\n\n    [[T|no]]\n\n- item\n\n    [[T|yes]]\n\ntext\n\n\t[[T|no]]") == "yes"
+    assert targets("> ```\n> [[T|no]]\n> ```\n> [[T|yes]]") == "yes"
+    assert targets("<div>\n[[T|no]]\n</div>\n\n<b>[[T|yes]]</b>") == "yes"
+    assert targets("`[[T|no]]` \\[[T|no]]\n```\n[[T|no]]\n```\n| [[T\\|cell]] |") == "cell"
+}
+
+test "a link in the properties is the whole of a quoted value" {
+    assert targets("---\na: \"[[T|one]]\"\nb: \"see [[T|no]] here\"\nc: [[T|no]]\nd: ['[[T|two]]', \"[[T|three]]\"]\ne:\n  - \"[[T|four]]\"\n# \"[[T|no]]\"\nf: \"[five](T.md)\"\n---\n") == "one two three four five"
+}
+
+test "a byte order mark hides neither properties nor headings" {
+    let text = "\u{FEFF}---\ntags: [a]\n---\n# Top\n[[T]]"
+    let n = parse_note(text)
+    assert n.props.len() == 1 && n.tags == ["a"] && n.headings[0].text == "Top" && n.refs.len() == 1
+    assert parse_note("\u{FEFF}# Top").headings.len() == 1
+    assert set_prop("\u{FEFF}Body", "a", ["1"], false) == "\u{FEFF}---\na: 1\n---\nBody"
+}

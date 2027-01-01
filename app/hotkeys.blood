@@ -10,7 +10,7 @@ pub struct KeyChoice {
 }
 
 /// Every command: its name, Obsidian's id for it, and its usual keys as `cmd shift f`.
-pub const COMMANDS: [(str, str, str); 93] = [
+pub const COMMANDS: [(str, str, str); 94] = [
     ("Open quick switcher", "switcher:open", "cmd o"),
     ("Open command palette", "command-palette:open", "cmd p"),
     ("Open settings", "app:open-settings", "cmd ,"),
@@ -30,6 +30,7 @@ pub const COMMANDS: [(str, str, str); 93] = [
     ("Move file to another folder", "file-explorer:move-file", ""),
     ("Make a copy of the current file", "file-explorer:duplicate-file", ""),
     ("Reveal file in Finder", "open-with-default-app:show", ""),
+    ("Insert attachment", "editor:attach-file", ""),
     ("Add file property", "markdown:add-metadata-property", "cmd ;"),
     ("Toggle reading view", "markdown:toggle-preview", "cmd e"),
     ("Toggle Live Preview/Source mode", "editor:toggle-source", ""),

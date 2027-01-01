@@ -39,10 +39,11 @@ priv fn member_end(lines: Vec<str>, at: u64, end: u64, indent: u64) -> u64 {
     while z < end {
         let l = lines[z]
         let deep = spaces(l) > indent || (spaces(l) == indent && (cut(l, indent, l.len()) == "-" || cut(l, indent, l.len()).starts_with("- ")))
-        if !deep && !l.trim().is_empty() { break }
+        // A comment may stand between two items.
+        if !deep && !l.trim().is_empty() && !l.starts_with("#") { break }
         z += 1
     }
-    while z > at + 1 && lines[z - 1].trim().is_empty() { z -= 1 }
+    while z > at + 1 && (lines[z - 1].trim().is_empty() || lines[z - 1].starts_with("#")) { z -= 1 }
     z
 }
 
@@ -83,7 +84,9 @@ priv fn checked(text: str, move next: str, was: str, key: str) -> Option<str> {
 /// `set_prop`, or `None` when that can't be done without harming the rest.
 pub fn put_prop(text: str, key: str, values: Vec<str>, list: bool) -> Option<str> {
     let .Some(next) = checked(text, set_prop(text, key, values, list), key, key) else { return .None }
-    for p in parse_note(next).props { if p.key == key { return .Some(next) } }
+    let want: Vec<str> = if !list && !values.is_empty() && values[0].is_empty() { [] } else if list { [v.clone() for v in values] } else { values.slice(0, std.num.min(values.len(), 1)) }
+    // It has to read back as what was asked for.
+    for p in parse_note(next).props { if p.key == key && p.values == want { return .Some(next) } }
     .None
 }
 
@@ -111,6 +114,120 @@ pub fn prop_source(text: str, key: str) -> str {
     if prop_lines(lines, key) is .Some(at) { "${std.text.join(lines.slice(at.0, at.1), "\n")}\n" } else { "" }
 }
 
+/// A value and what follows it on its line: the spaces and the comment after it.
+priv fn split_comment(s: str) -> (str, str) {
+    let quote: u8 = 0
+    // Whether a quote here would start a string, rather than be a letter of one.
+    let fresh = true
+    let end = s.len()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote && !(quote == '"' && s.byte(i - 1) == '\\') { quote = 0 }
+            continue
+        }
+        if c == '#' && (i == 0 || is_space(s.byte(i - 1))) { end = i; break }
+        if fresh && (c == '"' || c == '\'') { quote = c }
+        if !is_space(c) { fresh = c == '[' || c == ',' || c == '{' }
+    }
+    while end > 0 && is_space(s.byte(end - 1)) { end -= 1 }
+    (cut(s, 0, end).trim(), cut(s, end, s.len()).trim_end())
+}
+
+/// `value` in the quotes `old` has, if it has any. Text like `"1.10"` would turn into a number without them.
+priv fn as_before(value: str, old: str) -> str {
+    if old.starts_with("'") && !value.contains("\n") && !value.contains("\t") { return "'${value.replace("'", "''")}'" }
+    if old.starts_with("\"") { return "\"${value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t")}\"" }
+    yaml_word(value)
+}
+
+/// `yaml_word` between the brackets of `[a, b]`, where a comma and brackets mean more.
+priv fn bracket_word(value: str) -> str {
+    for bad in [",", "[", "]", "{", "}"] { if value.contains(bad) { return as_before(value, "\"") } }
+    yaml_word(value)
+}
+
+/// The items of `[a, b]` as they are written, or `None` when one holds other lists.
+priv fn bracket_items(inner: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    if inner.trim().is_empty() { return .Some(out) }
+    let (quote, from): (u8, u64) = (0, 0)
+    for i in 0..inner.len() {
+        let c = inner.byte(i)
+        if quote != 0 { if c == quote && !(quote == '"' && inner.byte(i - 1) == '\\') { quote = 0 }; continue }
+        if (c == '"' || c == '\'') && cut(inner, from, i).trim().is_empty() { quote = c }
+        if c == '[' || c == ']' || c == '{' || c == '}' { return .None }
+        if c == ',' { out.push(cut(inner, from, i).trim()); from = i + 1 }
+    }
+    let last = cut(inner, from, inner.len()).trim()
+    if !last.is_empty() { out.push(move last) }
+    .Some(out)
+}
+
+/// Property `key`, on the lines `at`, with `values` written the way the old ones are: their quotes,
+/// brackets, indents and comments stay, and so do the items that aren't changed. `None` when it is
+/// written in a way this doesn't follow.
+priv fn kept_style(text: str, lines: Vec<str>, at: (u64, u64), key: str, values: Vec<str>, list: bool) -> Option<Vec<str>> {
+    let was = [if l.ends_with("\r") { cut(l, 0, l.len() - 1) } else { l.clone() } for l in lines.slice(at.0, at.1)]
+    let colon = colon_of(was[0], 0, key)?
+    let head = cut(was[0], 0, colon + 1)
+    let (value, note) = split_comment(cut(was[0], colon + 1, was[0].len()))
+    let old: Vec<str> = []
+    for p in parse_note(text).props { if p.key == key { if !p.odd.is_empty() || (p.list != list && !value.is_empty()) { return .None }; old = p.values.clone() } }
+    if !list {
+        for odd in ["[", "{", "|", ">", "&", "*", "!"] { if value.starts_with(odd) { return .None } }
+        if was.len() != 1 { return .None }
+        if values.is_empty() || values[0].is_empty() { return .Some(["$head$note"]) }
+        return .Some(["$head ${as_before(values[0], value)}$note"])
+    }
+    // What is the same at the start and at the end stays; only the middle is written anew.
+    let (n, m) = (old.len(), values.len())
+    let first: u64 = 0
+    while first < n && first < m && old[first] == values[first] { first += 1 }
+    let last: u64 = 0
+    while last < n - first && last < m - first && old[n - 1 - last] == values[m - 1 - last] { last += 1 }
+    if was.len() == 1 {
+        if !value.starts_with("[") || !value.ends_with("]") { return .None }
+        let items = bracket_items(cut(value, 1, value.len() - 1))?
+        if items.len() != n { return .None }
+        let out = items.slice(0, first)
+        for v in values.slice(first, m - last) { out.push(if n == m && items[first].starts_with("\"") { as_before(v, items[first]) } else { bracket_word(v) }) }
+        for i in items.slice(n - last, n) { out.push(i.clone()) }
+        return .Some(["$head [${std.text.join(out, ", ")}]$note"])
+    }
+    if !value.is_empty() { return .None }
+    let at_line: Vec<u64> = []
+    for i in 1..was.len() {
+        let l = was[i].trim()
+        if l.starts_with("- ") { at_line.push(i) } else if !l.is_empty() && !l.starts_with("#") { return .None }
+    }
+    if at_line.len() != n || n == 0 { return .None }
+    let pad = cut(was[at_line[0]], 0, spaces(was[at_line[0]]))
+    let out: Vec<str> = []
+    let put = false
+    for i in 0..was.len() {
+        let item: Option<u64> = .None
+        for j in 0..n { if at_line[j] == i { item = .Some(j) } }
+        if item is .Some(j) && j >= first && j < n - last {
+            // One item in place of another keeps its quotes and its comment.
+            if n == m {
+                let (raw, said) = split_comment(cut(was[i], spaces(was[i]) + 2, was[i].len()))
+                out.push("$pad- ${as_before(values[j], raw)}$said")
+            } else if !put { for v in values.slice(first, m - last) { out.push("$pad- ${yaml_word(v)}") } }
+            put = true
+            continue
+        }
+        out.push(was[i].clone())
+        // New items at the end, or between two that stay.
+        let next = if item is .Some(j) { j + 1 } else { 0 }
+        if !put && first == n - last && next == first && (next > 0 || i == 0) {
+            for v in values.slice(first, m - last) { out.push("$pad- ${yaml_word(v)}") }
+            put = true
+        }
+    }
+    .Some(out)
+}
+
 /// Sets property `key` of a note. No values leaves the property there but empty.
 pub fn set_prop(text: str, key: str, values: Vec<str>, list: bool) -> str {
     let name = yaml_word(key)
@@ -121,10 +238,16 @@ pub fn set_prop(text: str, key: str, values: Vec<str>, list: bool) -> str {
     } else { put.push(if values.is_empty() || values[0].is_empty() { "$name:" } else { "$name: ${yaml_word(values[0])}" }) }
     let lines = text.split("\n")
     let end = closing(lines)
-    if end == 0 { return "---\n${std.text.join(put, "\n")}\n---\n$text" }
+    if end == 0 {
+        let top = bom(text)
+        let nl = if lines.len() > 1 && lines[0].ends_with("\r") { "\r\n" } else { "\n" }
+        return "${cut(text, 0, top)}---$nl${std.text.join(put, nl)}$nl---$nl${cut(text, top, text.len())}"
+    }
+    let at = prop_lines(lines, key)
+    if at is .Some(a) { if kept_style(text, lines, a, key, values, list) is .Some(same) { put = move same } }
     // A file with Windows line endings keeps them.
     if lines[0].ends_with("\r") { put = ["$p\r" for p in put] }
-    if prop_lines(lines, key) is .Some(at) { return splice_lines(lines, at.0, at.1, put) }
+    if at is .Some(a) { return splice_lines(lines, a.0, a.1, put) }
     splice_lines(lines, end, end, put)
 }
 

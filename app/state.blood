@@ -27,6 +27,8 @@ pub enum Job {
     Duplicate { path: str }
     Copy { text: str }
     Paste
+    /// Puts files into the vault and links them in the open note, or asks which ones when there are none.
+    Attach { files: Vec<str> }
     OpenUrl { url: str }
     /// Shows an attachment in Finder.
     Reveal { path: str }
@@ -637,9 +639,9 @@ priv fn jump(mut s: State, sub: str) {
         say(mut s, "This footnote has no text yet")
         return
     }
-    let want = std.text.ascii_lower_str(bloodmark.core.base_name(sub.replace("#", "/")))
+    let want = bloodmark.core.last_part(sub)
     for h in note.headings {
-        if std.text.ascii_lower_str(h.text) == want {
+        if bloodmark.core.folded(h.text) == want {
             go_line(mut s, h.line)
             return
         }
@@ -741,7 +743,7 @@ pub fn State.suggest(s: State) -> Vec<(str, str)> {
     }
     for i in 0..s.index.files.len() {
         let f = s.index.files[i]
-        all.push((if f.note { bloodmark.core.strip_md(f.path) } else { f.path.clone() }, if f.note { s.index.link_text(i) } else { bloodmark.core.base_name(f.path) }))
+        all.push((if f.note { bloodmark.core.strip_md(f.path) } else { f.path.clone() }, s.index.link_text(i, t.path, s.config.links)))
     }
     let best = rank(move all, bloodmark.core.cut(t.buf.text, at, t.buf.caret))
     best.slice(0, std.num.min(best.len(), 8))
@@ -825,6 +827,7 @@ pub fn run_command(mut s: State, name: str) {
         "Make a copy of the current file" => on_file(mut s, false)
         "Reveal file in Finder" => on_file(mut s, true)
         "Search in all files" => update(mut s, .ShowLeft(.Search))
+        "Insert attachment" => { if s.takes_files() { s.jobs.push(.Attach { files: [] }) } else { say(mut s, "Open a note to write in first") } }
         "Add file property" => update(mut s, .Prop(.Add))
         "Toggle reading view" => update(mut s, .ToggleMode)
         "Toggle Live Preview/Source mode" => update(mut s, .SourceMode)

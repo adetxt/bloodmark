@@ -24,13 +24,14 @@ What the app does in detail, one part at a time. For what it is and how to insta
 ![Two versions of a note side by side, with buttons to keep mine, keep theirs or edit the result](images/conflict-compare.png)
 
 - Deleted notes and folders move to `.trash` in the vault.
-- Renaming or moving a note or folder updates the links and canvas cards that would otherwise break.
+- Renaming or moving a note, folder or attachment updates the links and canvas cards that would otherwise break, or lead to another
+  file of the same name. Only the address in a link changes, and it is written by the vault's "New link format" in Obsidian.
 - bloodmark has its own look, after blood-lang.org: black, red ink stamps and one fixed-width typeface, with a light side.
   "Colors" in the settings can use the vault's Obsidian theme
   instead, with the CSS snippets switched on there and the accent color.
   Fonts, spacing, a theme's options and rules for single parts of the window aren't read. For Minimal, its standard colors
   and heading sizes are built in. `Change theme` in the command list picks another installed theme, for bloodmark only.
-- Obsidian isn't needed. In a vault that has its `.obsidian` folder, bloodmark reads that for the theme, daily notes, templates, homepage, graph settings, hotkeys, bookmarks and slash commands. It never writes there.
+- Obsidian isn't needed. In a vault that has its `.obsidian` folder, bloodmark reads that for the theme, daily notes, templates, homepage, graph settings, hotkeys, bookmarks, slash commands, and where attachments go. It never writes there.
 - "Notes" in the settings has the daily notes folder, name and template, the templates folder and the first note to open.
   One you haven't changed follows `.obsidian`.
 - What you set in bloodmark, the open tabs and panes, and bookmarks made here are kept in `~/Library/Application Support/bloodmark/vaults`,
@@ -58,6 +59,8 @@ open them in a browser. No cookies are sent or kept, and no scripts of the page 
 
 ## Pictures, PDFs, sound and video
 
+- Paste a picture or files copied in Finder into a note, or run `Insert attachment` to pick some. They are copied to the folder set in
+  Obsidian under "Default location for new attachments", and linked the way its settings for links say. Files can't be dragged in from Finder.
 - PDFs open in a tab, and `![[File.pdf#page=3]]` shows a page in a note. Pinch or ⌘-scroll to zoom. Text in a PDF can't be selected or searched.
 - Sounds play in a tab, in a note and on a canvas card. Click the line to move to another place.
 - Videos show a still. Click it to play the video in your Mac's own player.
@@ -110,6 +113,7 @@ A note starts with its name and its properties, as in Obsidian. Source mode show
 
 - Click the name to rename the note. Links to it are updated.
 - Click a value to write it. Enter or a click elsewhere saves, Tab saves and goes to the next property, Escape cancels. × removes an item from a list.
+  The quotes, brackets, order and comments in the file stay as they were.
 - Click a property's name to rename it, or its icon to change its type, or cut, copy, paste or remove it.
 - "Add property" or ⌘; adds one, and so does typing `---` twice at the top of a note.
 - Click "Properties" to fold them away until you quit.
@@ -210,7 +214,7 @@ other programs.
 `app/` is state, disk and views; `main.blood` is the window loop and `listen.blood` the background reader.
 
 `bloodmark VAULT --shot FILE.png [STEP...]` runs steps such as `open:Note.md`, `type:text`,
-`wait:5`, `find:replace`, `seek:text`, `rclick:X,Y`, `hover:X,Y` (with ⌘ held), `drag:X,Y,X,Y`, `view:N`, `keys:WORDS`, `cam:X,Y,ZOOM`, `pinch:X,Y,PERCENT`, `print:/path/File.pdf` or `graph`, writes a screenshot and quits.
+`wait:5`, `find:replace`, `seek:text`, `rclick:X,Y`, `hover:X,Y` (with ⌘ held), `drag:X,Y,X,Y`, `view:N`, `keys:WORDS`, `cam:X,Y,ZOOM`, `pinch:X,Y,PERCENT`, `print:/path/File.pdf`, `attach:/path/File.png` or `graph`, writes a screenshot and quits.
 `stay:N` runs on for N seconds after the clicks and drags, so that they are saved. `run:COMMAND` runs a command by its name.
 The remembered tabs and settings are left out unless one of the steps is `remember`.
 Steps act on the vault for real: typing is saved and drags move files.
