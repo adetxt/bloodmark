@@ -7,8 +7,9 @@ Package {
             "NSApplication", "NSMagnificationGestureRecognizer", "sharedApplication", "mainWindow", "windows", "firstObject", "lastObject"
             "contentView", "subviews", "new", "addGestureRecognizer:", "magnification", "setMagnification:", "locationInView:"
             "NSWorkspace", "sharedWorkspace", "accessibilityDisplayShouldReduceMotion"
+            "bloodmark_menu_*"
         ]
-        macos: Link { frameworks: ["AppKit"] }
+        macos: Link { c_sources: ["mac/menu.m"], c_flags: ["-std=c23", "-fobjc-arc"], frameworks: ["AppKit"] }
     }
     grants: [Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
     deps: [
@@ -30,5 +31,6 @@ Package {
         Dep { name: "pdf", source: .Blood }
         Dep { name: "text.font", source: .Blood }
         Dep { name: "diff", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Dep { name: "semver", source: .Blood }
     ]
 }

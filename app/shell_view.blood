@@ -36,7 +36,7 @@ pub fn hold_id() -> ui.Id { ui.key("window").child("modal").child("card") }
 priv fn State.dialog_id(s: State) -> ui.Id {
     if s.modal == .Spotlight { return spot_id() }
     if s.modal == .Conflict { return if s.merging() { result_id() } else { hold_id() } }
-    let field = match s.modal { .Delete | .Plugins | .History => false, .Settings => s.settings == .Hotkeys, _ => true }
+    let field = match s.modal { .Delete | .Plugins | .History | .About => false, .Settings => s.settings == .Hotkeys, _ => true }
     if s.modal == .Settings && s.settings == .Notes { return place_id(PLACES[0].0) }
     if s.modal == .Settings && s.listening is .Some(_) { listen_id() } else if field { query_id() } else { hold_id() }
 }
@@ -787,7 +787,10 @@ priv fn dock(s: State, mut v: ui.View<Msg>, look: Look, w: f32) {
         dock_item(mut v, look, "graph", "git-fork", "graph", "Open graph view", "", wide, t.graph, .Graph)
         dock_item(mut v, look, "tmpl", "files", "template", "Insert template", "", wide, false, .Show(.Templates))
         v.space()
-        v.row("status", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => status(s, mut v, look, wide, std.num.max<f32>(w - (if wide { 760.0 } else { 390.0 }), 80.0)) }
+        v.row("status", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => status(s, mut v, look, wide, std.num.max<f32>(w - (if wide { 760.0 } else { 390.0 }) - (if s.updates.newer.is_empty() { 0.0 } else if wide { 110.0 } else { 33.0 }), 80.0)) }
+        if !s.updates.newer.is_empty() {
+            dock_item(mut v, look, "update", "arrow-up-right", s.updates.short(), "Update bloodmark to ${s.updates.newer}", "", wide, true, .About { check: false })
+        }
         icon_button(mut v, look, "theme", if s.dark { "sun" } else { "moon" }, "Toggle light and dark", false, .Theme)
         icon_button(mut v, look, "settings", "settings", "Open settings", false, .Show(.Settings))
     }
@@ -848,6 +851,10 @@ priv fn modal(s: State, mut v: ui.View<Msg>, look: Look) {
             }
             if s.modal == .Conflict {
                 if s.clash is .Some(c) { clash_card(s, c, mut v, look, wide - 24.0, std.num.clamp<f32>(size.h - 260.0, 200.0, 620.0)) }
+                return
+            }
+            if s.modal == .About {
+                about_card(s, mut v, look)
                 return
             }
             if s.modal == .Plugins {
@@ -1011,8 +1018,9 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let picked = msg is .Suggest(_) || msg is .Find(.Close) || msg is .MenuClose || msg is .MenuPick(_)
     // Search is opened by its keys, from the palette or from a menu.
     let finding = msg is .Find(.Open { .. }) || (if msg is .Run(at) { COMMANDS[at].0.starts_with("Search current") || COMMANDS[at].0.starts_with("Search and") } else { false })
-    // Typing in the settings leaves the keys where they are.
-    let tuned = msg is .Settings(_) && !(msg is .Settings(.Place { to: .Some(_), .. }))
+    // Typing in the settings leaves the keys where they are. A button pressed in a dialog gives them
+    // back, so that Escape still closes it.
+    let tuned = (msg is .Settings(_) && !(msg is .Settings(.Place { to: .Some(_), .. }))) || msg is .About { .. } || msg is .GetUpdate || msg is .HomePage || msg is .Update(_)
     let had_find = s.find.on
     let merged = s.merging()
     let had_menu = s.menu is .Some(_)

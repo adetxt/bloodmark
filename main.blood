@@ -74,6 +74,7 @@ priv fn run_job(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.
             if all.is_empty() { all = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Insert attachment"), prompt: .Some("Insert"), allows_multiple: true })? ?? [] }
             bloodmark.app.attach(mut s, all)?
         }
+        .Swap => { if bloodmark.app.restart_updated(mut s) { r.request_quit() } }
         .OpenUrl { url } => ui.desktop.open_url(url)?
         .Reveal { path } => ui.desktop.reveal_file("${s.vault}/$path")?
         .Random => { let (now, _) = bloodmark.app.clock()?; bloodmark.app.open_random(mut s, std.num.max<i64>(now, 0).to_u64()) }
@@ -181,6 +182,44 @@ priv fn play(mut s: bloodmark.app.State, mut p: Player, now: u64) needs { std.sy
     }
 }
 
+/// The program downloading a newer bloodmark.
+priv linear struct Getter { child: Option<std.sys.IoChild> }
+
+/// Starts and stops the download as the state asks, and keeps count of how far it is. Returns
+/// whether anything changed.
+priv fn get_update(mut s: bloodmark.app.State, mut g: Getter) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let wanted = s.updates.step == .Loading
+    if !wanted {
+        if std.mem.replace(mut g.child, .None) is .Some(old) { std.sys.IoChild.abort(move old); bloodmark.app.clear_update(s.updates.dir); return true }
+        return false
+    }
+    let dir = s.updates.dir.clone()
+    if g.child is .None {
+        let why = bloodmark.app.swap_trouble(s.updates.app)
+        if !why.is_empty() { bloodmark.app.update_failed(mut s, why); return true }
+        bloodmark.app.clear_update(dir)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            let child = std.sys.spawn_io(bloodmark.app.load_update(s.updates.newer, dir), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+            if std.mem.replace(mut g.child, .Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+        } catch { std.sys.IoError { .. } => bloodmark.app.update_failed(mut s, "The download couldn't be started") }
+        return true
+    }
+    let was = (s.updates.got, s.updates.total)
+    // Neither file is there at first.
+    if (try std.sys.Fs.read_text("$dir/head")).ok() is .Some(head) { s.updates.total = bloodmark.app.size_in(head) }
+    if (try std.sys.Fs.stat("$dir/new.zip")).ok() is .Some(now) { s.updates.got = now.len } else { s.updates.total = 0 }
+    let .Some(child) = std.mem.replace(mut g.child, .None) else { return false }
+    let over = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    if over is .Some(how) {
+        std.sys.IoChild.abort(move child)
+        if how == (std.sys.Exit.Code { code: 0 }) { s.updates.step = .Unpacking } else { bloodmark.app.update_failed(mut s, "The download failed") }
+        return true
+    }
+    if std.mem.replace(mut g.child, .Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+    was != (s.updates.got, s.updates.total)
+}
+
 /// Does errands until `errands` closes, beside the window: macOS takes a fifth of a second a page.
 priv fn help(errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>, vault: str, room: str, mark: str) needs { std.sys.Fs, std.sys.Process } {
     let last = bloodmark.app.OpenPaper {}
@@ -214,7 +253,7 @@ priv fn run_errands(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodm
             if pic.id.is_none() { pic.w = 0.0 }
             s.pictures.insert(key.clone(), pic)
             s.page_order.push(move key)
-        } else if f.cut.is_empty() { s.pictures.insert(bloodmark.app.page_key(f.path, f.page), bloodmark.app.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 }) }
+        } else if f.cut.is_empty() && f.release is .None && f.unpacked is .None { s.pictures.insert(bloodmark.app.page_key(f.path, f.page), bloodmark.app.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 }) }
         s.fetched(f)
         if s.page_order.len() > PAGES_KEPT {
             let shown: Set<str> = Set.new()
@@ -465,7 +504,7 @@ priv fn welcome(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.a
 }
 
 priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.app.State, asks: std.sync.Channel<bloodmark.app.Ask>, sights: std.sync.Channel<bloodmark.app.Sight>, news: News, errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>, shot: str, steps: Vec<str>, memory: Option<bloodmark.app.Memory>) -> u8
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, AppKit } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, AppKit, AppMenu } {
     let frames: u64 = 0
     // `wait:N` holds the screenshot for N seconds of normal running.
     let hold: u64 = 0
@@ -482,8 +521,11 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
     let noted = s.ticks
     let player = Player { child: .None, turn: 0, since: 0 }
     defer { let Player { child, .. } = move player; if move child is .Some(c) { std.sys.IoChild.abort(move c) } }
+    let getter = Getter { child: .None }
+    defer { let Getter { child } = move getter; if move child is .Some(c) { std.sys.IoChild.abort(move c) }; bloodmark.app.clear_update(s.updates.dir) }
     let zoom: u64 = 100
     let pad: Option<Trackpad> = .None
+    let menus = false
     // The step `ink` lets a screenshot run it too, and tells how fast its frames came.
     s.pours = shot.is_empty() || steps.contains("ink")
     let _ = exchange(mut s, asks, sights, news, steps, memory)
@@ -492,16 +534,22 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
         { st, mut sh => {
             show_window(mut sh)
             sh.every("tick", std.time.millis(1000), .Tick)
-            if st.reading || st.fetching { sh.every("poll", std.time.millis(50), .Poll) }
+            if st.reading || st.fetching || st.updates.step == .Loading { sh.every("poll", std.time.millis(50), .Poll) }
         } },
         { _w, st, mut v => bloodmark.app.draw(st, mut v) },
         { mut st, move msg, mut cmds => bloodmark.app.on(mut st, move msg, mut cmds) },
     ) {
+        if r.is_open(.Main) && !menus { menus = AppMenu.add() }
+        if menu_pick() is .Some(picked) {
+            let _ = r.send(mut s, .Main, move picked, { mut st, move msg, mut cmds => bloodmark.app.on(mut st, move msg, mut cmds) })
+            r.invalidate(.Main)
+        }
         let arrived = exchange(mut s, asks, sights, news, steps, memory)
         let ran = drain(mut s, mut r)
         let drawn = run_errands(mut s, mut r, errands, back)
         if s.ready && draw_tiles(mut s, mut r) { drawn = true }
         play(mut s, mut player, r.now_ns())
+        if get_update(mut s, mut getter) { drawn = true }
         if load_pictures(mut s, mut r) || ran || arrived || drawn {
             s.rev += 1
             r.invalidate(.Main)
@@ -586,7 +634,7 @@ priv fn locale() -> str needs { std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, std.os.Libc, AppKit } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, std.os.Libc, AppKit, AppMenu } {
         let args = std.os.args()
         let home = std.sys.Env.var("HOME") ?? ""
         let library = "$home/Library/Application Support"
@@ -618,6 +666,8 @@ pub fn main() -> u8 {
         }
         s.dates = bloodmark.core.date_order(locale())
         s.fonts = move fonts
+        s.updates.app = bloodmark.app.own_app()
+        s.updates.own = bloodmark.app.app_version(s.updates.app)
         bloodmark.app.recover(mut s)
         // A screenshot starts clean and leaves nothing behind, unless it is about just that.
         if !home.is_empty() && (shot.is_empty() || steps.contains("remember")) { s.memory_path = bloodmark.app.memory_file("$library/bloodmark", s.vault) }
@@ -636,6 +686,7 @@ pub fn main() -> u8 {
         std.sys.Fs.make_dir_all(room) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("PDFs can't be shown: $room can't be made") }
         let mark = "${std.time.wall_ns()}"
         s.room = room.clone()
+        s.updates.dir = "$room/update-$mark"
         let code: u8 = 0
         scope {
             let reader = fork { keep_reading(folder, asks, sights, news) }

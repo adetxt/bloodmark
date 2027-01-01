@@ -1,0 +1,158 @@
+/// Looking for a newer version.
+namespace bloodmark.app
+
+priv fn installed(own: str) -> State {
+    let s = State.new("/v")
+    s.updates.own = own.clone()
+    s.ready = true
+    s.clock = 100 * bloodmark.core.DAY_MS
+    s
+}
+
+priv fn asks(s: State) -> bool { if s.errand() is .Some(e) { e is .Release } else { false } }
+
+priv fn answer(mut s: State, newest: str) { s.fetched(Fetched { path: "", release: .Some(newest.clone()) }) }
+
+test "versions are read from the app and from a release's address" {
+    assert plist_version("<dict>\n<key>CFBundleName</key><string>x</string>\n<key>CFBundleShortVersionString</key><string>0.2.0</string>") == "0.2.0"
+    assert plist_version("") == "" && plist_version("<key>CFBundleShortVersionString</key>") == ""
+    assert release_version("https://github.com/adetxt/bloodmark/releases/tag/v0.3.0\n") == "0.3.0"
+    for bad in ["", "https://github.com/adetxt/bloodmark/releases", "https://github.com/adetxt/bloodmark/releases/tag/vnext", "https://example.org/v9.0.0"] { assert release_version(bad) == "" }
+    assert is_newer("0.10.0", "0.9.1") && !is_newer("0.2.0", "0.2.0") && !is_newer("0.1.0", "0.2.0") && !is_newer("1.0.0", "odd")
+}
+
+test "bloodmark looks for updates by itself only when that is on, once a day" {
+    let s = installed("0.2.0")
+    update(mut s, .Tick)
+    assert !s.prefs.updates && !asks(s)
+    update(mut s, .Settings(.Set { name: "updates", to: "on" }))
+    update(mut s, .Tick)
+    assert asks(s)
+    answer(mut s, "0.2.0")
+    update(mut s, .Tick)
+    assert !asks(s) && s.notice.is_empty() && s.updates.newer.is_empty()
+    s.clock += bloodmark.core.DAY_MS
+    update(mut s, .Tick)
+    assert asks(s)
+    // Offline it keeps quiet and tries again in an hour.
+    answer(mut s, "")
+    update(mut s, .Tick)
+    assert !asks(s) && s.notice.is_empty()
+    s.clock += HOUR_MS
+    update(mut s, .Tick)
+    assert asks(s)
+}
+
+test "a check by hand always says what came of it" {
+    let s = installed("0.2.0")
+    run_command(mut s, "Check for updates")
+    assert asks(s) && !s.prefs.updates
+    answer(mut s, "0.2.0")
+    assert !asks(s) && s.notice.contains("newest")
+    run_command(mut s, "Check for updates")
+    answer(mut s, "")
+    assert s.notice.contains("Couldn't")
+    // Run from source there is no version to compare.
+    let bare = installed("")
+    run_command(mut bare, "Check for updates")
+    assert !asks(bare) && bare.notice.contains("built app")
+}
+
+test "a newer version stays in the dock, which leads to the dialog" {
+    let r = rig("x")
+    r.s.updates.own = "0.2.0"
+    answer(mut r.s, "0.3.0")
+    assert r.s.updates.newer == "0.3.0" && r.s.facts.is_empty()
+    r.show()
+    r.press(ui.key("window").child("foot").child("dock").child("update"))
+    assert r.s.modal == .About && r.s.updates.step == .None
+}
+
+test "the setting for updates is in sight when the settings open" {
+    let r = rig("x")
+    run_command(mut r.s, "Open settings")
+    r.show()
+    let list = ui.key("window").child("modal").child("card").child("general")
+    r.press(list.child("updates").child("c0"))
+    assert r.s.prefs.updates
+    r.press(list.child("updates").child("c1"))
+    assert !r.s.prefs.updates
+}
+
+test "the dialog about bloodmark shows the version and checks for a newer one" {
+    let r = rig("x")
+    r.s.updates.own = "0.2.0"
+    let acts = hold_id().child("about").child("acts")
+    r.s.prefs.keys.push(KeyChoice { id: "bloodmark:about", chords: ["cmd j"] })
+    r.show()
+    r.key(.Char { ch: 'j' }, ui.Mods { cmd: true })
+    assert r.s.modal == .About && !asks(r.s)
+    r.press(acts.child("check"))
+    assert asks(r.s)
+    answer(mut r.s, "0.2.0")
+    // It is said in the dialog, not behind it.
+    assert r.s.updates.found.contains("newest") && r.s.notice.is_empty()
+    update(mut r.s, .About { check: true })
+    answer(mut r.s, "0.3.0")
+    r.show()
+    r.press(acts.child("page"))
+    assert r.s.jobs == [Job.OpenUrl { url: LATEST.clone() }]
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None
+    run_command(mut r.s, "About bloodmark")
+    assert r.s.modal == .About
+    // It doesn't take the place of a text being put together.
+    r.s.modal = .Conflict
+    update(mut r.s, .About { check: true })
+    assert r.s.modal == .Conflict && !asks(r.s)
+}
+
+test "a newer version is downloaded, checked and put in place only when asked" {
+    let r = rig("x")
+    r.s.updates.own = "0.2.0"
+    let acts = hold_id().child("about").child("acts")
+    update(mut r.s, .Update(.Get))
+    assert r.s.updates.step == .None
+    answer(mut r.s, "0.3.0")
+    assert r.s.updates.step == .None
+    update(mut r.s, .About { check: false })
+    r.show()
+    r.press(acts.child("get"))
+    assert r.s.updates.step == .Loading
+    r.s.updates.total = 4_400_000
+    r.s.updates.got = 1_100_000
+    assert r.s.updates.words() == "downloading 0.3.0, 1.1 of 4.4 MB" && r.s.updates.short() == "0.3.0, 25%"
+    // Looking again can't change what is being downloaded.
+    update(mut r.s, .About { check: true })
+    assert !asks(r.s)
+    r.show()
+    r.press(acts.child("stop"))
+    assert r.s.updates.step == .None && r.s.updates.newer == "0.3.0"
+    // One that is damaged can be tried again.
+    r.s.updates.step = .Unpacking
+    let asked = ""
+    if r.s.errand() is .Some(e) { if e is .Unpack { version, .. } { asked = version.clone() } }
+    assert asked == "0.3.0"
+    r.s.fetched(Fetched { path: "", unpacked: .Some("The download is damaged") })
+    assert r.s.updates.step == .None && r.s.updates.words().contains("damaged")
+    r.show()
+    r.press(acts.child("get"))
+    assert r.s.updates.step == .Loading && r.s.updates.trouble.is_empty()
+    r.s.updates.step = .Unpacking
+    r.s.fetched(Fetched { path: "", unpacked: .Some("") })
+    assert r.s.updates.step == .Ready && r.s.jobs.is_empty()
+    // What was typed is saved before the app is replaced.
+    update(mut r.s, .Edit { act: .Insert("new "), scroll: 0.0 })
+    r.show()
+    r.press(acts.child("restart"))
+    assert r.s.jobs.len() == 2 && r.s.jobs[0] is .Save { .. } && r.s.jobs[1] == .Swap
+}
+
+test "the size and checksum of a download are read" {
+    assert size_in("HTTP/2 302\r\ncontent-length: 0\r\n\r\nHTTP/2 200\r\nContent-Length: 98\r\n\r\nHTTP/2 302\r\n\r\nHTTP/2 200\r\ncontent-length: 4471296\r\n") == 4_471_296
+    assert size_in("") == 0 && size_in("HTTP/2 200\ncontent-length: 98\nHTTP/2 302\n") == 0
+    let data = std.bytes.of_str("abc")
+    assert sum_fits("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.zip", data.view_of())
+    assert !sum_fits("ca7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.zip", data.view_of()) && !sum_fits("", data.view_of())
+    assert megabytes(4_471_296) == "4.4" && megabytes(0) == "0.0"
+}

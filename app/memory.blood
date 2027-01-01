@@ -73,6 +73,9 @@ pub struct Prefs {
     pub slash: str = ""
     /// A pinch sizes a note's text.
     pub pinch: str = ""
+    /// Looks for a newer bloodmark once a day, which takes going online, and when it last did.
+    pub updates: bool = false
+    pub checked: i64 = 0
 }
 
 @derive(std.Json, Eq, Show)

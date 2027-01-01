@@ -39,9 +39,18 @@ What the app does in detail, one part at a time. For what it is and how to insta
 
 ## Going online
 
-bloodmark doesn't go online unless you turn on "Web pages on a canvas" in the settings. Then it loads the pages that the link
+bloodmark doesn't go online unless you ask it to, in one of two ways.
+
+"Web pages on a canvas" in the settings loads the pages that the link
 cards on an open canvas lead to, with their styles and pictures. Those sites see your internet address, as they do when you
 open them in a browser. No cookies are sent or kept, and no scripts of the page run. Links you click open in your browser.
+
+`Check for Updates…` in the bloodmark menu, or `Check for updates` in the command palette, asks GitHub for the newest release. "Check for updates" in the settings does that once a day while
+the vault is open; it is off until you turn it on. GitHub sees your internet address, but not your version or anything about your notes. A newer version shows in the
+bar at the bottom and in `About bloodmark`. `download` there gets it from GitHub; nothing is downloaded until you ask. bloodmark checks the file against the
+checksum published with it, and `restart to update` saves your notes, replaces the app and opens the vault again. If the app can't be replaced, the old one stays.
+Windows of other vaults keep running the old version until you close them.
+`About bloodmark` in the same menu shows the version you have.
 
 ## Tabs and panes
 
@@ -100,7 +109,7 @@ Search takes words, `"a phrase"`, `/a pattern/`, `OR`, `-` and brackets, and the
 
 ## Settings
 
-⌘, opens the settings: colors, light or dark, zoom, text size, line length, web pages on a canvas, the name and properties in the page, slash commands, version history, and the keys for every command.
+⌘, opens the settings: colors, light or dark, zoom, text size, line length, web pages on a canvas, checking for updates, the name and properties in the page, slash commands, version history, and the keys for every command.
 Going from dark to light and back, ink runs down the window. With "Reduce motion" on in macOS the colors change at once.
 Keys start from the ones set in Obsidian. A key given to the search of the Omnisearch or Vault search plugin opens the box that searches everything.
 
@@ -211,7 +220,7 @@ other programs.
 ## Work on it
 
 `blood check && blood test && blood lint`. `core/` is the note format, index and text editing;
-`app/` is state, disk and views; `main.blood` is the window loop and `listen.blood` the background reader.
+`app/` is state, disk and views; `main.blood` is the window loop, `mac/menu.m` adds to the app menu, and `listen.blood` the background reader.
 
 `bloodmark VAULT --shot FILE.png [STEP...]` runs steps such as `open:Note.md`, `type:text`,
 `wait:5`, `find:replace`, `seek:text`, `rclick:X,Y`, `hover:X,Y` (with ⌘ held), `drag:X,Y,X,Y`, `view:N`, `keys:WORDS`, `cam:X,Y,ZOOM`, `pinch:X,Y,PERCENT`, `print:/path/File.pdf`, `attach:/path/File.png` or `graph`, writes a screenshot and quits.

@@ -1,0 +1,271 @@
+/// Looks for a newer bloodmark: when asked, or once a day if the settings say so. It is downloaded
+/// and put in place of this one only when the user says so.
+namespace bloodmark.app
+
+/// GitHub answers this with the address of the newest release, which ends in its tag.
+pub const LATEST: str = "https://github.com/adetxt/bloodmark/releases/latest"
+const TAG: str = "https://github.com/adetxt/bloodmark/releases/tag/v"
+const NO_VERSION: str = "The app's version can't be read, so it can't check for updates"
+/// What a release is called, and the app in it.
+const FILES: str = "https://github.com/adetxt/bloodmark/releases/download/v"
+const BUNDLE: str = "local.bloodmark"
+const HOUR_MS: i64 = 3_600_000
+
+@derive(Copy, Eq, Show)
+pub enum UpdateStep { None, Loading, Unpacking, Ready }
+
+@derive(Copy, Eq, Show)
+pub enum UpdateMsg { Get, Stop, Restart }
+
+pub struct Updates {
+    /// The version of this app, or empty when it runs outside of one.
+    pub own: str = ""
+    /// A newer version that is out, or empty.
+    pub newer: str = ""
+    /// The helper has yet to answer, and whether the user waits for it.
+    pub asking: bool = false
+    pub by_hand: bool = false
+    /// What came of it, for the dialog about bloodmark.
+    pub found: str = ""
+    /// How far the newer version is, its bytes so far and in all, and why it can't be had.
+    pub step: UpdateStep = .None
+    pub got: u64 = 0
+    pub total: u64 = 0
+    pub trouble: str = ""
+    /// The app this program is in, or empty, and the folder a download goes to.
+    pub app: str = ""
+    pub dir: str = ""
+}
+
+/// The folder of the app this program is in, or empty when it is in none.
+pub fn own_app() -> str needs { std.sys.Process, std.sys.Stdio } {
+    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln(NO_VERSION); return "" } }
+    let end = bloodmark.core.find_at(own, ".app/Contents/MacOS/", 0) ?? return ""
+    bloodmark.core.cut(own, 0, end + 4)
+}
+
+/// The version of the app in folder `app`, or empty.
+pub fn app_version(app: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if app.is_empty() { return "" }
+    try { plist_version(std.sys.Fs.read_text("$app/Contents/Info.plist")?) } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln(NO_VERSION); "" }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln(NO_VERSION); "" }
+    }
+}
+
+fn plist_version(text: str) -> str { plist_value(text, "CFBundleShortVersionString") }
+
+priv fn plist_value(text: str, name: str) -> str {
+    let key = "<key>$name</key>"
+    let at = bloodmark.core.find_at(text, key, 0) ?? return ""
+    let a = (bloodmark.core.find_at(text, "<string>", at + key.len()) ?? return "") + 8
+    bloodmark.core.cut(text, a, bloodmark.core.find_at(text, "</string>", a) ?? return "").trim()
+}
+
+/// The version a release's address ends in, or empty when it isn't one of bloodmark's.
+fn release_version(url: str) -> str {
+    let to = url.trim()
+    if !to.starts_with(TAG) { return "" }
+    let v = bloodmark.core.cut(to, TAG.len(), to.len())
+    if (try semver.Version.parse(v)).is_ok() { v } else { "" }
+}
+
+fn is_newer(other: str, own: str) -> bool {
+    try { semver.Version.parse(other)? > semver.Version.parse(own)? } catch { semver.Error { .. } => false }
+}
+
+/// Asks GitHub for the address of the newest release. Nothing is sent along that says who asks.
+fn ask_release() -> str needs { std.sys.Process } {
+    let ask = std.sys.command("/usr/bin/curl")
+    ask.args = ["-q", "-sI", "--proto", "=https", "--connect-timeout", "5", "--max-time", "10", "-A", "Mozilla/5.0", "-o", "/dev/null", "-w", "%{redirect_url}", LATEST.clone()]
+    ask.timeout_ns = 14_000_000_000
+    let out = std.sys.Process.run(ask) catch { std.sys.IoError { .. } => return "", std.sys.Nonzero { .. } => return "" }
+    release_version(out.stdout)
+}
+
+/// The user wants to know now.
+fn check_updates(mut s: State) {
+    if s.updates.own.is_empty() { tell(mut s, "Only the built app can check for updates"); return }
+    s.updates.asking = true
+    s.updates.by_hand = true
+    s.updates.trouble = ""
+    tell(mut s, "Checking for updates")
+}
+
+/// Opens the dialog about bloodmark, and looks for a newer version if `check`.
+fn about(mut s: State, check: bool) {
+    // A text being put together from two versions would be lost.
+    if s.modal == .Conflict { say(mut s, "Finish or close this first"); return }
+    if s.modal != .About { s.updates.found = ""; s.modal = .About; s.menu = .None; s.listening = .None }
+    if check && s.updates.step == .None { check_updates(mut s) }
+}
+
+/// Says it in the dialog about bloodmark if that is open, or else in the dock.
+priv fn tell(mut s: State, text: str) { if s.modal == .About { s.updates.found = soft(text) } else { say(mut s, text) } }
+
+/// Asks by itself when that is turned on and a day has passed.
+fn updates_due(mut s: State) {
+    if !s.prefs.updates || !s.ready || s.updates.own.is_empty() || s.updates.asking || s.updates.step != .None || s.clock <= 0 { return }
+    // A time still to come was written by a clock that was wrong.
+    if s.prefs.checked <= s.clock && s.clock - s.prefs.checked < bloodmark.core.DAY_MS { return }
+    s.updates.asking = true
+}
+
+/// Takes in the newest version, empty when it couldn't be found out.
+fn heard_release(mut s: State, newest: str) {
+    let by_hand = std.mem.take(mut s.updates.by_hand)
+    s.updates.asking = false
+    if newest.is_empty() {
+        // By itself it tries again in an hour, and doesn't trouble anyone who is offline.
+        s.prefs.checked = s.clock - bloodmark.core.DAY_MS + HOUR_MS
+        if by_hand { tell(mut s, "Couldn't check for updates") }
+        return
+    }
+    s.prefs.checked = s.clock
+    s.updates.newer = if is_newer(newest, s.updates.own) { newest.clone() } else { "" }
+    if !by_hand { return }
+    let own = s.updates.own.clone()
+    tell(mut s, if s.updates.newer.is_empty() { "bloodmark $own is the newest version" } else { "bloodmark $newest is out, you have $own" })
+}
+
+fn on_update(mut s: State, what: UpdateMsg) {
+    match what {
+        .Get => {
+            if s.updates.newer.is_empty() || s.updates.step != .None { return }
+            s.updates.step = .Loading
+            s.updates.got = 0
+            s.updates.total = 0
+            s.updates.trouble = ""
+        }
+        .Stop => { if s.updates.step == .Loading { s.updates.step = .None } }
+        .Restart => {
+            if s.updates.step != .Ready { return }
+            s.updates.trouble = ""
+            s.flush_all()
+            s.jobs.push(.Swap)
+        }
+    }
+}
+
+/// Gives up on the newer version, and says why.
+pub fn update_failed(mut s: State, why: str) {
+    s.updates.step = .None
+    s.updates.trouble = why.clone()
+    if s.modal != .About { say(mut s, why) }
+}
+
+/// Why the app in folder `app` can't be replaced, or empty.
+pub fn swap_trouble(app: str) -> str needs { std.sys.Process } {
+    if app.contains("/AppTranslocation/") { return "Move bloodmark to your Applications folder first, then open it from there" }
+    let ask = std.sys.command("/bin/test")
+    ask.args = ["-w", bloodmark.core.folder_of(app), "-a", "-w", app.clone()]
+    ask.timeout_ns = 5_000_000_000
+    let no = "bloodmark may not change the folder it is in"
+    let _ = std.sys.Process.run(ask) catch { std.sys.IoError { .. } => return no, std.sys.Nonzero { .. } => return no }
+    ""
+}
+
+/// The command that downloads `version` into the folder `dir`, its checksum first. The answers'
+/// headers go in `head`, for the size.
+pub fn load_update(version: str, dir: str) -> std.sys.Command {
+    let url = "$FILES$version/bloodmark-$version-macos-arm64.zip"
+    let ask = std.sys.command("/usr/bin/curl")
+    ask.args = ["-q", "-sSfL", "--fail-early", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "10", "--speed-limit", "100", "--speed-time", "30", "--max-filesize", "200000000", "-A", "Mozilla/5.0", "-D", "$dir/head", "-o", "$dir/sum", "$url.sha256", "-o", "$dir/new.zip", url.clone()]
+    ask
+}
+
+/// How large the last file is that `head` tells of, or zero.
+pub fn size_in(head: str) -> u64 {
+    let size: u64 = 0
+    for line in head.lines() {
+        let low = std.text.ascii_lower_str(line.trim())
+        // Each answer starts anew: one that only leads elsewhere has no size worth knowing.
+        if low.starts_with("http/") { size = 0 }
+        if low.starts_with("content-length:") { size = std.num.parse_u64(bloodmark.core.cut(low, 15, low.len()).trim()) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+    }
+    size
+}
+
+/// Whether `sum`, as `shasum` writes it, is that of `data`.
+fn sum_fits(sum: str, data: [u8]) -> bool {
+    sum.len() >= 64 && sum.is_char_boundary(64) && std.text.ascii_lower_str(bloodmark.core.cut(sum, 0, 64)) == std.enc.hex_str(std.crypto.sha256(data))
+}
+
+/// Unpacks the download in `dir` and makes sure it is whole, and bloodmark `version`. Returns what is wrong, or nothing.
+fn unpack_update(version: str, dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let bad = "The download is damaged"
+    try {
+        if !sum_fits(std.sys.Fs.read_text("$dir/sum")?, std.sys.Fs.read("$dir/new.zip")?.view_of()) { return bad }
+        let open = std.sys.command("/usr/bin/ditto")
+        open.args = ["-x", "-k", "$dir/new.zip", "$dir/new"]
+        open.timeout_ns = 60_000_000_000
+        let _ = std.sys.Process.run(open)?
+        let app = "$dir/new/bloodmark.app"
+        let seal = std.sys.command("/usr/bin/codesign")
+        seal.args = ["--verify", "--deep", "--strict", app.clone()]
+        seal.timeout_ns = 60_000_000_000
+        let _ = std.sys.Process.run(seal)?
+        let facts = std.sys.Fs.read_text("$app/Contents/Info.plist")?
+        if plist_version(facts) != version || plist_value(facts, "CFBundleIdentifier") != BUNDLE { return "The download isn't bloodmark $version" }
+        ""
+    } catch { std.sys.IoError { .. } => bad, std.sys.Nonzero { .. } => bad, std.Malformed { .. } => bad }
+}
+
+/// Puts the app at `$1` in place of the one at `$2`. It is copied beside it first, so that only two
+/// renames are left that could fail, and the old one comes back if the second does.
+const SWAP: str = """
+set -eu
+at=$$(/usr/bin/dirname "$$2")
+next="$$at/.bloodmark-next-$$$$"
+last="$$at/.bloodmark-last-$$$$"
+trap '/bin/rm -rf "$$next"' EXIT
+/usr/bin/ditto "$$1" "$$next"
+/bin/mv "$$2" "$$last"
+/bin/mv "$$next" "$$2" || { /bin/mv "$$last" "$$2"; exit 1; }
+/bin/rm -rf "$$last" || :
+"""
+
+/// Opens the app at `$1` with the vault `$2` once this program has quit.
+const REOPEN: str = """
+me=$$PPID
+n=0
+while /bin/kill -0 "$$me" 2>/dev/null && [ "$$n" -lt 600 ]; do /bin/sleep 0.1; n=$$((n+1)); done
+exec /usr/bin/open -n "$$1" --args "$$2"
+"""
+
+/// Puts the downloaded app in place of this one. Returns whether it is there.
+pub fn swap_app(fresh: str, app: str) -> bool needs { std.sys.Process } {
+    let ask = std.sys.command("/bin/sh")
+    ask.args = ["-c", SWAP.clone(), "sh", fresh.clone(), app.clone()]
+    ask.timeout_ns = 60_000_000_000
+    let _ = std.sys.Process.run(ask) catch { std.sys.IoError { .. } => return false, std.sys.Nonzero { .. } => return false }
+    true
+}
+
+/// Replaces the app and has it opened again. Returns whether this program should quit now.
+pub fn restart_updated(mut s: State) -> bool needs { std.sys.Process } {
+    for t in s.tabs { if t.dirty() { s.updates.trouble = "A note couldn't be saved, so bloodmark wasn't changed"; return false } }
+    if !swap_app("${s.updates.dir}/new/bloodmark.app", s.updates.app) { update_failed(mut s, "The app couldn't be replaced, so you still have ${s.updates.own}"); return false }
+    let ask = std.sys.command("/bin/sh")
+    ask.args = ["-c", REOPEN.clone(), "sh", s.updates.app.clone(), s.vault.clone()]
+    try {
+        let child = std.sys.spawn_io(ask, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        // A child that can't be let go would end with this program, and the app stay closed.
+        match move std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) } }
+    } catch { std.sys.IoError { .. } => { s.updates.trouble = "${s.updates.newer} is in place. Quit bloodmark and open it again"; return false } }
+    true
+}
+
+/// Removes what was downloaded.
+pub fn clear_update(dir: str) needs { std.sys.Process } {
+    if !dir.contains("/Caches/bloodmark/update-") { return }
+    let ask = std.sys.command("/bin/rm")
+    ask.args = ["-rf", dir.clone()]
+    let _ = (try std.sys.Process.run(ask)).ok()
+}
+
+/// How much of the download is here, in percent.
+fn Updates.percent(u: Updates) -> u64 { if u.total == 0 { 0 } else { std.num.min(u.got * 100 / u.total, 100) } }
+
+/// Bytes as megabytes: `4.4`.
+fn megabytes(n: u64) -> str { "${n / 1_000_000}.${n / 100_000 % 10}" }

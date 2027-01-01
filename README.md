@@ -58,7 +58,7 @@ Every feature is described in the [manual](docs/manual.md).
 
 If a save fails, the text comes back the next time you open the vault. If another program changed the file first, edits to different lines are merged, and for the same lines you pick from both versions side by side. Earlier versions stay for a week, and deleted notes go to `.trash` in the vault.
 
-bloodmark stays offline unless you let canvases show web pages.
+bloodmark stays offline unless you let canvases show web pages or have it check for updates.
 
 Already have an Obsidian vault? Open it as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to `.obsidian`. Obsidian's own plugins don't run here.
 
