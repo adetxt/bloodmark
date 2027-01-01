@@ -72,7 +72,7 @@ test "the setting for updates is in sight when the settings open" {
     let r = rig("x")
     run_command(mut r.s, "Open settings")
     r.show()
-    let list = ui.key("window").child("modal").child("card").child("general")
+    let list = section_id(.General)
     r.press(list.child("updates").child("c0"))
     assert r.s.prefs.updates
     r.press(list.child("updates").child("c1"))

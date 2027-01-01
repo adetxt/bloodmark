@@ -109,7 +109,17 @@ Search takes words, `"a phrase"`, `/a pattern/`, `OR`, `-` and brackets, and the
 
 ## Settings
 
-⌘, opens the settings: colors, light or dark, zoom, text size, line length, web pages on a canvas, checking for updates, the name and properties in the page, slash commands, version history, and the keys for every command.
+⌘, opens the settings. They are kept for each vault, in five sections:
+
+- General: checking for updates, web pages on a canvas and version history.
+- Appearance: colors, light or dark, zoom, text size, pinching and line length.
+- Editor: the name and properties in the page, and slash commands.
+- Notes: daily notes, templates and the first note to open. Folders and notes are picked from a list. Daily notes can also go to a new folder: type its name there.
+- Hotkeys: the keys for every command. Find one by its name or its keys. Giving a command keys that another one has takes them from it, and says so.
+
+A setting you changed has an arrow beside it that undoes that: it goes back to what the vault has in Obsidian, or to what bloodmark comes with.
+If bloodmark can't save the settings, it says so and keeps trying. If it can't read the file they are in, it keeps that file, with `.damaged` after its name, and uses the settings it can still make out.
+
 Going from dark to light and back, ink runs down the window. With "Reduce motion" on in macOS the colors change at once.
 Keys start from the ones set in Obsidian. A key given to the search of the Omnisearch or Vault search plugin opens the box that searches everything.
 

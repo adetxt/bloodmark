@@ -63,13 +63,13 @@ test "shortcuts and new keys work from the keyboard" {
     r.key(.Char { ch: ',' }, ui.Mods { cmd: true })
     assert r.s.modal == .Settings && r.s.settings == .General
     let card = ui.key("window").child("modal").child("card")
-    r.press(card.child("tabs").child("hotkeys"))
-    assert r.s.settings == .Hotkeys && r.w.focused() == query_id()
-    r.press(card.child("list").index(0).child("add"))
+    r.press(card.child("body").child("tabs").child("hotkeys"))
+    assert r.s.settings == .Hotkeys && r.w.focused() == keys_query_id()
+    r.press(section_id(.Hotkeys).child("list").index(0).child("add"))
     assert r.s.listening == .Some(0) && r.w.focused() == listen_id()
     r.key(.Char { ch: 'j' }, ui.Mods { cmd: true })
     assert r.s.listening is .None && r.s.chords(0) == ["cmd o", "cmd j"]
-    r.press(card.child("list").index(1).child("add"))
+    r.press(section_id(.Hotkeys).child("list").index(1).child("add"))
     assert r.s.listening == .Some(1)
     r.key(.Escape, ui.Mods {})
     assert r.s.listening is .None && r.s.modal == .Settings

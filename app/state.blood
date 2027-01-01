@@ -12,7 +12,7 @@ pub enum LeftPane { Files, Search, Tags, Marks }
 pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing }
 
 @derive(Copy, Eq, Show)
-pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict, About }
+pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict, About, Place }
 
 @derive(Eq, Show)
 pub enum Job {
@@ -239,6 +239,10 @@ pub struct State {
     /// Where the open tabs and settings are remembered, or empty to forget them, and what was last written.
     pub memory_path: str
     pub memory_seen: str
+    /// Why it couldn't be written down, or empty.
+    pub memory_trouble: str
+    /// What giving a command its keys did to another, until the next change.
+    pub keys_said: str
     /// Mentions of the open note that aren't links: whether their list is open, what is in it, and
     /// the note and index version it was made for.
     pub loose_on: bool
@@ -524,7 +528,7 @@ pub fn State.new(vault: str) -> State {
         safety: "", unsafe_paths: Set.new(), pictures: Map.new(), press: [], fonts: "", room: "", facts: Map.new(), page_sizes: Map.new(), media_zoom: Map.new(), tune: Tune {}, globes: Map.new(), world: [], tile_order: [], fetching: false, page_order: [], stale: [], vault: vault.clone(), index: bloodmark.core.Index.new(), tabs: [Tab.empty()], active: 0, cols: [Column { wide: 1.0, panes: [Pane { id: 0, tall: 1.0 }] }], next_pane: 1, stamp: 0, desks: Map.new(), sheets: Map.new(), tab_drag: .None, closed: [], left: true, right: true
         left_pane: .Files, right_pane: .Backlinks, open_folders: Set.new(), modal: .None, subject: "", query: "", pick: 0
         find: Find {}, menu: .None, drag: .None, folders: [], charts: Map.new(), charts_seen: ("", false), pour: .None, pours: false, widths: [], widths_seen: []
-        map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], conflicts: [], clash: .None, keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
+        map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", memory_trouble: "", keys_said: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], conflicts: [], clash: .None, keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
         search: "", hits: [], found: [], notice: "", notice_age: 0, updates: Updates {}, dark: true, compose: "", config: Config {}
         jobs: [], graph: Graph.new(), local: Graph.small(), graph_seen: 0, local_seen: 0, ticks: 0, dragging: false, ready: false, reading: false, retry: 0, watched: false, stirred: false, epoch: 0, hush: std.u64.MAX, today: 0, month: 0, rev: 0
     }
@@ -716,6 +720,7 @@ pub fn State.choices(s: State) -> Vec<(str, str)> {
             if !own.is_empty() { all.push(("Vault top folder", "")) }
             for d in s.all_folders() { if d != own && !bloodmark.core.inside(d, s.subject) { all.push((d.clone(), d.clone())) } }
         }
+        .Place => return s.place_choices()
         _ => return all
     }
     rank(move all, s.query)
@@ -804,6 +809,15 @@ fn rank(move all: Vec<(str, str)>, query: str) -> Vec<(str, str)> {
 /// The sizes the window steps through, in percent. The system allows no smaller or larger.
 pub const ZOOMS: [u64; 9] = [75, 80, 90, 100, 110, 125, 150, 175, 200]
 
+/// The next of `ZOOMS` after `now`, or `now` itself at the end.
+fn zoom_next(now: u64, up: bool) -> u64 {
+    for i in 0..ZOOMS.len() {
+        let z = ZOOMS[if up { i } else { ZOOMS.len() - 1 - i }]
+        if (if up { z > now } else { z < now }) { return z }
+    }
+    now
+}
+
 pub fn run_command(mut s: State, name: str) {
     if act_for(name) is .Some(act) {
         let scroll = s.tabs[s.active].scroll
@@ -869,8 +883,8 @@ pub fn run_command(mut s: State, name: str) {
         "Check for updates" => check_updates(mut s)
         "Open random note" => s.jobs.push(.Random)
         "Reveal current file in navigation" => { let folder = bloodmark.core.folder_of(s.tabs[s.active].path); show_folder(mut s, folder); update(mut s, .ShowLeft(.Files)) }
-        "Zoom in" => { for z in ZOOMS { if z > s.prefs.zoom { s.prefs.zoom = z; return } } }
-        "Zoom out" => { for i in 0..ZOOMS.len() { let z = ZOOMS[ZOOMS.len() - 1 - i]; if z < s.prefs.zoom { s.prefs.zoom = z; return } } }
+        "Zoom in" => s.prefs.zoom = zoom_next(s.prefs.zoom, true)
+        "Zoom out" => s.prefs.zoom = zoom_next(s.prefs.zoom, false)
         "Reset zoom" => s.prefs.zoom = 100
         "Collapse all folders" => update(mut s, .CollapseAll)
         "Show tags" => update(mut s, .ShowLeft(.Tags))
@@ -1063,6 +1077,14 @@ priv fn accept(mut s: State) {
         if at < picked.len() { move_into(mut s, path, picked[at].1) }
         return
     }
+    if modal == .Place {
+        // With nothing to take, the list stays open.
+        if at >= picked.len() { s.modal = .Place; return }
+        on_settings(mut s, .Place { name: s.subject.clone(), to: .Some(picked[at].1.clone()) })
+        s.modal = .Settings
+        s.query = ""
+        return
+    }
     if at < picked.len() {
         let (label, value) = picked[at].clone()
         match modal {
@@ -1070,7 +1092,7 @@ priv fn accept(mut s: State) {
             .AddFile | .AddMedia => { let (x, y) = s.desk.spot; add_card(mut s, .File, value, x, y) }
             .Templates => s.jobs.push(.Template { path: move value })
             .Palette => run_command(mut s, label)
-            .Themes => { s.prefs.css = move value; s.jobs.push(.Theme) }
+            .Themes => on_settings(mut s, .Set { name: "css", to: move value })
             .Paper => { s.prefs.paper = value.clone(); s.jobs.push(.Print { path: s.subject.clone(), paper: move value, to: "" }) }
             _ => {}
         }
@@ -1331,7 +1353,13 @@ fn act_on(mut s: State, move msg: Msg) {
         }
         .Accept => accept(mut s)
         .Choose(at) => { s.pick = at; accept(mut s) }
-        .Dismiss => s.modal = .None
+        .Dismiss => {
+            // The list for a place was opened from the settings, so that is where it goes back to.
+            if s.modal == .Place { s.modal = .Settings; s.query = ""; return }
+            s.modal = .None
+            s.listening = .None
+            s.keys_said = ""
+        }
         .Search(q) => { s.search = move q; look_for(mut s) }
         .SearchTag(tag) => {
             s.left = true

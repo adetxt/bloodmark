@@ -34,6 +34,15 @@ pub struct Sight {
     pub conflicts: Vec<str> = []
 }
 
+/// What Obsidian has for settings that can also be made in bloodmark, to go back to.
+pub struct Own {
+    pub title: bool = true
+    pub props: str = "visible"
+    pub slash: bool = false
+    pub pinch: bool = false
+    pub dark: bool = true
+}
+
 /// Settings read from Obsidian's own files. bloodmark never writes them.
 pub struct Config {
     /// The vault uses the Minimal theme.
@@ -61,6 +70,7 @@ pub struct Config {
     pub markdown: bool = false
     /// `PLACES` as the vault itself has them, before what is set in bloodmark.
     pub given: Vec<(str, str)> = []
+    pub own: Own = Own {}
     /// Enabled Obsidian plugins: id and name.
     pub theirs: Vec<(str, str)> = []
     pub ours: Vec<Plugin> = []
@@ -257,6 +267,7 @@ pub fn read_config(vault: str) -> Config needs { std.sys.Fs } {
         }
     }
     for p in PLACES { c.given.push((p.0.clone(), c.place(p.0))) }
+    c.own = Own { title: c.title, props: c.props.clone(), slash: c.slash, pinch: c.pinch, dark: c.dark }
     let mine = "$vault/.bloodmark/plugins"
     let files = std.sys.Fs.list(mine) catch { std.sys.IoError { .. } => return c }
     for e in files {

@@ -1,0 +1,167 @@
+/// The settings dialog and what becomes of the things set in it.
+namespace bloodmark.app
+
+/// The box for one of `PLACES`: a date is written in it, and the others open a list.
+fn place_id(name: str) -> ui.Id { section_id(.Notes).child(name).child("to") }
+
+priv fn set(mut s: State, name: str, to: str) { update(mut s, .Settings(.Set { name: name.clone(), to: to.clone() })) }
+
+priv fn unset_it(mut s: State, name: str) { update(mut s, .Settings(.Unset(name.clone()))) }
+
+test "every section opens from its name, in a wide window and a small one" {
+    let sizes: [(f32, f32); 2] = [(1280.0, 820.0), (640.0, 410.0)]
+    for size in sizes {
+        let r = Rig { s: State.new("/v"), w: ui.Scene.open<Msg>(512, size.0, size.1), sh: ui.Window.headless(.Dark) }
+        r.w.prefer(.Instant)
+        update(mut r.s, .Show(.Settings))
+        r.show()
+        let tabs = ui.key("window").child("modal").child("card").child("body").child("tabs")
+        for t in [("look", SettingsTab.Look), ("editor", SettingsTab.Editor), ("notes", SettingsTab.Notes), ("hotkeys", SettingsTab.Hotkeys), ("general", SettingsTab.General)] {
+            r.press(tabs.child(t.0))
+            assert r.s.settings == t.1
+            let at = r.w.rect_of(section_id(t.1)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            assert at.w > 500.0 && at.x >= 0.0 && at.x + at.w <= size.0 && at.y + at.h <= size.1
+        }
+    }
+}
+
+test "sizes step from any number and stop at the ends" {
+    let r = rig("x")
+    update(mut r.s, .Show(.Settings))
+    update(mut r.s, .Settings(.Tab(.Look)))
+    // A pinch can leave any size.
+    set(mut r.s, "text", "17")
+    r.show()
+    r.press(section_id(.Look).child("text").child("more"))
+    assert r.s.prefs.text == 18
+    r.press(section_id(.Look).child("zoom").child("more"))
+    assert r.s.prefs.zoom == 110
+    r.press(section_id(.Look).child("zoom").child("undo"))
+    assert r.s.prefs.zoom == 100
+    set(mut r.s, "text", "900")
+    set(mut r.s, "zoom", "0")
+    assert r.s.prefs.text == TEXT_MAX && r.s.prefs.zoom == ZOOMS[0]
+    r.show()
+    r.press(section_id(.Look).child("text").child("more"))
+    r.press(section_id(.Look).child("zoom").child("less"))
+    assert r.s.prefs.text == TEXT_MAX && r.s.prefs.zoom == ZOOMS[0]
+    set(mut r.s, "zoom", "what")
+    assert r.s.prefs.zoom == ZOOMS[0]
+}
+
+test "undoing a change goes back to what the vault has" {
+    let s = State.new("/v")
+    let c = Config { title: false, props: "hidden", slash: true, pinch: true, dark: false }
+    c.own = Own { title: false, props: "hidden", slash: true, pinch: true, dark: false }
+    absorb(mut s, Sight { epoch: 0, files: [], folders: [], trouble: "", failed: false, config: .Some(move c) })
+    for n in [("title", "on"), ("props", "source"), ("slash", "off"), ("pinch", "off"), ("theme", "light"), ("narrow", "off"), ("history", "off"), ("web", "on"), ("updates", "on"), ("text", "20"), ("zoom", "150"), ("css", VAULT_THEME)] {
+        assert !s.is_set(n.0)
+        set(mut s, n.0, n.1)
+        assert s.is_set(n.0)
+    }
+    assert s.config.title && s.config.props == "source" && !s.config.slash && !s.config.pinch
+    for n in ["title", "props", "slash", "pinch", "theme", "narrow", "history", "web", "updates", "text", "zoom", "css"] { unset_it(mut s, n); assert !s.is_set(n) }
+    assert !s.config.title && s.config.props == "hidden" && s.config.slash && s.config.pinch && s.prefs == Prefs {}
+}
+
+test "the vault's colours bring its light side unless one was picked" {
+    let s = State.new("/v")
+    s.config.own.dark = false
+    set(mut s, "css", VAULT_THEME)
+    assert !s.dark && s.prefs.theme.is_empty() && !s.config.dark
+    set(mut s, "css", "")
+    assert s.dark && s.prefs.theme.is_empty()
+    set(mut s, "theme", "light")
+    set(mut s, "css", VAULT_THEME)
+    set(mut s, "css", "")
+    assert !s.dark && s.prefs.theme == "light"
+}
+
+test "taking keys from another command is told, and closing forgets the wait" {
+    let s = State.new("/v")
+    let at: u64 = 0
+    for i in 0..COMMANDS.len() { if COMMANDS[i].0 == "Split right" { at = i } }
+    update(mut s, .Show(.Settings))
+    update(mut s, .Settings(.Listen(.Some(at))))
+    update(mut s, .Settings(.Pressed("cmd o")))
+    assert s.keys_said == "⌘ O was taken from \"open quick switcher\"."
+    update(mut s, .Settings(.Listen(.Some(at))))
+    assert s.keys_said.is_empty()
+    update(mut s, .Dismiss)
+    assert s.listening is .None
+    assert s.key_row_fits(at, "split r") && s.key_row_fits(at, "⌘ o") && s.key_row_fits(at, "cmd o") && !s.key_row_fits(at, "zzz")
+}
+
+test "settings survive a file that is partly or wholly damaged" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/vaults")?
+        let file = memory_file("/home", "/v")
+        // Tabs from some other version, and settings that are out of bounds.
+        let text = "{\"vault\":\"/v\",\"tabs\":7,\"prefs\":{\"text\":900,\"zoom\":0,\"theme\":\"pink\",\"title\":\"off\",\"web\":true}}"
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+        let s = State.new("/v")
+        s.memory_path = file.clone()
+        assert recall(mut s) is .None
+        assert s.prefs.web && s.prefs.title == "off" && s.prefs.theme.is_empty() && s.prefs.text == TEXT_MAX && s.prefs.zoom == ZOOMS[0]
+        // The old file is kept, so that nothing is lost when a new one is written.
+        assert std.sys.Fs.read_text("$file.damaged")? == text && !s.notice.is_empty()
+        std.sys.Fs.write_atomic(file, std.bytes.of_str("{"))?
+        let other = State.new("/v")
+        other.memory_path = file.clone()
+        assert recall(mut other) is .None && other.prefs == Prefs {} && std.sys.Fs.read_text("$file.damaged")? == "{"
+    }
+}
+
+test "settings that couldn't be saved are told once and tried again" {
+    provide { std.sys.MemFs } {
+        // A file where the folder should be.
+        std.sys.Fs.write_atomic("/home", std.bytes.of_str("x"))?
+        let s = State.new("/v")
+        s.ready = true
+        s.memory_path = memory_file("/home", "/v")
+        remember(mut s)
+        assert !s.memory_trouble.is_empty() && !s.notice.is_empty() && s.memory_seen.is_empty()
+        s.notice = ""
+        remember(mut s)
+        assert s.notice.is_empty() && settings_note(s).1
+        std.sys.Fs.remove("/home")?
+        remember(mut s)
+        assert s.memory_trouble.is_empty() && std.sys.Fs.exists(s.memory_path)?
+    }
+}
+
+test "folders and notes are picked from a list that leads back to the settings" {
+    let r = rig("x")
+    r.s.folders = ["Works"]
+    update(mut r.s, .Show(.Settings))
+    update(mut r.s, .Settings(.Tab(.Notes)))
+    r.show()
+    r.press(place_id("homepage"))
+    assert r.s.modal == .Place && r.w.focused() == query_id() && r.s.choices()[0].0 == "none"
+    r.send(.Commit { text: "b" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.modal == .Settings && r.s.settings == .Notes && r.s.first_note() == .Some("Works/B.md") && r.s.place_trouble("homepage").is_empty()
+    // It opens at what was picked, and Escape leaves that alone.
+    r.press(place_id("homepage"))
+    assert r.s.choices()[r.s.pick].1 == "Works/B.md"
+    r.send(.Commit { text: "zzzz" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.modal == .Place
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .Settings && r.s.picked_place("homepage") == .Some("Works/B.md")
+    r.press(place_id("homepage"))
+    update(mut r.s, .Choose(0))
+    assert r.s.first_note() is .None && r.s.config.homepage.is_empty()
+    r.show()
+    r.press(place_id("template_folder"))
+    assert r.s.choices() == [("Works", "Works")]
+    r.key(.Enter, ui.Mods {})
+    assert r.s.config.template_folder == "Works"
+    // Daily notes can go to a folder that is still to be made.
+    r.press(place_id("daily_folder"))
+    r.send(.Commit { text: "Log" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.config.daily_folder == "Log"
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None && r.text() == "x"
+}

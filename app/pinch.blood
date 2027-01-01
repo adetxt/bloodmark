@@ -21,6 +21,6 @@ fn pinch_text(mut s: State, k: f32) {
     let size = s.prefs.text
     while s.pinched >= TEXT_STEP { s.pinched /= TEXT_STEP; size += 1 }
     while s.pinched <= 1.0 / TEXT_STEP { s.pinched *= TEXT_STEP; size = std.num.max<u64>(size, 1) - 1 }
-    size = std.num.clamp<u64>(size, 10, 30)
+    size = std.num.clamp<u64>(size, TEXT_MIN, TEXT_MAX)
     if size != s.prefs.text { on_settings(mut s, .Set { name: "text", to: "$size" }) }
 }
