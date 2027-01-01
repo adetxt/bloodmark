@@ -1,0 +1,365 @@
+/// Inline Markdown as Obsidian reads it: a flat list of styled byte ranges over one line.
+/// Every byte belongs to exactly one run, so an editor can hide `MARKER` runs and still map
+/// each visible glyph back to its source offset.
+namespace bloodmark.core
+
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+pub const STRIKE: u32 = 4
+pub const MARK: u32 = 8
+pub const CODE: u32 = 16
+pub const LINK: u32 = 32
+pub const TAG: u32 = 64
+/// Syntax that Live Preview hides while the caret is on another line.
+pub const MARKER: u32 = 128
+pub const MATH: u32 = 256
+pub const COMMENT: u32 = 512
+/// The number of a footnote, or the words of one written in place: `[^1]` or `^[words]`.
+pub const FOOT: u32 = 1024
+
+/// `link` is an index into `Inline.links` plus one, or zero.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    pub start: u64
+    pub end: u64
+    pub flags: u32
+    pub link: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Link {
+    pub target: str
+    /// Heading or `^block` after `#`, without the `#`.
+    pub sub: str
+    pub label: str
+    pub embed: bool
+    pub wiki: bool
+    pub start: u64
+    pub end: u64
+}
+
+pub struct Inline {
+    pub runs: Vec<Run>
+    pub links: Vec<Link>
+}
+
+pub fn cut(s: str, a: u64, b: u64) -> str {
+    let part: view str = s[a..b]
+    part.to_owned()
+}
+
+pub fn find_at(s: str, pat: str, at: u64) -> Option<u64> {
+    if at > s.len() { return .None }
+    try { .Some(s.find_from(pat, at)?) } catch { NotFound {} => .None }
+}
+
+pub fn at_text(s: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > s.len() { return false }
+    for k in 0..pat.len() {
+        if s.byte(i + k) != pat.byte(k) { return false }
+    }
+    true
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128
+}
+
+priv fn is_punct(c: u8) -> bool { c > 32 && c < 127 && !is_word(c) }
+
+priv fn is_tag_byte(c: u8) -> bool { is_word(c) || c == '_' || c == '-' || c == '/' }
+
+priv fn push_run(mut out: Inline, start: u64, end: u64, flags: u32, link: u64) {
+    if end <= start { return }
+    let n = out.runs.len()
+    if n > 0 {
+        let last = out.runs[n - 1]
+        if last.end == start && last.flags == flags && last.link == link {
+            out.runs[n - 1] = Run { end, ..last }
+            return
+        }
+    }
+    out.runs.push(Run { start, end, flags, link })
+}
+
+/// Splits `target#sub|label`. An empty label means the link shows its own target.
+pub fn split_wiki(inner: str) -> (str, str, str) {
+    let bar = find_at(inner, "|", 0) ?? inner.len()
+    let label = if bar < inner.len() { cut(inner, bar + 1, inner.len()) } else { "" }
+    let hash = find_at(inner, "#", 0) ?? bar
+    let stop = if hash < bar { hash } else { bar }
+    let target = cut(inner, 0, stop).trim()
+    let sub = if hash < bar { cut(inner, hash + 1, bar).trim() } else { "" }
+    (move target, move sub, move label)
+}
+
+priv fn push_wiki(mut out: Inline, line: str, start: u64, close: u64, on: u32) {
+    let embed = line.byte(start) == '!'
+    let open = if embed { start + 3 } else { start + 2 }
+    let inner = cut(line, open, close)
+    let (target, sub, label) = split_wiki(inner)
+    let shown = match find_at(inner, "|", 0) { .Some(b) => open + b + 1, .None => open }
+    out.links.push(Link { target: move target, sub: move sub, label: move label, embed, wiki: true, start, end: close + 2 })
+    let ix = out.links.len()
+    push_run(mut out, start, shown, on | LINK | MARKER, ix)
+    push_run(mut out, shown, close, on | LINK, ix)
+    push_run(mut out, close, close + 2, on | LINK | MARKER, ix)
+}
+
+/// The `)` that ends a link's address from `at` on. Brackets inside it come in pairs, and an
+/// address between `<` and `>` may hold any.
+priv fn link_end(line: str, at: u64) -> Option<u64> {
+    let from = at
+    if from < line.len() && line.byte(from) == '<' { if find_at(line, ">", from) is .Some(z) { from = z } }
+    let depth: u64 = 0
+    for i in from..line.len() {
+        if line.byte(i) == '(' { depth += 1 }
+        if line.byte(i) == ')' { if depth == 0 { return .Some(i) }; depth -= 1 }
+    }
+    // An opening bracket without its partner is part of the address.
+    if depth > 0 { find_at(line, ")", from) } else { .None }
+}
+
+/// `[text](dest)` or `![alt](dest)` at `start`: where it ends, or `.None` when it isn't one.
+priv fn push_md_link(mut out: Inline, line: str, start: u64, on: u32) -> Option<u64> {
+    let embed = line.byte(start) == '!'
+    let open = if embed { start + 2 } else { start + 1 }
+    let mid = find_at(line, "](", open)?
+    if find_at(line, "[", open) is .Some(other) && other < mid { return .None }
+    let close = link_end(line, mid + 2)?
+    let raw = cut(line, mid + 2, close).trim()
+    let dest = match find_at(raw, " \"", 0) { .Some(q) => cut(raw, 0, q), .None => move raw }
+    if dest.starts_with("<") && dest.ends_with(">") { dest = cut(dest, 1, dest.len() - 1) }
+    let plain = unescape_url(dest)
+    let external = plain.contains("://") || plain.starts_with("mailto:")
+    let hash = if external { plain.len() } else { find_at(plain, "#", 0) ?? plain.len() }
+    let sub = if hash < plain.len() { cut(plain, hash + 1, plain.len()) } else { "" }
+    out.links.push(Link { target: cut(plain, 0, hash), sub: move sub, label: cut(line, open, mid), embed, wiki: false, start, end: close + 1 })
+    let ix = out.links.len()
+    push_run(mut out, start, open, on | LINK | MARKER, ix)
+    push_run(mut out, open, mid, on | LINK, ix)
+    push_run(mut out, mid, close + 1, on | LINK | MARKER, ix)
+    .Some(close + 1)
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Decodes `%20` and friends. Text that would not be UTF-8 comes back unchanged.
+pub fn unescape_url(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if hex_value(s.byte(i + 1)) is .Some(hi) {
+                if hex_value(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn url_end(line: str, start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        let c = line.byte(i)
+        if is_space(c) || c == '>' || c == '<' || c == ')' || c == '"' { break }
+        i += 1
+    }
+    while i > start {
+        let c = line.byte(i - 1)
+        if c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' { i -= 1 } else { break }
+    }
+    i
+}
+
+priv fn tag_end(line: str, start: u64) -> Option<u64> {
+    if start > 0 && !is_space(line.byte(start - 1)) && line.byte(start - 1) != '(' { return .None }
+    let i = start + 1
+    let has_letter = false
+    while i < line.len() && is_tag_byte(line.byte(i)) {
+        let c = line.byte(i)
+        if !(c >= '0' && c <= '9') { has_letter = true }
+        i += 1
+    }
+    if has_letter { .Some(i) } else { .None }
+}
+
+/// Whether the delimiter `pat` at `i` can open: text follows it and it closes later on.
+priv fn opens(line: str, i: u64, pat: str) -> bool {
+    let after = i + pat.len()
+    if after >= line.len() || is_space(line.byte(after)) { return false }
+    if pat.byte(0) == '_' && i > 0 && is_word(line.byte(i - 1)) { return false }
+    find_at(line, pat, after + 1) is .Some(_)
+}
+
+priv fn closes(line: str, i: u64, pat: str) -> bool {
+    if i == 0 || is_space(line.byte(i - 1)) { return false }
+    let after = i + pat.len()
+    !(pat.byte(0) == '_' && after < line.len() && is_word(line.byte(after)))
+}
+
+/// Parses one line without its newline.
+pub fn parse_inline(line: str) -> Inline {
+    let out = Inline { runs: [], links: [] }
+    let on: u32 = 0
+    let plain: u64 = 0
+    let i: u64 = 0
+    let n = line.len()
+    // Which delimiter opened bold and italic: `*` never closes `_`.
+    let bold_by: u8 = 0
+    let ital_by: u8 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c == '\\' && i + 1 < n && is_punct(line.byte(i + 1)) {
+            push_run(mut out, plain, i, on, 0)
+            push_run(mut out, i, i + 1, on | MARKER, 0)
+            plain = i + 1
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let ticks: u64 = 1
+            while i + ticks < n && line.byte(i + ticks) == '`' { ticks += 1 }
+            let fence = cut(line, i, i + ticks)
+            if find_at(line, fence, i + ticks) is .Some(close) {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, i + ticks, on | CODE | MARKER, 0)
+                push_run(mut out, i + ticks, close, on | CODE, 0)
+                push_run(mut out, close, close + ticks, on | CODE | MARKER, 0)
+                i = close + ticks
+                plain = i
+            } else {
+                i += ticks
+            }
+            continue
+        }
+        if at_text(line, i, "[[") || at_text(line, i, "![[") {
+            let open = if c == '!' { i + 3 } else { i + 2 }
+            if find_at(line, "]]", open) is .Some(close) && close > open {
+                push_run(mut out, plain, i, on, 0)
+                push_wiki(mut out, line, i, close, on)
+                i = close + 2
+                plain = i
+                continue
+            }
+        }
+        if at_text(line, i, "[^") {
+            if find_at(line, "]", i + 2) is .Some(close) && close > i + 2 && !cut(line, i, close).contains(" ") {
+                push_run(mut out, plain, i, on, 0)
+                // At the start of a line with a colon, this is the note itself.
+                let end = if i == 0 && at_text(line, close + 1, ":") { close + 2 } else { close + 1 }
+                out.links.push(Link { target: "", sub: cut(line, i, end), label: "", embed: false, wiki: false, start: i, end })
+                let ix = out.links.len()
+                push_run(mut out, i, i + 2, on | LINK | FOOT | MARKER, ix)
+                push_run(mut out, i + 2, close, on | LINK | FOOT, ix)
+                push_run(mut out, close, end, on | LINK | FOOT | MARKER, ix)
+                i = end
+                plain = i
+                continue
+            }
+        }
+        if at_text(line, i, "^[") {
+            if find_at(line, "]", i + 2) is .Some(close) && close > i + 2 {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, i + 2, on | FOOT | MARKER, 0)
+                push_run(mut out, i + 2, close, on | FOOT, 0)
+                push_run(mut out, close, close + 1, on | FOOT | MARKER, 0)
+                i = close + 1
+                plain = i
+                continue
+            }
+        }
+        if c == '[' || at_text(line, i, "![") {
+            push_run(mut out, plain, i, on, 0)
+            plain = i
+            if push_md_link(mut out, line, i, on) is .Some(end) {
+                i = end
+                plain = i
+                continue
+            }
+        }
+        if c == 'h' && (at_text(line, i, "https://") || at_text(line, i, "http://")) && (i == 0 || !is_word(line.byte(i - 1))) {
+            let end = url_end(line, i)
+            push_run(mut out, plain, i, on, 0)
+            out.links.push(Link { target: cut(line, i, end), sub: "", label: "", embed: false, wiki: false, start: i, end })
+            push_run(mut out, i, end, on | LINK, out.links.len())
+            i = end
+            plain = i
+            continue
+        }
+        if c == '#' {
+            if tag_end(line, i) is .Some(end) {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, end, on | TAG, 0)
+                i = end
+                plain = i
+                continue
+            }
+        }
+        if at_text(line, i, "%%") {
+            let end = match find_at(line, "%%", i + 2) { .Some(e) => e + 2, .None => n }
+            push_run(mut out, plain, i, on, 0)
+            push_run(mut out, i, end, on | COMMENT | MARKER, 0)
+            i = end
+            plain = i
+            continue
+        }
+        if c == '$' && opens(line, i, "$$") && line.byte(i + 1) != '$' {
+            if find_at(line, "$$", i + 1) is .Some(close) && !is_space(line.byte(close - 1)) {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, i + 1, on | MATH | MARKER, 0)
+                push_run(mut out, i + 1, close, on | MATH, 0)
+                push_run(mut out, close, close + 1, on | MATH | MARKER, 0)
+                i = close + 1
+                plain = i
+                continue
+            }
+        }
+        let wide: u32 = if at_text(line, i, "~~") { STRIKE } else if at_text(line, i, "==") { MARK } else if at_text(line, i, "**") || at_text(line, i, "__") { BOLD } else { 0 }
+        if wide != 0 {
+            let pat = cut(line, i, i + 2)
+            let open_now = (on & wide) != 0 && (wide != BOLD || bold_by == c)
+            if (open_now && closes(line, i, pat)) || ((on & wide) == 0 && opens(line, i, pat)) {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, i + 2, on | wide | MARKER, 0)
+                on = on ^ wide
+                if wide == BOLD { bold_by = c }
+                i += 2
+                plain = i
+                continue
+            }
+            i += 2
+            continue
+        }
+        if c == '*' || c == '_' {
+            let pat = cut(line, i, i + 1)
+            let open_now = (on & ITALIC) != 0 && ital_by == c
+            if (open_now && closes(line, i, pat)) || ((on & ITALIC) == 0 && opens(line, i, pat)) {
+                push_run(mut out, plain, i, on, 0)
+                push_run(mut out, i, i + 1, on | ITALIC | MARKER, 0)
+                on = on ^ ITALIC
+                ital_by = c
+                i += 1
+                plain = i
+                continue
+            }
+        }
+        i += 1
+    }
+    push_run(mut out, plain, n, on, 0)
+    out
+}

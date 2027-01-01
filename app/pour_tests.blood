@@ -1,0 +1,66 @@
+/// Going from dark to light and back.
+namespace bloodmark.app
+
+test "the ink covers the whole window when the colours change, and not before or after" {
+    let sizes: [(f32, f32); 3] = [(1280.0, 820.0), (420.0, 300.0), (3000.0, 1900.0)]
+    for size in sizes {
+        let x: f32 = 0.0
+        for d in drips(COVERED, size.0, size.1) {
+            // Each starts where the last one ends, and its round ends are out of sight.
+            assert d.0 == x && d.2 + d.1 / 2.0 <= 0.0 && d.3 - d.1 / 2.0 >= size.1
+            x = d.0 + d.1
+        }
+        assert x >= size.0
+        for d in drips(0.0, size.0, size.1) { assert d.3 <= 0.0 }
+        for d in drips(1.0, size.0, size.1) { assert d.2 >= size.1 }
+    }
+}
+
+test "the colours change behind the ink, and changing your mind is kept" {
+    let s = State.new("/v")
+    // Without a window to run down, it changes at once.
+    update(mut s, .Theme)
+    assert !s.dark && s.pour is .None && s.prefs.theme == "light"
+    s.pours = true
+    update(mut s, .Theme)
+    assert !s.dark && s.aims_dark() && s.prefs.theme == "dark"
+    let now: u64 = 1_000
+    let turned: u64 = 0
+    for i in 0..400 {
+        if s.pour is .None { break }
+        advance_pour(mut s, now)
+        // Even after a long wait the ink goes on from where it was.
+        now += if i == 3 { 5_000_000_000 } else { 16_000_000 }
+        if turned == 0 && s.dark { turned = i; if s.pour is .Some(p) { assert p.at == COVERED } else { assert false } }
+    }
+    assert turned > 20 && s.dark && s.pour is .None
+    // Back and forth before anything is covered: the colours stay.
+    update(mut s, .Theme)
+    advance_pour(mut s, now)
+    update(mut s, .Theme)
+    assert s.dark && s.aims_dark()
+    for _i in 0..400 { now += 16_000_000; advance_pour(mut s, now) }
+    assert s.dark && s.pour is .None
+    // Once more after they changed: it runs a second time.
+    update(mut s, .Theme)
+    while s.dark { now += 16_000_000; advance_pour(mut s, now) }
+    update(mut s, .Theme)
+    for _i in 0..400 { now += 16_000_000; advance_pour(mut s, now) }
+    assert s.dark && s.pour is .None && s.prefs.theme == "dark"
+    // With less motion asked for there is no ink.
+    update(mut s, .Theme)
+    skip_pour(mut s)
+    assert !s.dark && s.pour is .None
+}
+
+test "keys and clicks go through the ink" {
+    let r = rig("x")
+    r.s.pours = true
+    r.key(.Char { ch: ',' }, ui.Mods { cmd: true })
+    r.key(.Escape, ui.Mods {})
+    update(mut r.s, .Theme)
+    r.show()
+    let left = r.s.left
+    r.click(22.0, 799.0)
+    assert r.s.pour is .Some(_) && r.s.left != left
+}

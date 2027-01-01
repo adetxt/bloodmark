@@ -1,0 +1,49 @@
+/// Colours read from stylesheets.
+namespace bloodmark.core
+
+priv fn hex(css: str, name: str, dark: bool = true) -> str {
+    let .Some(c) = Css.read([css.clone()], dark).color(name) else { return "none" }
+    let out = ""
+    for x in [c.0, c.1, c.2] {
+        let n = std.f32.round(x * 255.0).to_u64()
+        out.push(cut("0123456789abcdef", n / 16, n / 16 + 1))
+        out.push(cut("0123456789abcdef", n % 16, n % 16 + 1))
+    }
+    out
+}
+
+test "each side has its own colours, and what a theme leaves out stays Obsidian's" {
+    let css = ":root { --ink: #abc } /* .theme-dark { --background-primary: red } */ .theme-dark { --background-primary: #101112; --text-normal: var(--ink) } .theme-light { --background-primary: rgb(250, 240 , 230) }"
+    assert hex(css, "background-primary") == "101112" && hex(css, "background-primary", false) == "faf0e6"
+    assert hex(css, "text-normal") == "aabbcc" && hex(css, "text-normal", false) == "222222" && hex(css, "background-secondary") == "262626"
+    assert hex("", "h1-color") == "none"
+}
+
+test "rules about a part of the page, an option or a printer are left out" {
+    let css = ".theme-dark.option { --text-normal: #111111 } .modal { --text-normal: #222222 } @media print { .theme-dark { --text-normal: #333333 } } .theme-dark { .inner { --text-normal: #444444 } --text-muted: #555555; }"
+    assert hex(css, "text-normal") == "dadada" && hex(css, "text-muted") == "555555"
+}
+
+test "stronger rules win over later ones" {
+    assert hex(".theme-dark { --text-normal: #111111 } body { --text-normal: #222222 }", "text-normal") == "111111"
+    assert hex("body, .theme-dark, .theme-light { --text-normal: #111111 } .theme-dark { --text-normal: #222222 }", "text-normal") == "222222"
+    assert hex("body { --text-normal: #333333 !important } .theme-dark { --text-normal: #222222 }", "text-normal") == "333333"
+}
+
+test "colours are worked out" {
+    assert hex(".theme-dark { --a: 12, 34, 56; --text-normal: rgba(var(--a), 0.6) }", "text-normal") == "0c2238"
+    assert hex(".theme-dark { --h: 120; --text-normal: hsl(var(--h), 100%, calc(20% + 5%)) }", "text-normal") == "008000"
+    assert hex(".theme-dark { --text-normal: hsl(calc(var(--none, 200) + 40) 100% 50% / 50%) }", "text-normal") == "0000ff"
+    assert hex(".theme-dark { --text-normal: color-mix(in srgb, #000000 50%, white) }", "text-normal") == "808080"
+    assert hex("body { --accent-h: 0; --accent-s: 100%; --accent-l: 50% }", "text-accent") == "ff0000"
+    // The image's address holds signs that would end a rule.
+    assert hex(".theme-dark { --i: url(data:x;y,{}); --text-normal: #123456 }", "text-normal") == "123456"
+}
+
+test "a stylesheet that makes no sense is read without harm" {
+    assert hex(".theme-dark { --a: var(--b); --b: var(--a); --text-normal: var(--a) }", "text-normal") == "none"
+    for s in [".theme-dark { --text-normal: #12", "}}}} ; ;; {{{{", "/* never closed", ".theme-dark { --text-normal: hsl(", "\"open", ".theme-dark { --text-normal: rgb(1/0, , ) }", "url(", "--:", ".theme-dark{--text-normal:calc(((((}"] {
+        let _ = hex(s, "text-normal")
+        assert hex(s, "background-primary") == "1e1e1e"
+    }
+}

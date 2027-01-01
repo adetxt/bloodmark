@@ -1,0 +1,95 @@
+/// Where daily notes, templates and the first note are: as set in bloodmark, or else as the vault's
+/// `.obsidian` folder has it.
+namespace bloodmark.app
+
+/// One of `PLACES` set in bloodmark.
+@derive(std.Json, Eq, Show)
+pub struct PlacePick {
+    pub name: str
+    pub to: str
+}
+
+/// Each place: its name in `PlacePick`, what the settings call it, and what it does.
+pub const PLACES: [(str, str, str); 5] = [
+    ("daily_folder", "Daily notes folder", "Empty for the top of the vault.")
+    ("daily_format", "Daily note name", "YYYY, MM and DD stand for the date.")
+    ("daily_template", "Daily note template", "A note that new daily notes start from.")
+    ("template_folder", "Templates folder", "The notes in it are offered as templates.")
+    ("homepage", "First note", "Opens each time you open this vault.")
+]
+
+fn Config.place(c: Config, name: str) -> str {
+    match name {
+        "daily_folder" => c.daily_folder.clone()
+        "daily_format" => c.daily_format.clone()
+        "daily_template" => c.daily_template.clone()
+        "template_folder" => c.template_folder.clone()
+        _ => c.homepage.clone()
+    }
+}
+
+priv fn put_place(mut c: Config, name: str, move to: str) {
+    match name {
+        "daily_folder" => c.daily_folder = move to
+        "daily_format" => c.daily_format = move to
+        "daily_template" => c.daily_template = move to
+        "template_folder" => c.template_folder = move to
+        _ => c.homepage = move to
+    }
+}
+
+/// What was typed here for a place, if anything was.
+fn State.picked_place(s: State, name: str) -> Option<str> {
+    for p in s.prefs.places { if p.name == name { return .Some(p.to.clone()) } }
+    .None
+}
+
+/// Sets a place, or with none goes back to the vault's own.
+fn pick_place(mut s: State, name: str, move to: Option<str>) {
+    let kept: Vec<PlacePick> = [p.clone() for p in s.prefs.places if p.name != name]
+    if move to is .Some(t) { kept.push(PlacePick { name: name.clone(), to: move t }) }
+    s.prefs.places = move kept
+}
+
+/// A path inside the vault, however it was typed: no way out of it and nothing hidden.
+priv fn inside(typed: str) -> str {
+    let parts: Vec<str> = []
+    for p in typed.split("/") { let name = p.trim(); if !name.is_empty() && !name.starts_with(".") { parts.push(move name) } }
+    std.text.join(parts, "/")
+}
+
+/// Puts the places in use into the settings the rest reads.
+fn apply_places(mut s: State) {
+    let usual = Config {}
+    for p in PLACES {
+        let to = if s.config.given.is_empty() { usual.place(p.0) } else { "" }
+        for g in s.config.given { if g.0 == p.0 { to = g.1.clone() } }
+        if s.picked_place(p.0) is .Some(typed) {
+            to = inside(typed)
+            // Neither can be nothing.
+            if to.is_empty() && (p.0 == "daily_format" || p.0 == "template_folder") { to = usual.place(p.0) }
+        }
+        put_place(mut s.config, p.0, move to)
+    }
+}
+
+/// The note that opens with the vault, if it is there. `.md` may be left out.
+pub fn State.first_note(s: State) -> Option<str> {
+    let at = s.config.homepage.clone()
+    if at.is_empty() { return .None }
+    if s.index.find_path(at) is .Some(_) { return .Some(move at) }
+    if s.index.find_path("$at.md") is .Some(_) { .Some("$at.md") } else { .None }
+}
+
+/// What is wrong with a place typed here, or nothing.
+fn State.place_trouble(s: State, name: str) -> str {
+    let .Some(typed) = s.picked_place(name) else { return "" }
+    let to = inside(typed)
+    if to.is_empty() { return "" }
+    match name {
+        "homepage" => if s.first_note() is .None { "There is no such note." } else { "" }
+        "daily_template" => if s.index.find_path("${bloodmark.core.strip_md(to)}.md") is .None { "There is no such note." } else { "" }
+        "template_folder" => if s.folders.contains(to) { "" } else { "There is no such folder." }
+        _ => ""
+    }
+}

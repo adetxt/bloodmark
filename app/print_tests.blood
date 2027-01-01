@@ -1,0 +1,168 @@
+/// PDFs of notes, read back by the package that knows nothing of how they were written.
+namespace bloodmark.app
+
+/// How many pages `data` has and what they say, or what is wrong with it.
+priv fn words_of(data: Vec<u8>) -> (u64, str) {
+    try {
+        let doc = pdf.parse_doc(data.view_of())?
+        let pages = pdf.collect_pages(data.view_of(), mut doc)?
+        (pages.len(), said_in(data))
+    } catch { e => (0, pdf.format_pdf_error(e)) }
+}
+
+/// The packed streams of a PDF, opened.
+priv fn streams(data: Vec<u8>) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    let (from, till) = (std.bytes.of_str(">>\nstream\n"), std.bytes.of_str("\nendstream"))
+    while next_at(data, from, at) is .Some(a) {
+        let start = a + from.len()
+        let end = next_at(data, till, start) ?? data.len()
+        at = end
+        let open = (try std.compress.deflate.inflate_consumed(data.view_of()[start + 2..end], std.compress.deflate.Options.default(), 32768)).ok()
+        if open is .Some(o) { if (try std.text.from_utf8(o.bytes)).ok() is .Some(s) { out.push(move s) } }
+    }
+    out
+}
+
+priv fn next_at(data: Vec<u8>, what: Vec<u8>, from: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= data.len() {
+        let same = true
+        for k in 0..what.len() { if data[i + k] != what[k] { same = false; break } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Every word drawn, by the tables that say which letter each glyph stands for. The fonts come in
+/// the order of their numbers, as they do in the file.
+priv fn said_in(data: Vec<u8>) -> str {
+    let all = streams(data)
+    let tables: Vec<Map<str, str>> = []
+    let names: Vec<str> = []
+    for s in all {
+        if !s.contains("beginbfchar") { continue }
+        let t: Map<str, str> = Map.new()
+        for l in s.lines() { let p = l.split("> <"); if p.len() == 2 { t.insert(p[0].replace("<", ""), p[1].replace(">", "")) } }
+        tables.push(move t)
+    }
+    for s in all { for p in s.split("BT /F") { let n = p.split(" ")[0].clone(); if p.contains("> Tj") && n.len() == 1 && !names.contains(n) { names.push(n) } } }
+    names.sort()
+    let out = ""
+    for s in all {
+        for p in s.split("BT /F") {
+            if !p.contains("> Tj") { continue }
+            let run = p.split("Tm <")[1].split(">")[0].clone()
+            for f in 0..names.len() {
+                if names[f] != p.split(" ")[0] || f >= tables.len() { continue }
+                for g in 0..run.len() / 4 {
+                    let hex = tables[f].lookup(bloodmark.core.cut(run, g * 4, g * 4 + 4)) ?? ""
+                    let code: u32 = 0
+                    for b in hex.chars() { let c: u32 = b; code = code * 16 + (if c >= 65 { c - 55 } else { c - 48 }) }
+                    // Letters past 65535 are written in two halves.
+                    if hex.len() == 8 { code = ((code >> 16) - 55296) * 1024 + ((code & 65535u32) - 56320) + 65536 }
+                    out.push_char(std.text.Char(code))
+                }
+            }
+        }
+        out.push(" ")
+    }
+    out
+}
+
+priv fn printed(mut s: State, path: str, paper: str) -> (u64, str, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.with_prefix("bloodmark-print")?
+    let got = try print_and_read(mut s, path, paper, "${t.path()}/out.pdf")
+    t.close_quiet()
+    got?
+}
+
+priv fn print_and_read(mut s: State, path: str, paper: str, to: str) -> (u64, str, u64) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let n = print_note(mut s, path, paper, to)?
+    let data = std.sys.Fs.read(to)?
+    let (pages, words) = words_of(data)
+    assert pages == n
+    (pages, move words, data.len())
+}
+
+test "a printed note holds its words, whatever their script" {
+    provide { std.sys.Host } {
+        let s = State.new("/v")
+        let _ = s.index.put("Plan.md", "---\nyear: 2024\n---\n# Goals\nHello **bold** words, αβγ Привет 你好 → and `code`.\n\n| a | b |\n|---|---|\n| cell | two |\n\n$$x + y$$ and [site](https://example.com)", 1)
+        s.index.link()
+        let (pages, words, size) = printed(mut s, "Plan.md", "A4")?
+        assert pages == 1
+        for w in ["Plan", "Goals", "Hello", "bold", "αβγ", "Привет", "你好", "→", "code", "cell"] { assert words.contains(w) }
+        // Properties aren't printed, and only the glyphs in use are put in.
+        assert !words.contains("2024")
+        assert size < 400_000
+    }
+}
+
+test "a long note runs over pages without losing or repeating a line" {
+    provide { std.sys.Host } {
+        let s = State.new("/v")
+        let text = ""
+        for i in 0..200 { text.push("Line number $i.\n\n") }
+        let _ = s.index.put("Long.md", text, 1)
+        s.index.link()
+        let (pages, words, _) = printed(mut s, "Long.md", "A5")?
+        assert pages > 5
+        for i in 0..200 { assert words.split("number $i.").len() == 2 }
+        let (wide, _, _) = printed(mut s, "Long.md", "A3")?
+        assert wide < pages
+    }
+}
+
+test "printing hands the vault back even when it can't write" {
+    let s = State.new("/v")
+    let _ = s.index.put("A.md", "text", 1)
+    s.index.link()
+    provide { std.sys.Host } { assert (try print_note(mut s, "A.md", "A4", "/nowhere/at/all.pdf")).is_err() }
+    assert s.index.files.len() == 1
+    assert s.dark
+}
+
+test "a heading goes to the next page with what it heads" {
+    let s = State.new("/v")
+    let text = "one\n\ntwo\n\n# Head\n\nthree\n\nfour"
+    let note = bloodmark.core.parse_note(text)
+    let l = lay(text, note, .Reading, (1, 0), 600.0, s, "A.md", std.f32.MAX, { word, font => word.len().to_f32() * font.size_pt / 2.0 })
+    let (head, next): (f32, f32) = (0.0, 0.0)
+    for r in l.rows {
+        if r.first == r.last { continue }
+        if note.lines[r.line].kind is .Heading { head = r.y; next = r.y + r.h }
+    }
+    assert next > head
+    // Room for the heading, but not for the line under it.
+    let cuts = cut_pages(l, note, next - TOP + 4.0, 0.0)
+    assert cuts[0].1 <= head
+    assert cuts[1].0 == cuts[0].1
+}
+
+test "the command asks for a paper size and remembers it" {
+    let r = rig("text")
+    r.tell(.Ask { modal: .Paper, path: "A.md" })
+    assert r.s.choices()[0].0 == "A4"
+    r.tell(.Choose(1))
+    assert r.s.prefs.paper == "Letter"
+    let asked = false
+    for j in r.s.jobs { if j is .Print { path, paper, to } { asked = path == "A.md" && paper == "Letter" && to.is_empty() } }
+    assert asked
+    r.tell(.Ask { modal: .Paper, path: "A.md" })
+    assert r.s.choices()[0].0 == "Letter"
+}
+
+test "a PDF that got shorter still shows its last page" {
+    let s = State.new("/v")
+    let _ = s.index.put("Doc.pdf", "", 1)
+    s.index.link()
+    update(mut s, .Open { path: "Doc.pdf", tab: false })
+    s.tabs[s.active].scroll = 40.0
+    s.facts.insert("Doc.pdf", MediaFacts { pages: 3, length: 0.0, trouble: "" })
+    let seen = s.pages_on_screen()
+    assert !seen.is_empty()
+    assert seen[0].1 == 2
+}

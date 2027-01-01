@@ -1,0 +1,356 @@
+/// The window's panes: columns of tab groups, and which tab each of them shows.
+namespace bloodmark.app
+
+pub struct Column {
+    /// How wide it is, next to the other columns.
+    pub wide: f32
+    pub panes: Vec<Pane>
+}
+
+@derive(Copy)
+pub struct Pane {
+    pub id: u64
+    pub tall: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Right, Up, Down }
+
+/// Where a dragged tab would land: among a pane's tabs, or in a new pane beside it.
+@derive(Copy, Eq, Show)
+pub enum Landing {
+    Into { pane: u64, before: u64 }
+    Beside { pane: u64, side: Side }
+}
+
+/// A tab being dragged, and where the pointer is.
+pub struct TabDrag {
+    pub tab: u64
+    pub x: f32
+    pub y: f32
+    pub to: Option<Landing>
+}
+
+/// The pane that takes the keys.
+pub fn State.pane(s: State) -> u64 { s.tabs[s.active].pane }
+
+/// The tab pane `id` shows: the one used last.
+pub fn State.shown(s: State, id: u64) -> Option<u64> {
+    if s.tabs[s.active].pane == id { return .Some(s.active) }
+    let best: Option<u64> = .None
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].pane != id { continue }
+        if best is .Some(b) { if s.tabs[b].seen > s.tabs[i].seen { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Every tab on screen.
+pub fn State.visible(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.cols { for p in c.panes { if s.shown(p.id) is .Some(t) { out.push(t) } } }
+    out
+}
+
+/// Each pane's place in a `w` by `h` box.
+pub fn State.rects(s: State, w: f32, h: f32) -> Vec<(u64, ui.Rect)> {
+    let out: Vec<(u64, ui.Rect)> = []
+    let sum: f32 = 0.0
+    for c in s.cols { sum += c.wide }
+    let x: f32 = 0.0
+    for i in 0..s.cols.len() {
+        let right = if i + 1 == s.cols.len() { w } else { std.f32.round(x + w * s.cols[i].wide / sum) }
+        let tall: f32 = 0.0
+        for p in s.cols[i].panes { tall += p.tall }
+        let y: f32 = 0.0
+        for j in 0..s.cols[i].panes.len() {
+            let p = s.cols[i].panes[j]
+            let low = if j + 1 == s.cols[i].panes.len() { h } else { std.f32.round(y + h * p.tall / tall) }
+            out.push((p.id, ui.Rect.new(x, y, right - x, low - y)))
+            y = low
+        }
+        x = right
+    }
+    out
+}
+
+/// Where a tab dropped at (`x`, `y`) in a `w` by `h` box would go.
+pub fn State.landing(s: State, tab: u64, x: f32, y: f32, w: f32, h: f32) -> Option<Landing> {
+    for r in s.rects(w, h) {
+        let at = r.1
+        if x < at.x || y < at.y || x >= at.x + at.w || y >= at.y + at.h { continue }
+        if y < at.y + TAB_H {
+            let each = tab_width(s, r.0, at.w)
+            let slot = ((x - at.x - tabs_x(s, r.0)) / (each + 4.0) + 0.5).to_u64()
+            let mine = s.tabs_in(r.0)
+            return .Some(.Into { pane: r.0, before: if slot < mine.len() { mine[slot] } else { s.tabs.len() } })
+        }
+        // The outer thirds make a new pane, and the middle joins this one.
+        let (fx, fy) = ((x - at.x) / at.w, (y - at.y) / at.h)
+        let side: Option<Side> = if fx < 0.3 { .Some(.Left) } else if fx > 0.7 { .Some(.Right) } else if fy < 0.35 { .Some(.Up) } else if fy > 0.7 { .Some(.Down) } else { .None }
+        if side is .Some(to) {
+            // A pane's only tab can't be split off from itself.
+            if s.tabs[tab].pane == r.0 && s.tabs_in(r.0).len() == 1 { return .None }
+            return .Some(.Beside { pane: r.0, side: to })
+        }
+        return if s.tabs[tab].pane == r.0 { .None } else { .Some(.Into { pane: r.0, before: s.tabs.len() }) }
+    }
+    .None
+}
+
+pub fn State.tabs_in(s: State, pane: u64) -> Vec<u64> { [i for i in 0..s.tabs.len() if s.tabs[i].pane == pane] }
+
+/// The window's close, minimize and zoom buttons lie over its top left corner. This is the room to
+/// leave for them there, in the app's points: macOS doesn't zoom them with the app.
+pub fn State.lights(s: State) -> ui.Size {
+    let k = 100.0 / s.prefs.zoom.to_f32()
+    ui.Size.new(LIGHTS_W * k, LIGHTS_H * k)
+}
+
+/// Where a pane's first tab starts. Without the left column the first pane is under the window's buttons.
+fn tabs_x(s: State, pane: u64) -> f32 {
+    if s.left || s.cols.is_empty() || s.cols[0].panes.is_empty() || s.cols[0].panes[0].id != pane { TAB_X } else { std.num.max<f32>(TAB_X, s.lights().w) }
+}
+
+/// How wide each tab is in a pane `w` wide.
+fn tab_width(s: State, pane: u64, w: f32) -> f32 { std.num.clamp<f32>((w - 48.0 - tabs_x(s, pane)) / std.num.max(s.tabs_in(pane).len(), 1).to_f32(), 60.0, 190.0) }
+
+/// Makes a pane beside `pane` and returns its id.
+priv fn add_pane(mut s: State, pane: u64, side: Side) -> u64 {
+    let id = s.next_pane
+    s.next_pane += 1
+    for i in 0..s.cols.len() {
+        for j in 0..s.cols[i].panes.len() {
+            if s.cols[i].panes[j].id != pane { continue }
+            if side == .Left || side == .Right {
+                let half = s.cols[i].wide / 2.0
+                s.cols[i].wide = half
+                let _ = try s.cols.insert(if side == .Left { i } else { i + 1 }, Column { wide: half, panes: [Pane { id, tall: 1.0 }] })
+            } else {
+                let half = s.cols[i].panes[j].tall / 2.0
+                s.cols[i].panes[j].tall = half
+                let _ = try s.cols[i].panes.insert(if side == .Up { j } else { j + 1 }, Pane { id, tall: half })
+            }
+            return id
+        }
+    }
+    id
+}
+
+/// Takes panes without tabs off the screen; their neighbours take the room.
+fn prune_panes(mut s: State) {
+    for c in mut s.cols {
+        let kept: Vec<Pane> = []
+        for p in c.panes {
+            let used = false
+            for t in s.tabs { if t.pane == p.id { used = true } }
+            if used { kept.push(p) }
+        }
+        c.panes = move kept
+    }
+    let left: Vec<Column> = []
+    for c in s.cols { if !c.panes.is_empty() { left.push(Column { wide: c.wide, panes: c.panes.clone() }) } }
+    s.cols = move left
+}
+
+/// Shows the open tab a second time in a new pane beside this one.
+pub fn split(mut s: State, side: Side) {
+    settle(mut s)
+    end_prop(mut s, true)
+    let from = s.active
+    let id = add_pane(mut s, s.tabs[from].pane, side)
+    let t = Tab.empty()
+    // The graph has one view, so it moves nowhere and the new pane starts empty.
+    if !s.tabs[from].graph && !s.tabs[from].path.is_empty() {
+        t.path = s.tabs[from].path.clone()
+        t.buf = bloodmark.core.Buffer.new(s.tabs[from].buf.text.clone())
+        t.buf.place(s.tabs[from].buf.caret, false)
+        t.base = s.tabs[from].base.clone()
+        t.mode = s.tabs[from].mode
+        t.scroll = s.tabs[from].scroll
+    }
+    t.pane = id
+    s.tabs.push(move t)
+    s.active = s.tabs.len() - 1
+}
+
+/// An empty tab in a new pane beside the open one.
+fn side_tab(mut s: State) {
+    let id = add_pane(mut s, s.pane(), .Right)
+    let t = Tab.empty()
+    t.pane = id
+    s.tabs.push(move t)
+    s.active = s.tabs.len() - 1
+}
+
+/// Moves a tab to where it was dropped.
+pub fn land_tab(mut s: State, tab: u64, to: Landing) {
+    if tab >= s.tabs.len() { return }
+    settle(mut s)
+    end_prop(mut s, true)
+    let (pane, before) = match to {
+        .Into { pane, before } => (pane, before)
+        .Beside { pane, side } => (add_pane(mut s, pane, side), s.tabs.len())
+    }
+    let t = s.tabs.remove(tab) catch { std.NotFound { .. } => return }
+    t.pane = pane
+    let at = std.num.min(if before > tab { before - 1 } else { before }, s.tabs.len())
+    let _ = try s.tabs.insert(at, move t)
+    s.active = at
+    prune_panes(mut s)
+}
+
+/// Puts the focus in the pane on that side, if there is one.
+pub fn step_pane(mut s: State, side: Side) {
+    let all = s.rects(1000.0, 1000.0)
+    let here = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    for r in all { if r.0 == s.pane() { here = r.1 } }
+    let best: Option<(f32, u64)> = .None
+    for r in all {
+        let a = r.1
+        let across = a.y < here.y + here.h && a.y + a.h > here.y
+        let along = a.x < here.x + here.w && a.x + a.w > here.x
+        let far: f32 = match side {
+            .Left => if across && a.x < here.x { here.x - a.x } else { -1.0 }
+            .Right => if across && a.x > here.x { a.x - here.x } else { -1.0 }
+            .Up => if along && a.y < here.y { here.y - a.y } else { -1.0 }
+            .Down => if along && a.y > here.y { a.y - here.y } else { -1.0 }
+        }
+        if far < 0.0 { continue }
+        if best is .Some(b) { if b.0 <= far { continue } }
+        best = .Some((far, r.0))
+    }
+    if best is .Some(b) { if s.shown(b.1) is .Some(t) { s.active = t } }
+}
+
+/// Goes to the next or previous tab of the open pane, around the end.
+pub fn step_tab(mut s: State, back: bool) {
+    let mine = s.tabs_in(s.pane())
+    for i in 0..mine.len() { if mine[i] == s.active { s.active = mine[(i + (if back { mine.len() - 1 } else { 1 })) % mine.len()]; return } }
+}
+
+/// Moves the line after column `col`, or after pane `row` of that column, to `to` of the way across.
+pub fn divide(mut s: State, col: u64, row: Option<u64>, to: f32) {
+    if row is .Some(j) {
+        if col >= s.cols.len() || j + 1 >= s.cols[col].panes.len() { return }
+        let (before, sum): (f32, f32) = (0.0, 0.0)
+        for i in 0..s.cols[col].panes.len() { if i < j { before += s.cols[col].panes[i].tall }; sum += s.cols[col].panes[i].tall }
+        let both = s.cols[col].panes[j].tall + s.cols[col].panes[j + 1].tall
+        let mine = std.num.clamp<f32>(to * sum - before, both * 0.15, both * 0.85)
+        s.cols[col].panes[j].tall = mine
+        s.cols[col].panes[j + 1].tall = both - mine
+        return
+    }
+    if col + 1 >= s.cols.len() { return }
+    let (before, sum): (f32, f32) = (0.0, 0.0)
+    for i in 0..s.cols.len() { if i < col { before += s.cols[i].wide }; sum += s.cols[i].wide }
+    let both = s.cols[col].wide + s.cols[col + 1].wide
+    let mine = std.num.clamp<f32>(to * sum - before, both * 0.15, both * 0.85)
+    s.cols[col].wide = mine
+    s.cols[col + 1].wide = both - mine
+}
+
+/// Copies tab `from`'s text into every other tab on the same file, so they never disagree.
+fn spread(mut s: State, from: u64) {
+    if from >= s.tabs.len() || s.tabs[from].path.is_empty() { return }
+    for i in 0..s.tabs.len() {
+        if i == from || s.tabs[i].path != s.tabs[from].path { continue }
+        if s.tabs[i].buf.text != s.tabs[from].buf.text {
+            let text = s.tabs[from].buf.text.clone()
+            s.tabs[i].buf.become(text)
+            s.tabs[i].idle = s.tabs[from].idle
+        }
+        if s.tabs[i].base != s.tabs[from].base { s.tabs[i].base = s.tabs[from].base.clone() }
+    }
+}
+
+/// The canvas tab `tab` shows.
+pub fn State.desk_of(s: State, tab: u64) -> Option<view Desk> {
+    if s.desk.path == s.tabs[tab].path { return .Some(s.desk) }
+    s.desks.get_view(s.tabs[tab].path)
+}
+
+/// The base tab `tab` shows.
+pub fn State.sheet_of(s: State, tab: u64) -> Option<view Board> {
+    if s.sheet.path == s.tabs[tab].path { return .Some(s.sheet) }
+    s.sheets.get_view(s.tabs[tab].path)
+}
+
+/// Puts the canvas or base of the active tab in `desk` or `sheet`, and keeps the ones other panes show.
+fn swap_views(mut s: State) {
+    let path = s.tabs[s.active].path.clone()
+    if s.on_canvas() && s.desk.path != path {
+        let next = s.desks.remove(path) ?? Desk.empty()
+        let was = std.mem.replace(mut s.desk, move next)
+        if !was.path.is_empty() { let key = was.path.clone(); s.desks.insert(move key, move was) }
+    }
+    if s.on_base() && s.sheet.path != path {
+        let next = s.sheets.remove(path) ?? Board.empty()
+        let was = std.mem.replace(mut s.sheet, move next)
+        if !was.path.is_empty() { let key = was.path.clone(); s.sheets.insert(move key, move was) }
+    }
+}
+
+/// Brings everything on screen in line with the text of its tab and the vault.
+pub fn State.sync(mut s: State) {
+    s.sync_folds()
+    let front = s.active
+    let path = s.tabs[front].path.clone()
+    // What was being written on the canvas or base that had the focus is finished first.
+    let writing = !s.desk.edit.is_empty() || (if s.prop is .Some(p) { !p.card.is_empty() } else { false })
+    if writing && s.desk.path != path { end_edit(mut s) }
+    if s.sheet.path != path { s.sheet.cell = .None }
+    let seen: Set<str> = Set.new()
+    for t in s.visible() {
+        let _ = seen.insert(s.tabs[t].path.clone())
+        if t == front { continue }
+        s.active = t
+        if s.on_canvas() { s.sync_desk() }
+        if s.on_base() { s.sync_sheet() }
+    }
+    s.active = front
+    s.sync_desk()
+    s.sync_sheet()
+    if !seen.contains(s.desk.path) { s.desk = Desk.empty() }
+    if !seen.contains(s.sheet.path) { s.sheet = Board.empty() }
+    let gone: Vec<str> = [k.clone() for k in s.desks.keys_view() if !seen.contains(k)]
+    for k in gone { let _ = s.desks.remove(k) }
+    let shut: Vec<str> = [k.clone() for k in s.sheets.keys_view() if !seen.contains(k)]
+    for k in shut { let _ = s.sheets.remove(k) }
+    s.sync_graphs()
+    s.sync_loose()
+    s.sync_insets()
+    s.sync_charts()
+}
+
+/// Messages that act on a pane without bringing it to the front, such as scrolling it.
+priv fn passes_by(msg: Msg) -> bool {
+    match msg {
+        .Edit { act, .. } => act is .Scroll
+        .DragEnd | .TabDrag { .. } | .TabDrop { .. } | .TabStay | .Tab(_) | .CloseTab(_) => true
+        .Desk { what, .. } => what is .Up { .. } || graph_only(msg)
+        _ => graph_only(msg)
+    }
+}
+
+/// Runs what happened in pane `pane`, which first gets the focus unless it only scrolls.
+fn act_in(mut s: State, pane: u64, move msg: Msg) {
+    let .Some(t) = s.shown(pane) else { return }
+    if t == s.active || msg is .Tab(_) || msg is .CloseTab(_) || msg is .TabDrag { .. } || msg is .TabDrop { .. } || msg is .TabStay { update(mut s, move msg); return }
+    if !passes_by(msg) {
+        // Finish with the old pane while it is still the open one.
+        end_prop(mut s, true)
+        settle(mut s)
+        s.active = t
+        s.sync()
+        update(mut s, move msg)
+        return
+    }
+    let was = s.active
+    s.active = t
+    swap_views(mut s)
+    act_on(mut s, move msg)
+    s.active = was
+    swap_views(mut s)
+}

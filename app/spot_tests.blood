@@ -1,0 +1,64 @@
+/// The box that searches everything.
+namespace bloodmark.app
+
+priv fn found_vault() -> State {
+    let s = State.new("/v")
+    let _ = s.index.put("Darkroom.md", "# Darkroom\n## Trays and lamps\nThe red lamp stays on. #photo", 3)
+    let _ = s.index.put("Works/Fixer.md", "Mixed for the darkroom.", 2)
+    let _ = s.index.put("Works/Bench.canvas", "{}", 1)
+    s.index.link()
+    s.ready = true
+    s
+}
+
+test "one search finds names, headings, words, tags and commands" {
+    let s = found_vault()
+    assert s.look_up("darkroom") == [.File("Darkroom.md"), .Line { path: "Darkroom.md", line: 0, text: "# Darkroom", from: 2, to: 10 }, .Line { path: "Works/Fixer.md", line: 0, text: "Mixed for the darkroom.", from: 14, to: 22 }]
+    assert s.look_up("trays")[0] == .Head { path: "Darkroom.md", line: 1, text: "Trays and lamps" }
+    assert s.look_up("bench")[0] == .File("Works/Bench.canvas")
+    assert s.look_up("photo").contains(.Tag { name: "photo", count: 1 }) && s.look_up("#photo").contains(.Tag { name: "photo", count: 1 })
+    assert s.look_up("split right").contains(.Command("Split right"))
+    // A name that is close will do when none fits.
+    assert s.look_up("drkrm")[0] == .File("Darkroom.md")
+    // A new note is offered last, for a name no note has.
+    let new = s.look_up("Enlarger")
+    assert new[new.len() - 1] == .Create("Enlarger") && !s.look_up("fixer").contains(.Create("fixer"))
+    // Nothing typed lists what changed last.
+    assert s.look_up("  ") == [.File("Darkroom.md"), .File("Works/Fixer.md"), .File("Works/Bench.canvas")]
+    for odd in ["/[", "\"", "#", "-", "é", "a"] { let _ = s.look_up(odd) }
+}
+
+test "a long line is cut to show its match" {
+    let (text, from, to) = snippet("  one two three four five six seven eight nine ten eleven – twelve needle and more", ["needle"])
+    assert text.starts_with("…") && bloodmark.core.cut(text, from, to) == "needle" && from < 40
+    assert snippet("short needle", ["needle"]) == ("short needle", 6, 12) && snippet(" none ", ["needle"]) == ("none", 0, 0)
+}
+
+test "a search plugin's ⌘K opens the search, picks with the arrows and puts it away" {
+    let r = rig("x")
+    r.s.config.keys = keys_from("{\"vault-search:open-search\":[{\"modifiers\":[\"Mod\"],\"key\":\"K\"}]}")
+    r.show()
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert r.s.modal == .Spotlight && r.w.focused() == spot_id()
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert r.s.modal == .None && r.w.focused() == note_id(r.s)
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    r.send(.Commit { text: "about" })
+    assert r.s.found[0] == .Line { path: "Works/B.md", line: 1, text: "about [[A]]", from: 0, to: 5 }
+    r.key(.Enter, ui.Mods {})
+    assert r.s.modal == .None && r.s.tabs[r.s.active].path == "Works/B.md" && r.w.focused() == note_id(r.s)
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    r.send(.Commit { text: "Brand new" })
+    r.key(.Up, ui.Mods {})
+    assert r.s.pick == r.s.found.len() - 1
+    r.key(.Enter, ui.Mods {})
+    assert r.s.jobs.contains(Job.Create { path: "Brand new.md", text: "" })
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None
+    // A command that opens the find bar leaves the keys there.
+    r.key(.Char { ch: 'k' }, ui.Mods { cmd: true })
+    r.send(.Commit { text: "search current file" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.find.on && r.w.focused() == find_id(r.s)
+}

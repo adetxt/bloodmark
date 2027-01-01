@@ -1,0 +1,363 @@
+/// Writing a note's name and properties, on its own page or on a canvas card.
+namespace bloodmark.app
+
+/// Part of a property's row. The number is the item's place in a list; `Value` past the end adds one.
+@derive(Copy, Eq, Show)
+pub enum PropPart { Value(u64), Cross(u64), Tick, Day, Link(u64), Name }
+
+/// What is being written: a property's value or name, or the note's own name.
+@derive(Copy, Eq, Show)
+pub enum Written { Value, Name, Title }
+
+pub struct PropEdit {
+    /// The canvas card it is on, or empty on the note's own page.
+    pub card: str
+    pub path: str
+    /// Empty for a property that has no name yet.
+    pub key: str
+    pub item: u64
+    pub what: Written
+}
+
+/// What a canvas card's menu does to a property of its note.
+@derive(Copy, Eq, Show)
+pub enum CardProp { Add, Rename, Cut, Remove }
+
+@derive(Eq, Show)
+pub enum PropMsg {
+    /// A press on the open note's own page, with the scroll offset on screen.
+    Press { row: u64, part: PropPart, scroll: f32 }
+    Title { scroll: f32 }
+    Fold
+    Add
+    Remove { key: str, copy: bool }
+    Rename(str)
+    Word(str)
+    /// An edit to a text that wraps.
+    Type(Act)
+    Done
+    Next
+    Leave
+}
+
+pub fn PropRow.many(r: PropRow) -> bool { match r.kind { "aliases" | "tags" | "multitext" => true, _ => false } }
+
+pub fn PropRow.blank(r: PropRow) -> bool { r.values.is_empty() || (r.values.len() == 1 && r.values[0].is_empty()) }
+
+/// Properties with their types, as rows to show.
+pub fn State.prop_rows(s: State, props: Vec<bloodmark.core.Prop>) -> Vec<PropRow> {
+    let out: Vec<PropRow> = []
+    for p in props {
+        if !p.odd.is_empty() { out.push(PropRow { key: p.key.clone(), kind: "unknown", values: [p.odd.clone()] }); continue }
+        let kind = s.prop_kind(p.key)
+        // Shown as one value, the rest of a list would be lost when it is written.
+        if p.list && p.values.len() > 1 && kind != "aliases" && kind != "tags" { kind = "multitext" }
+        out.push(PropRow { key: p.key.clone(), kind: move kind, values: p.values.clone() })
+    }
+    out
+}
+
+/// What the note at `path` says now: in its tab if it is open, else in its file.
+fn State.text_at(s: State, path: str) -> str {
+    for t in s.tabs { if t.path == path { return t.buf.text.clone() } }
+    // A save still to be made is newer than what was last read.
+    for j in s.jobs { if j is .Save { path: to, text, .. } { if to == path { return text.clone() } } }
+    if s.index.find_path(path) is .Some(f) { s.index.texts[f].clone() } else { "" }
+}
+
+priv fn State.row_at(s: State, path: str, key: str) -> Option<PropRow> {
+    let note = bloodmark.core.parse_note(s.text_at(path))
+    for p in note.props { if p.key == key { return .Some(s.prop_rows([p.clone()])[0].clone()) } }
+    .None
+}
+
+fn State.kind_at(s: State, path: str, key: str) -> str { if s.row_at(path, key) is .Some(r) { r.kind.clone() } else { "text" } }
+
+/// The types Obsidian offers for a property, by its names for them.
+pub const KINDS: [(str, str); 6] = [("text", "Text"), ("multitext", "List"), ("number", "Number"), ("checkbox", "Checkbox"), ("date", "Date"), ("datetime", "Date & time")]
+
+fn pick_kind(mut s: State, key: str, kind: str) {
+    s.prefs.types = [t.clone() for t in s.prefs.types if t.key != key]
+    s.prefs.types.push(TypePick { key: key.clone(), kind: kind.clone() })
+}
+
+/// Adds the properties in copied text to the open note. One it already has gets the new value.
+fn paste_props(mut s: State, copied: str) {
+    let path = s.tabs[s.active].path.clone()
+    let yaml = if bloodmark.core.front_of(copied) is .Some(f) { bloodmark.core.cut(copied, f.open, f.close) } else { copied.clone() }
+    let got = bloodmark.core.parse_props(yaml)
+    let plain = !got.is_empty()
+    for p in got { if !p.odd.is_empty() { plain = false } }
+    if !plain || !bloodmark.core.is_note_path(path) { say(mut s, "There is no property to paste"); return }
+    let text = s.tabs[s.active].buf.text.clone()
+    for p in got {
+        let .Some(next) = bloodmark.core.put_prop(text, p.key, p.values, p.list) else { put_text(mut s, path, .None); return }
+        text = next.clone()
+    }
+    put_text(mut s, path, .Some(move text))
+}
+
+/// Whether the note's page lists its properties. Source mode shows them as they are written.
+pub fn State.lists_props(s: State, t: Tab) -> bool {
+    t.mode != .Source && bloodmark.core.is_note_path(t.path) && s.config.props == "visible"
+}
+
+/// Where the text on a tab's page starts, past the properties that aren't shown as text.
+pub fn State.floor(s: State, t: Tab) -> u64 {
+    if t.mode == .Source || !bloodmark.core.is_note_path(t.path) || s.config.props == "source" { return 0 }
+    let .Some(f) = bloodmark.core.front_of(t.buf.text) else { return 0 }
+    if bloodmark.core.is_broken(bloodmark.core.cut(t.buf.text, f.open, f.close)) { 0 } else { f.end }
+}
+
+/// Keeps the caret out of properties it can't be seen in.
+fn hold_caret(mut s: State) {
+    let floor = s.floor(s.tabs[s.active])
+    if floor > 0 { s.tabs[s.active].buf.hold(floor) }
+}
+
+/// Names what is being written, so the window can tell when to move the focus.
+fn State.prop_tag(s: State) -> str { if s.prop is .Some(p) { "${p.what} ${p.card} ${p.item} ${p.key} ${p.path}" } else { "" } }
+
+fn start_prop(mut s: State, move p: PropEdit, move word: str) {
+    s.pick = std.u64.MAX
+    s.area = .None
+    if p.what == .Value && s.kind_at(p.path, p.key) == "text" {
+        let b = bloodmark.core.Buffer.new(word.clone())
+        b.go(.DocEnd, false)
+        s.area = .Some(move b)
+    }
+    s.word = move word
+    if p.card.is_empty() { s.tabs[s.active].follow = true }
+    s.prop = .Some(move p)
+}
+
+/// Starts writing item `item` of a property.
+priv fn open_prop(mut s: State, card: str, path: str, key: str, item: u64) {
+    let .Some(r) = s.row_at(path, key) else { return }
+    if r.kind == "unknown" { say(mut s, "Change ${r.key} in source mode: it holds more than bloodmark can edit here"); return }
+    let items: u64 = if r.blank() { 0 } else { r.values.len() }
+    let word = if item < items { r.values[item].clone() } else { "" }
+    if r.kind == "date" { if bloodmark.core.parse_moment(word) is .Some(day) { word = in_order(s.dates, day.0) } }
+    start_prop(mut s, PropEdit { card: card.clone(), path: path.clone(), key: key.clone(), item, what: .Value }, move word)
+}
+
+/// Does what pressing `part` of a property does.
+priv fn press_part(mut s: State, card: str, path: str, key: str, part: PropPart) {
+    let .Some(r) = s.row_at(path, key) else { return }
+    match part {
+        .Value(item) => open_prop(mut s, card, path, key, item)
+        .Name => start_prop(mut s, PropEdit { card: card.clone(), path: path.clone(), key: key.clone(), item: 0, what: .Name }, key.clone())
+        .Tick => write_prop(mut s, path, key, [if !r.values.is_empty() && r.values[0] == "true" { "false" } else { "true" }], false)
+        .Cross(n) => {
+            let left: Vec<str> = []
+            for i in 0..r.values.len() { if i != n { left.push(r.values[i].clone()) } }
+            write_prop(mut s, path, key, left, true)
+        }
+        .Day => if !r.values.is_empty() { if bloodmark.core.parse_moment(r.values[0]) is .Some(day) { update(mut s, .DailyOn(bloodmark.core.day_of(day.0))) } }
+        .Link(n) => if n < r.values.len() { if bloodmark.core.guess(r.values[n]) is .Link { target, .. } {
+            let hash = bloodmark.core.find_at(target, "#", 0) ?? target.len()
+            let name = bloodmark.core.cut(target, 0, hash)
+            // Looked up from the note it is in, not from the canvas.
+            if s.index.resolve(name, path) is .Some(f) { name = bloodmark.core.strip_md(s.index.files[f].path) }
+            update(mut s, .Follow { target: move name, sub: bloodmark.core.cut(target, hash, target.len()), tab: !card.is_empty() })
+        } }
+    }
+}
+
+/// A press on a property on card `card`.
+fn press_prop(mut s: State, card: str, row: u64, part: PropPart) {
+    end_edit(mut s)
+    let .Some(at) = s.desk.board.find(card) else { return }
+    if row >= s.desk.bodies[at].rows.len() { return }
+    s.desk.inside = card.clone()
+    s.desk.picked = Set.new()
+    let _ = s.desk.picked.insert(card.clone())
+    s.desk.hold = .None
+    let (path, key) = (s.desk.bodies[at].path.clone(), s.desk.bodies[at].rows[row].key.clone())
+    press_part(mut s, card, path, key, part)
+}
+
+/// Starts a new property on canvas card `card`, or changes the one called `key` as its menu asks.
+fn card_prop(mut s: State, card: str, key: str, what: CardProp) {
+    end_edit(mut s)
+    let .Some(at) = s.desk.board.find(card) else { return }
+    if s.desk.board.cards[at].kind != .File { return }
+    let path = s.desk.board.cards[at].body.clone()
+    s.desk.inside = card.clone()
+    match what {
+        .Add => {
+            if bloodmark.core.parse_note(s.text_at(path)).broken { say(mut s, "This note's properties can't be read. Put them right first."); return }
+            s.desk.rolls.insert(card.clone(), 0.0)
+            start_prop(mut s, PropEdit { card: card.clone(), path: move path, key: "", item: 0, what: .Name }, "")
+        }
+        .Rename => press_part(mut s, card, path, key, .Name)
+        .Cut | .Remove => {
+            let text = s.text_at(path)
+            if what == .Cut { s.jobs.push(.Copy { text: bloodmark.core.prop_source(text, key) }) }
+            put_text(mut s, path, bloodmark.core.drop_prop(text, key))
+        }
+    }
+}
+
+/// Stops writing, and saves what was written when `keep`.
+pub fn end_prop(mut s: State, keep: bool) {
+    let .Some(p) = std.mem.replace(mut s.prop, .None) else { return }
+    let word = std.mem.take(mut s.word).trim()
+    s.area = .None
+    s.compose = ""
+    if !keep { return }
+    match p.what {
+        .Title => retitle(mut s, p.path, word)
+        .Name => name_prop(mut s, p.path, p.key, word)
+        .Value => set_value(mut s, p, word)
+    }
+}
+
+/// Renames the note at `path`. A blank name leaves it as it was, as in Obsidian.
+priv fn retitle(mut s: State, path: str, name: str) {
+    if name.is_empty() || name == bare_name(path) { return }
+    if !valid_name(name) { say(mut s, BAD_NAME); return }
+    let folder = bloodmark.core.folder_of(path)
+    let target = if folder.is_empty() { "$name.md" } else { "$folder/$name.md" }
+    if s.index.find_path(target) is .Some(_) { say(mut s, "$name already exists in this folder"); return }
+    // Saved under the old name first, or a later save would bring the old file back.
+    s.flush_all()
+    s.jobs.push(.Rename { source: path.clone(), target: move target })
+}
+
+/// Whether a note is about to get another name, so that its path is out of date.
+pub fn State.renaming(s: State) -> bool {
+    for j in s.jobs { if j is .Rename { .. } { return true } }
+    false
+}
+
+/// Renames property `key`, or adds one when it is empty.
+priv fn name_prop(mut s: State, path: str, key: str, name: str) {
+    if name.is_empty() || name == key { return }
+    let text = s.text_at(path)
+    let low = std.text.ascii_lower_str(name)
+    for p in bloodmark.core.parse_note(text).props {
+        if p.key != key && std.text.ascii_lower_str(p.key) == low { say(mut s, "This note already has a property called ${p.key}"); return }
+    }
+    put_text(mut s, path, if key.is_empty() { bloodmark.core.put_prop(text, name, [], false) } else { bloodmark.core.rename_prop(text, key, name) })
+}
+
+priv fn set_value(mut s: State, p: PropEdit, move word: str) {
+    let .Some(r) = s.row_at(p.path, p.key) else { return }
+    let kind = r.kind.clone()
+    let many = r.many()
+    let old: Vec<str> = if r.blank() { [] } else { r.values.clone() }
+    let next: Vec<str> = []
+    if many {
+        if kind == "tags" && word.starts_with("#") { word = bloodmark.core.cut(word, 1, word.len()) }
+        for i in 0..old.len() {
+            if i != p.item { next.push(old[i].clone()) } else if !word.is_empty() && !old.slice(0, i).contains(word) { next.push(word.clone()) }
+        }
+        if p.item >= old.len() && !word.is_empty() && !next.contains(word) { next.push(word.clone()) }
+    } else if !word.is_empty() {
+        if kind == "date" {
+            let .Some(day) = bloodmark.core.read_date(s.dates, word) else { say(mut s, "\"$word\" isn't a date like ${s.dates}, so nothing was changed"); return }
+            word = move day
+        }
+        if kind == "datetime" && bloodmark.core.parse_moment(word) is .None { say(mut s, "\"$word\" isn't a time like 2026-01-31T09:30, so nothing was changed"); return }
+        if kind == "number" && !(bloodmark.core.guess(word) is .Num(_)) { say(mut s, "\"$word\" isn't a number, so nothing was changed"); return }
+        next.push(move word)
+    }
+    if next == old { return }
+    write_prop(mut s, p.path, p.key, next, many)
+}
+
+/// Enter: saves. In a list it goes on to one more item, as long as something was written, and
+/// from a property's name to its value.
+priv fn prop_done(mut s: State) {
+    let .Some(p) = s.prop else { return }
+    let (card, path, key, what) = (p.card.clone(), p.path.clone(), p.key.clone(), p.what)
+    let ideas = s.prop_ideas()
+    if s.pick < ideas.len() { s.word = ideas[s.pick].0.clone() }
+    let typed = s.word.trim()
+    let list = if s.row_at(path, key) is .Some(r) { r.many() } else { false }
+    end_prop(mut s, true)
+    if what == .Name && !typed.is_empty() {
+        let .Some(r) = s.row_at(path, typed) else { return }
+        if r.kind != "checkbox" && r.kind != "unknown" { open_prop(mut s, card, path, typed, if r.many() { std.u64.MAX } else { 0 }) }
+    }
+    if what == .Value && list && !typed.is_empty() { open_prop(mut s, card, path, key, std.u64.MAX) }
+}
+
+/// Tab: saves, and goes on to the next property that can be written.
+priv fn prop_next(mut s: State) {
+    let .Some(p) = s.prop else { return }
+    if p.what == .Name { prop_done(mut s); return }
+    let (card, path, key, what) = (p.card.clone(), p.path.clone(), p.key.clone(), p.what)
+    end_prop(mut s, true)
+    if what == .Title { return }
+    let below = false
+    for r in s.prop_rows(bloodmark.core.parse_note(s.text_at(path)).props) {
+        if below && r.kind != "checkbox" && r.kind != "unknown" {
+            open_prop(mut s, card, path, r.key, if r.many() { std.u64.MAX } else { 0 })
+            return
+        }
+        if r.key == key { below = true }
+    }
+}
+
+/// Property names used elsewhere in the vault that fit what is being typed as one.
+pub fn State.prop_ideas(s: State) -> Vec<(str, str)> {
+    let .Some(p) = s.prop else { return [] }
+    if p.what != .Name || s.word == p.key { return [] }
+    let have: Set<str> = Set.new()
+    for one in bloodmark.core.parse_note(s.text_at(p.path)).props { let _ = have.insert(std.text.ascii_lower_str(one.key)) }
+    let all: Vec<(str, str)> = []
+    for name in ["tags", "aliases", "cssclasses"] { if have.insert(name.clone()) { all.push((name.clone(), "")) } }
+    for n in s.index.notes { for one in n.props { if have.insert(std.text.ascii_lower_str(one.key)) { all.push((one.key.clone(), "")) } } }
+    let best = rank(move all, s.word)
+    best.slice(0, std.num.min(best.len(), 8))
+}
+
+pub fn on_prop(mut s: State, move what: PropMsg) {
+    let t = s.active
+    let path = s.tabs[t].path.clone()
+    match move what {
+        .Word(word) => {
+            if s.area is .Some(_) { let b = bloodmark.core.Buffer.new(word.clone()); b.go(.DocEnd, false); s.area = .Some(move b) }
+            s.word = move word
+            s.pick = std.u64.MAX
+        }
+        .Type(act) => {
+            let .Some(b) = std.mem.replace(mut s.area, .None) else { return }
+            if act is .Compose(part) { s.compose = part.clone() }
+            if act is .Insert(_) { s.compose = "" }
+            apply(mut b, mut s.jobs, move act)
+            s.word = b.text.clone()
+            s.area = .Some(move b)
+            if s.prop is .Some(p) { if p.card.is_empty() { s.tabs[t].follow = true } }
+        }
+        .Done => prop_done(mut s)
+        .Next => prop_next(mut s)
+        .Leave => end_prop(mut s, false)
+        .Fold => { if !s.folded.remove(path) { let _ = s.folded.insert(move path) } }
+        .Title { scroll } => {
+            s.tabs[t].scroll = scroll
+            start_prop(mut s, PropEdit { card: "", path: path.clone(), key: "", item: 0, what: .Title }, bare_name(path))
+        }
+        .Press { row, part, scroll } => {
+            s.tabs[t].scroll = scroll
+            s.tabs[t].follow = false
+            let props = bloodmark.core.parse_note(s.tabs[t].buf.text).props
+            if row < props.len() { press_part(mut s, "", path, props[row].key, part) }
+        }
+        .Rename(key) => press_part(mut s, "", path, key, .Name)
+        .Remove { key, copy } => {
+            let text = s.tabs[t].buf.text.clone()
+            if copy { s.jobs.push(.Copy { text: bloodmark.core.prop_source(text, key) }) }
+            put_text(mut s, path, bloodmark.core.drop_prop(text, key))
+        }
+        .Add => {
+            if !bloodmark.core.is_note_path(path) { say(mut s, "Open a note first"); return }
+            if !s.lists_props(s.tabs[t]) { say(mut s, "Leave source mode to add a property, or type it between the --- lines"); return }
+            if bloodmark.core.parse_note(s.tabs[t].buf.text).broken { say(mut s, "This note's properties can't be read. Put them right first."); return }
+            let _ = s.folded.remove(path)
+            start_prop(mut s, PropEdit { card: "", path: move path, key: "", item: 0, what: .Name }, "")
+        }
+    }
+}

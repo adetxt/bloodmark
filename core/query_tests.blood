@@ -1,0 +1,91 @@
+/// The search language.
+namespace bloodmark.core
+
+priv fn shelf() -> Index {
+    let ix = Index.new()
+    let _ = ix.put("Plans/Trip.md", "---\nstatus: open\nrating: 5\nempty:\n---\n# Packing\n- [ ] buy socks\n- [x] book train\n\n# Food\nBread and cheese", 1)
+    let _ = ix.put("Plans/Work.md", "---\nstatus: closed\n---\nBuy nothing\n- [ ] call Ann 0812-345\nbread", 1)
+    let _ = ix.put("Notes/Ann.md", "Phone 0812-999 #people\ncheese\n\nbread", 1)
+    ix.link()
+    ix
+}
+
+priv fn found(q: str) -> str {
+    let ix = shelf()
+    std.text.join([ix.files[h.file].name.clone() for h in ix.search(q)], " ")
+}
+
+test "either, both and neither" {
+    assert found("socks OR nothing") == "Trip Work"
+    assert found("bread (socks OR phone)") == "Trip Ann"
+    assert found("bread -(socks OR phone)") == "Work"
+    assert found("bread cheese OR nothing") == "Trip Work Ann"
+    // Unfinished searches still work while they are typed.
+    assert found("(bread") == "Trip Work Ann" && found("bread)") == "Trip Work Ann" && found("OR") == "" && found("bread OR") == "Trip Work Ann"
+    assert found("/bre") == "" && found("line:") == "" && found("-") == "Trip Work Ann"
+}
+
+test "patterns" {
+    assert found("/08\\d\\d-\\d{3}/") == "Work Ann"
+    assert found("/^bread$$/") == "Work Ann"
+    assert found("file:/^t/") == "Trip" && found("path:/^plans\\/w/") == "Work"
+    assert found("/(/") == "" && !parse_query("/(/").trouble.is_empty() && parse_query("/a/").trouble.is_empty()
+}
+
+test "lines, blocks, sections and tasks" {
+    assert found("line:(bread cheese)") == "Trip" && found("block:(phone cheese)") == "Ann" && found("block:(phone bread)") == ""
+    assert found("section:(packing train)") == "Trip" && found("section:(packing cheese)") == ""
+    assert found("task:buy") == "Trip" && found("task-todo:train") == "" && found("task-done:train") == "Trip" && found("task-todo:\"\"") == "Trip Work"
+    let ix = shelf()
+    assert ix.search("task-done:train")[0].lines == [7] && ix.search("line:(bread cheese)")[0].lines == [10]
+}
+
+test "properties, letter case and content" {
+    assert found("[status]") == "Trip Work" && found("[status:open]") == "Trip" && found("[status:open OR closed]") == "Trip Work" && found("-[status]") == "Ann"
+    assert found("[empty:null]") == "Trip" && found("[Status:/^cl/]") == "Work"
+    assert found("[rating:/[45]/]") == "Trip" && found("[status:\"open\"] socks") == "Trip" && found("[rating:/[45]") == ""
+    assert found("match-case:Buy") == "Work" && found("match-case:/Bread/") == "Trip"
+    assert found("ann") == "Work Ann" && found("content:ann") == "Work"
+}
+
+test "brackets nested very deep don't break it" {
+    let q = ""
+    for _i in 0..5000 { q.push("(") }
+    q.push("bread")
+    assert shelf().search(q).len() <= 3
+    let m = ""
+    for _i in 0..5000 { m.push("-") }
+    assert shelf().search(m).len() <= 3
+}
+
+test "patterns in the formulas of bases" {
+    let ix = shelf()
+    for pair in [
+        ("/08\\d+/.matches(file.name)", "false"), ("/^T/.matches(file.name)", "true"), ("/^t/.matches(file.name)", "false"), ("/^t/i.matches(file.name)", "true"),
+        ("\"a1b22\".replace(/\\d+/, \"-\")", "a-b22"), ("\"a1b22\".replace(/\\d+/g, \"-\")", "a-b-"),
+        ("\"Ann Lee\".replace(/(\\w+) (\\w+)/, \"$$2 $$1\")", "Lee Ann"), ("\"a, b;c\".split(/[,;] */).length", "3"),
+        ("6 / 2", "3"),
+        ("\"cost 5kg 7lb\".replace(/\\d+(?=lb)/, \"9\")", "cost 5kg 9lb"), ("\"cost 5kg 7lb\".replace(/(?<=cost )\\d/, \"1\")", "cost 1kg 7lb"),
+        ("/(\\w)\\1/.matches(\"book\")", "true"), ("/(\\w)\\1/.matches(\"bake\")", "false"), ("\"aabbc\".replace(/(.)\\1/g, \"<$$1>\")", "<a><b>c"),
+        ("\"a1b2c\".split(/(?<=\\d)(?=\\w)/).length", "1"), ("\"é,ü\".replace(/(?<=é),/, \"-\")", "é-ü"),
+    ] {
+        let b = parse_base("formulas:\n  x: '${pair.0}'\nviews:\n  - type: table\n    name: T\n    order: [formula.x]\n")
+        let sheet = run_base(b, 0, ix, Setting { me: std.u64.MAX, now: 0, shift: 0 })
+        assert sheet.trouble == "" && sheet.rows[1].cells[0].show(ix) == pair.1
+    }
+}
+
+test "lookahead, lookbehind and back-references in searches" {
+    assert found("/bread(?! and)/") == "Work Ann" && found("/(?<=buy )socks/") == "Trip" && found("/(\\d)\\1/") == "Ann"
+    assert found("/BREAD(?= AND)/") == "Trip" && found("match-case:/BREAD(?= AND)/") == ""
+}
+
+test "a pattern that would take forever stops and says so" {
+    let ix = Index.new()
+    let a = ""
+    for _i in 0..4000 { a.push("a") }
+    let _ = ix.put("A.md", "${a}b", 1)
+    ix.link()
+    let (hits, why) = ix.search_or_why("/^(?=x?)(a+)+\\1$$/")
+    assert hits.is_empty() && !why.is_empty()
+}

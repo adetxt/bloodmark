@@ -1,0 +1,176 @@
+/// bloodmark's own colours, and those of Obsidian and its Minimal theme for a vault that keeps them.
+namespace bloodmark.app
+
+pub struct Look {
+    pub bg: ui.Color
+    pub side: ui.Color
+    /// What lies over the page: dialogs, menus and suggestions.
+    pub card: ui.Color
+    pub line: ui.Color
+    pub hover: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    /// The accent as a surface, and the ink on it. The accent itself is for words and thin lines.
+    pub fill: ui.Color
+    pub on_fill: ui.Color
+    pub select: ui.Color
+    pub mark: ui.Color
+    pub code_bg: ui.Color
+    pub code: ui.Color
+    pub tag_bg: ui.Color
+    pub bad: ui.Color
+    /// Canvas card borders and arrows, arrowheads, and the dots behind them.
+    pub edge: ui.Color
+    pub tip: ui.Color
+    pub dot: ui.Color
+    /// How wide a card's border is before zooming.
+    pub edge_w: f32
+    /// Colours of tags and of the six headings, where a theme gives them their own.
+    pub tag: Option<ui.Color> = .None
+    pub heads: Vec<Option<ui.Color>> = []
+}
+
+/// The dark and the light side of a theme read from its stylesheet.
+pub struct Looks {
+    pub dark: Look
+    pub light: Look
+}
+
+/// The colours `sheets` set, over Obsidian's own. `accent` is the accent colour picked in
+/// Obsidian, or empty.
+pub fn read_looks(sheets: Vec<str>, accent: str) -> Looks { Looks { dark: read_look(sheets, accent, true), light: read_look(sheets, accent, false) } }
+
+priv fn read_look(sheets: Vec<str>, accent: str, dark: bool) -> Look {
+    let c = bloodmark.core.Css.read(sheets, dark)
+    if bloodmark.core.parse_color(accent) is .Some(_) { for name in ["color-accent", "color-accent-1", "text-accent", "interactive-accent"] { c.force(name, accent) } }
+    let look = obsidian_look(dark)
+    take(c, "background-primary", mut look.bg)
+    take(c, "background-secondary", mut look.side)
+    take(c, "background-modifier-border", mut look.line)
+    take(c, "background-modifier-hover", mut look.hover)
+    take(c, "text-normal", mut look.text)
+    take(c, "text-muted", mut look.muted)
+    take(c, "text-faint", mut look.faint)
+    take(c, "text-accent", mut look.accent)
+    take(c, "text-selection", mut look.select)
+    take(c, "text-highlight-bg", mut look.mark)
+    take(c, "background-primary-alt", mut look.code_bg)
+    take(c, "code-background", mut look.code_bg)
+    take(c, "code-normal", mut look.code)
+    take(c, "tag-background", mut look.tag_bg)
+    take(c, "text-error", mut look.bad)
+    take(c, "canvas-dot-pattern", mut look.dot)
+    // A page must have something solid behind it, and a selection must not hide the words.
+    look.bg = ui.Color.with_alpha(look.bg, 1.0)
+    look.side = ui.Color.with_alpha(look.side, 1.0)
+    look.card = look.side
+    look.fill = look.accent
+    look.on_fill = look.bg
+    if look.select.a > 0.5 { look.select = ui.Color.with_alpha(look.select, 0.4) }
+    look.tag = color_in(c, "tag-color")
+    look.heads = [color_in(c, "h$n-color") for n in 1..7]
+    look
+}
+
+priv fn byte_of(x: f32) -> u32 { std.f32.round(x * 255.0).to_u32() }
+
+priv fn color_in(c: bloodmark.core.Css, name: str) -> Option<ui.Color> {
+    let (r, g, b, a) = c.color(name)?
+    .Some(ui.Color.from_rgb((byte_of(r) << 16) | (byte_of(g) << 8) | byte_of(b), a))
+}
+
+priv fn take(c: bloodmark.core.Css, name: str, mut to: ui.Color) { if color_in(c, name) is .Some(x) { to = x } }
+
+/// The ink of a heading.
+pub fn Look.head(l: Look, level: u64) -> ui.Color {
+    if level >= 1 && level <= l.heads.len() { l.heads[level - 1] ?? l.text } else { l.text }
+}
+
+/// The colours to draw with now.
+pub fn State.look(s: State) -> Look {
+    if s.looks is .Some(both) { return if s.dark { both.dark.clone() } else { both.light.clone() } }
+    if s.blood() { blood_look(s.dark) } else if s.minimal() { minimal_look(s.dark) } else { obsidian_look(s.dark) }
+}
+
+/// Minimal's own colours and heading sizes are built in; its stylesheet is mostly options.
+pub fn State.minimal(s: State) -> bool { s.looks is .None && (if s.prefs.css == VAULT_THEME { s.config.minimal } else { s.prefs.css == "Minimal" }) }
+
+/// Whether bloodmark wears its own colours, as it does until another theme is picked.
+pub fn State.blood(s: State) -> bool { s.prefs.css.is_empty() }
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The faces everything is set in, registered by `main`. All of a page is in one width, as in a
+/// terminal; the poster face is for the one name that matters most.
+pub const FACE_TEXT: u8 = 20
+pub const FACE_MED: u8 = 21
+pub const FACE_STRONG: u8 = 22
+/// Labels in capitals.
+pub const FACE_LABEL: u8 = 23
+pub const FACE_CODE: u8 = 24
+pub const FACE_POSTER: u8 = 19
+
+/// Black ground, white ink, and red as a stamp: solid behind black letters, or thin for a link.
+/// Trouble is amber, so that it never passes for the accent.
+priv fn blood_look(dark: bool) -> Look {
+    if dark {
+        Look {
+            bg: rgb(0x0a0a0a), side: rgb(0x0a0a0a), card: rgb(0x121211), line: rgb(0x2a2a2a), hover: rgb(0x1a1a19), text: rgb(0xf2f2f2)
+            muted: rgb(0xa8a8a8), faint: rgb(0x808080), accent: rgb(0xf4475f), fill: rgb(0xe62a45), on_fill: rgb(0x0a0a0a)
+            select: ui.Color.from_rgb(0xe62a45, 0.17), mark: ui.Color.from_rgb(0xd8c58e, 0.09), code_bg: rgb(0x141413), code: rgb(0xd8c58e)
+            tag_bg: rgb(0xe62a45), bad: rgb(0xf0913f), tag: .Some(rgb(0x0a0a0a))
+            edge: rgb(0x5c5c5c), tip: rgb(0x8a8a8a), dot: rgb(0x262626), edge_w: 1.0
+        }
+    } else {
+        Look {
+            bg: rgb(0xf4f3ef), side: rgb(0xf4f3ef), card: rgb(0xfbfaf8), line: rgb(0xd3d1ca), hover: rgb(0xe7e5df), text: rgb(0x121212)
+            muted: rgb(0x494845), faint: rgb(0x66645f), accent: rgb(0xb8142c), fill: rgb(0xc4162e), on_fill: rgb(0xfffaf7)
+            select: ui.Color.from_rgb(0xc4162e, 0.18), mark: ui.Color.from_rgb(0xe0c25a, 0.5), code_bg: rgb(0xebe9e3), code: rgb(0x75560e)
+            tag_bg: rgb(0xc4162e), bad: rgb(0x9a4a00), tag: .Some(rgb(0xfffaf7))
+            edge: rgb(0xa8a69f), tip: rgb(0x85837d), dot: rgb(0xd3d1ca), edge_w: 1.0
+        }
+    }
+}
+
+priv fn obsidian_look(dark: bool) -> Look {
+    if dark {
+        Look {
+            bg: rgb(0x1e1e1e), side: rgb(0x262626), card: rgb(0x262626), line: rgb(0x363636), hover: rgb(0x333333), text: rgb(0xdadada)
+            muted: rgb(0xb3b3b3), faint: rgb(0x7a7a7a), accent: rgb(0xa68af9), fill: rgb(0xa68af9), on_fill: rgb(0x1e1e1e), select: ui.Color.from_rgb(0x8a5cf5, 0.33)
+            mark: ui.Color.from_rgb(0xffd000, 0.35), code_bg: rgb(0x2a2a2a), code: rgb(0xe0a37a)
+            tag_bg: ui.Color.from_rgb(0x8a5cf5, 0.16), bad: rgb(0xfb464c)
+            edge: rgb(0x7e7e7e), tip: rgb(0x7e7e7e), dot: rgb(0x363636), edge_w: 1.0
+        }
+    } else {
+        Look {
+            bg: rgb(0xffffff), side: rgb(0xf6f6f6), card: rgb(0xf6f6f6), line: rgb(0xe0e0e0), hover: rgb(0xe8e8e8), text: rgb(0x222222)
+            muted: rgb(0x5c5c5c), faint: rgb(0x8a8a8a), accent: rgb(0x7c4dee), fill: rgb(0x7c4dee), on_fill: rgb(0xffffff), select: ui.Color.from_rgb(0x8a5cf5, 0.22)
+            mark: ui.Color.from_rgb(0xffd000, 0.45), code_bg: rgb(0xf2f2f2), code: rgb(0xa8501c)
+            tag_bg: ui.Color.from_rgb(0x8a5cf5, 0.12), bad: rgb(0xe93147)
+            edge: rgb(0xc0c0c0), tip: rgb(0xc0c0c0), dot: rgb(0xe0e0e0), edge_w: 1.0
+        }
+    }
+}
+
+/// The colours of the Minimal theme as it comes, worked out from its stylesheet.
+priv fn minimal_look(dark: bool) -> Look {
+    if dark {
+        Look {
+            bg: rgb(0x262626), side: rgb(0x212121), card: rgb(0x212121), line: rgb(0x363636), hover: rgb(0x323232), text: rgb(0xd1d1d1)
+            muted: rgb(0x999999), faint: rgb(0x595959), accent: rgb(0x6a8695), fill: rgb(0x6a8695), on_fill: rgb(0x262626), select: ui.Color.from_rgb(0x337599, 0.3)
+            mark: ui.Color.from_rgb(0xffb150, 0.3), code_bg: rgb(0x323232), code: rgb(0xe0a37a)
+            tag_bg: ui.Color.from_rgb(0x6a8695, 0.16), bad: rgb(0xfb464c)
+            edge: rgb(0x595959), tip: rgb(0x7e7e7e), dot: rgb(0x454545), edge_w: 1.5
+        }
+    } else {
+        Look {
+            bg: rgb(0xffffff), side: rgb(0xf5f5f5), card: rgb(0xf5f5f5), line: rgb(0xe6e6e6), hover: rgb(0xeeeeee), text: rgb(0x0f0f0f)
+            muted: rgb(0x757575), faint: rgb(0xb5b5b5), accent: rgb(0x6a8695), fill: rgb(0x6a8695), on_fill: rgb(0xffffff), select: ui.Color.from_rgb(0xa3cbe0, 0.3)
+            mark: ui.Color.from_rgb(0xffe100, 0.5), code_bg: rgb(0xeeeeee), code: rgb(0xa8501c)
+            tag_bg: ui.Color.from_rgb(0x6a8695, 0.12), bad: rgb(0xe93147)
+            edge: rgb(0xc2c2c2), tip: rgb(0xc0c0c0), dot: rgb(0xd6d6d6), edge_w: 1.5
+        }
+    }
+}

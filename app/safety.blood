@@ -1,0 +1,118 @@
+/// Safety copies. A note is written in place, so its text is first put in a file outside the
+/// vault. The copy goes once the note is safely on disk; one that is still there when
+/// bloodmark starts belongs to a save that never finished.
+namespace bloodmark.app
+
+@derive(std.Json)
+pub struct Kept {
+    pub vault: str
+    pub path: str
+    /// What the note should hold.
+    pub text: str
+    /// What the file held before the save, in base64 because a half-written file may not be text.
+    pub was: str
+}
+
+priv fn kept_file(s: State, path: str) -> str {
+    "${s.safety}/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${s.vault}\n$path")))}.json"
+}
+
+/// Puts a copy of `text` on disk and waits for it to land. False if that can't be done.
+fn keep(s: State, path: str, text: str, was: [u8]) -> bool needs { std.sys.Fs } {
+    if s.safety.is_empty() { return false }
+    let k = Kept { vault: s.vault.clone(), path: path.clone(), text: text.clone(), was: std.enc.base64_str(was, .Standard) }
+    try {
+        std.sys.Fs.make_dir_all(s.safety)?
+        std.sys.Fs.write_durable(kept_file(s, path), std.bytes.of_str(std.json.encode(k)), .Ordered)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn read_kept(file: str) -> Option<Kept> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let k = std.json.decode<Kept>(text) catch { std.json.Bad { .. } => return .None }
+    .Some(move k)
+}
+
+fn kept(s: State, path: str) -> Option<Kept> needs { std.sys.Fs } {
+    if s.safety.is_empty() { .None } else { read_kept(kept_file(s, path)) }
+}
+
+fn forget(mut s: State, path: str) needs { std.sys.Fs } {
+    let file = kept_file(s, path)
+    let gone = s.safety.is_empty()
+    if !gone {
+        gone = try {
+            if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    // One that won't go is tried again by `tidy`.
+    let _ = if gone { s.unsafe_paths.remove(path) } else { s.unsafe_paths.insert(path.clone()) }
+}
+
+/// Drops copies the user no longer needs, such as after undoing an edit that wouldn't save.
+pub fn tidy(mut s: State) needs { std.sys.Fs } {
+    if s.unsafe_paths.is_empty() { return }
+    let done: Vec<str> = []
+    for path in s.unsafe_paths.items_view() {
+        let wanted = false
+        for t in s.tabs { if t.path == path && t.dirty() { wanted = true } }
+        if !wanted { done.push(path.clone()) }
+    }
+    for path in done { forget(mut s, path) }
+}
+
+/// Whether `disk` is what bloodmark itself left there: the old text, the new text, or a write
+/// of the new over the old that stopped partway. Anything else is somebody's edit.
+fn is_ours(disk: [u8], k: Kept) -> bool {
+    let was = std.enc.base64_decode_vec(std.bytes.of_str(k.was), .Standard) catch { std.Malformed { .. } => return false }
+    let text = std.bytes.of_str(k.text)
+    // The file is cut to length last, so until then it is never shorter than it was.
+    if disk.len() != text.len() && (disk.len() < was.len() || disk.len() > std.num.max(was.len(), text.len())) { return false }
+    for i in 0..disk.len() {
+        let new = i < text.len() && disk[i] == text[i]
+        let old = i < was.len() && disk[i] == was[i]
+        if !new && !old { return false }
+    }
+    true
+}
+
+/// Finishes the saves an earlier run could not. A note edited elsewhere since then is left
+/// alone, and the text goes into a file beside it.
+pub fn recover(mut s: State) needs { std.sys.Fs } {
+    if s.safety.is_empty() { return }
+    let files = std.sys.Fs.list(s.safety) catch { std.sys.IoError { .. } => return }
+    let back: Vec<str> = []
+    for e in files {
+        if !e.name.ends_with(".json") { continue }
+        let .Some(k) = read_kept("${s.safety}/${e.name}") else { continue }
+        if k.vault != s.vault { continue }
+        let full = "${s.vault}/${k.path}"
+        try {
+            if !std.sys.Fs.exists(full)? {
+                std.sys.Fs.make_dir_all("${s.vault}/${bloodmark.core.folder_of(k.path)}")?
+                std.sys.Fs.write_atomic(full, std.bytes.of_str(k.text))?
+                back.push(k.path.clone())
+            } else {
+                let disk = std.sys.Fs.read(full)?
+                if is_ours(disk, k) {
+                    if disk != std.bytes.of_str(k.text) {
+                        overwrite(full, k.text)?
+                        back.push(k.path.clone())
+                    }
+                } else {
+                    let copy = unused(s.vault, k.path, "bloodmark recovered")?
+                    std.sys.Fs.write_atomic("${s.vault}/$copy", std.bytes.of_str(k.text))?
+                    back.push(move copy)
+                }
+            }
+            forget(mut s, k.path)
+        } catch {
+            // The copy stays for the next start.
+            std.sys.IoError { .. } => say(mut s, "Couldn't restore ${k.path}. Its text is in ${s.safety}/${e.name}")
+        }
+    }
+    if back.len() == 1 { say(mut s, "Restored unsaved text in ${back[0]}") }
+    if back.len() > 1 { say(mut s, "Restored unsaved text in ${back.len()} notes: ${std.text.join(back, ", ")}") }
+}

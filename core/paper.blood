@@ -1,0 +1,139 @@
+/// Writes PDF files: numbered objects, packed streams and the table that finds them.
+namespace bloodmark.core
+
+/// A PDF being written. Objects are numbered from one, in the order they are reserved.
+pub struct PdfFile {
+    parts: Vec<std.bytes.Bytes>
+}
+
+pub fn PdfFile.new() -> PdfFile { PdfFile { parts: [] } }
+
+/// A number for an object that is filled in later.
+pub fn PdfFile.reserve(mut f: PdfFile) -> u64 {
+    f.parts.push(std.bytes.Bytes.new())
+    f.parts.len()
+}
+
+pub fn PdfFile.put(mut f: PdfFile, id: u64, body: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    f.parts[id - 1] = move b
+}
+
+pub fn PdfFile.add(mut f: PdfFile, body: str) -> u64 {
+    let id = f.reserve()
+    f.put(id, body)
+    id
+}
+
+/// Adds a stream. `about` is what its dictionary says besides the length and the packing. A
+/// JPEG comes `packed` already.
+pub fn PdfFile.stream(mut f: PdfFile, about: str, data: [u8], packed: bool = false) -> u64 {
+    let id = f.reserve()
+    let b = std.bytes.Bytes.new()
+    if packed {
+        b.push_str("<< $about /Length ${data.len()} >>\nstream\n")
+        b.push_bytes(data)
+    } else {
+        let small = std.compress.deflate.deflate_zlib(data)
+        b.push_str("<< $about /Filter /FlateDecode /Length ${small.len()} >>\nstream\n")
+        b.push_bytes(small)
+    }
+    b.push_str("\nendstream")
+    f.parts[id - 1] = move b
+    id
+}
+
+/// The whole file. `root` is the number of the catalog, `info` that of the title.
+pub fn PdfFile.finish(f: PdfFile, root: u64, info: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.7\n%")
+    // Four high bytes tell mail programs that this isn't text.
+    for _ in 0..4 { out.push_byte(226) }
+    out.push_str("\n")
+    let at: Vec<u64> = []
+    for i in 0..f.parts.len() {
+        at.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes(f.parts[i].view_of())
+        out.push_str("\nendobj\n")
+    }
+    let table = out.len()
+    out.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for a in at {
+        let digits = "$a"
+        for _ in digits.len()..10 { out.push_str("0") }
+        out.push_str("$digits 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${at.len() + 1} /Root $root 0 R /Info $info 0 R >>\nstartxref\n$table\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `x` with at most three decimals and never an exponent, which PDF doesn't know.
+pub fn pdf_num(x: f32) -> str {
+    let far = std.num.clamp<f64>(x.to_f64(), 0.0 - 1_000_000.0, 1_000_000.0)
+    let n = std.f64.round(far * 1000.0).to_i64()
+    let sign = if n < 0 { "-" } else { "" }
+    let m = (if n < 0 { 0 - n } else { n }).to_u64()
+    if m % 1000 == 0 { return "$sign${m / 1000}" }
+    let part = "${m % 1000}"
+    while part.len() < 3 { part = "0$part" }
+    while part.ends_with("0") { part = cut(part, 0, part.len() - 1) }
+    "$sign${m / 1000}.$part"
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// Four hexadecimal digits.
+pub fn hex4(n: u32) -> str {
+    let out = ""
+    for i in 0..4 { let d = ((n >> (12 - i.to_u32() * 4)) & 15u32).to_u64(); out.push(cut(HEX, d, d + 1)) }
+    out
+}
+
+/// `text` in UTF-16, as hexadecimal digits.
+pub fn hex16(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 65536 { out.push(hex4(code)); continue }
+        out.push(hex4(55296 + ((code - 65536) >> 10)))
+        out.push(hex4(56320 + ((code - 65536) & 1023u32)))
+    }
+    out
+}
+
+/// A web address as a PDF string.
+pub fn pdf_text(text: str) -> str {
+    let out = "("
+    for c in text.chars() {
+        let code: u32 = c
+        if code == '(' || code == ')' || code == '\\' { out.push("\\") }
+        if code >= 32 { out.push_char(c) }
+    }
+    out.push(")")
+    out
+}
+
+pub fn u16_at(b: [u8], at: u64) -> u32 { if at + 2 > b.len() { 0 } else { (b[at].to_u32() << 8) | b[at + 1].to_u32() } }
+
+pub fn u32_at(b: [u8], at: u64) -> u32 { if at + 4 > b.len() { 0 } else { (u16_at(b, at) << 16) | u16_at(b, at + 2) } }
+
+/// The size of a JPEG with three colours, which a PDF can hold as it is.
+pub fn jpeg_size(b: [u8]) -> Option<(u64, u64)> {
+    if u16_at(b, 0) != 0xFFD8 { return .None }
+    let at: u64 = 2
+    while at + 9 < b.len() {
+        if b[at] != 255 { return .None }
+        let kind = b[at + 1].to_u32()
+        if kind == 255 { at += 1; continue }
+        // These start a frame; C4, C8 and CC mean something else.
+        if kind >= 0xC0 && kind <= 0xCF && kind != 0xC4 && kind != 0xC8 && kind != 0xCC {
+            if b[at + 4] != 8 || b[at + 9] != 3 || kind > 0xC2 { return .None }
+            return .Some((u16_at(b, at + 7).to_u64(), u16_at(b, at + 5).to_u64()))
+        }
+        if kind == 0xDA { return .None }
+        at += 2 + u16_at(b, at + 2).to_u64()
+    }
+    .None
+}

@@ -1,0 +1,54 @@
+namespace bloodmark.core
+
+const BOARD: str = "{\n\t\"nodes\":[\n\t\t{\"id\":\"a\",\"type\":\"file\",\"file\":\"Fam/A.md\",\"x\":240,\"y\":-350,\"width\":320,\"height\":290,\"extra\":{\"k\":[1, 2]}},\n\t\t{\"id\":\"b\",\"type\":\"text\",\"text\":\"hi \\\"you\\\"\\n- x\",\"x\":0,\"y\":200,\"width\":296,\"height\":240,\"color\":\"4\"}\n\t],\n\t\"edges\":[\n\t\t{\"id\":\"e\",\"fromNode\":\"a\",\"fromSide\":\"bottom\",\"toNode\":\"b\",\"toSide\":\"top\",\"label\":\"spouse\"}\n\t],\n\t\"metadata\":{\"version\":\"1.0\"}\n}"
+
+test "a canvas is written back exactly as Obsidian wrote it" {
+    let .Some(c) = parse_canvas(BOARD) else { assert false; return }
+    assert c.text() == BOARD
+    assert c.cards[0].kind == .File && c.cards[0].body == "Fam/A.md" && c.cards[0].y == -350.0
+    assert c.cards[1].body == "hi \"you\"\n- x" && c.cards[1].color == "4"
+    assert c.arrows[0].source_side == .Some(.Bottom) && c.arrows[0].head && !c.arrows[0].tail
+}
+
+test "moving a card changes only its place" {
+    let .Some(c) = parse_canvas(BOARD) else { assert false; return }
+    c.place(0, 10.4, -20.6, 320.0, 290.0)
+    assert c.text() == BOARD.replace("\"x\":240,\"y\":-350", "\"x\":10,\"y\":-21")
+}
+
+test "cards and arrows can be added, coloured and removed" {
+    let c = Canvas.new()
+    assert c.text() == "{\n\t\"nodes\":[],\n\t\"edges\":[]\n}"
+    let a = c.add(.Text, "one", 0.0, 0.0, 100.0, 50.0)
+    let b = c.add(.File, "B.md", 200.0, 0.0, 100.0, 50.0)
+    let g = c.add(.Group, "", -20.0, -20.0, 400.0, 100.0)
+    assert a.len() == 16 && a != b && b != g
+    assert c.cards[0].id == g && c.held(0).len() == 2
+    assert c.join(a, .Right, b, .Left) is .Some(_)
+    assert c.join(a, .Right, b, .Left) is .None
+    assert c.join(a, .Right, a, .Left) is .None
+    c.paint(a, "3")
+    let .Some(again) = parse_canvas(c.text()) else { assert false; return }
+    assert again.cards.len() == 3 && again.arrows.len() == 1 && again.cards[1].color == "3"
+    c.paint(a, "")
+    assert !c.text().contains("color")
+    let gone: Set<str> = Set.new()
+    let _ = gone.insert(a.clone())
+    c.remove(gone)
+    assert c.cards.len() == 2 && c.arrows.is_empty()
+}
+
+test "moving a file repoints its cards" {
+    let .Some(moved) = repoint(BOARD, "Fam", "Kin") else { assert false; return }
+    assert moved == BOARD.replace("Fam/A.md", "Kin/A.md")
+    assert repoint(BOARD, "Fa", "X") is .None
+}
+
+test "a file that isn't a canvas is refused, and an empty one is a blank canvas" {
+    assert parse_canvas("{\"nodes\":[") is .None
+    assert parse_canvas("[1]") is .None
+    assert parse_canvas("{\"nodes\":3}") is .None
+    assert parse_canvas("") is .Some(_)
+    let .Some(c) = parse_canvas("{}") else { assert false; return }
+    assert c.cards.is_empty()
+}

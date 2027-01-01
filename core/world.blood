@@ -1,0 +1,221 @@
+/// Draws maps from the outlines in `earth.blood`, so that no server is asked for one.
+namespace bloodmark.core
+
+/// How wide the packed outlines are.
+const EARTH_W: f32 = 262144.0
+/// The side of a map tile in pixels. It stands for 256 points of the page.
+pub const TILE_PX: u64 = 512
+
+priv struct Outline { pts: Vec<(f32, f32)>, x0: f32, y0: f32, x1: f32, y1: f32 }
+
+pub struct Place {
+    /// How far in its name shows.
+    pub from: f64
+    pub town: bool
+    pub name: str
+    /// Where it is, from 0 to 1 across the map and down.
+    pub x: f64
+    pub y: f64
+}
+
+pub struct World {
+    priv land: Vec<Outline>
+    priv lakes: Vec<Outline>
+    priv borders: Vec<Outline>
+    pub places: Vec<Place>
+}
+
+/// Colours as `0xRRGGBB`.
+@derive(Copy, Eq, Show)
+pub struct TileInk {
+    pub sea: u32
+    pub land: u32
+    pub line: u32
+}
+
+/// Where a place is on the map, from 0 to 1 across and down.
+pub fn on_map(lat: f64, lon: f64) -> (f64, f64) {
+    let turn = 3.141592653589793
+    let s = std.f64.sin(std.num.clamp<f64>(lat, -85.0511, 85.0511) * turn / 180.0)
+    ((lon + 180.0) / 360.0, 0.5 - std.f64.ln((1.0 + s) / (1.0 - s)) / (4.0 * turn))
+}
+
+pub fn World.read() -> World { World { land: outlines(LAND), lakes: outlines(LAKES), borders: outlines(BORDERS), places: places(PLACES) } }
+
+priv fn letter(c: u8) -> u64 {
+    if c >= 'a' { (c - 'a').to_u64() + 26 } else if c == '_' { 63 } else if c >= 'A' { (c - 'A').to_u64() } else if c >= '0' { (c - '0').to_u64() + 52 } else { 62 }
+}
+
+/// The number at `at`, which then moves past it: five bits to a letter, the lowest first.
+priv fn step(s: str, mut at: u64) -> i64 {
+    let (v, shift): (u64, u64) = (0, 0)
+    while at < s.len() {
+        let c = letter(s.byte(at))
+        at += 1
+        v |= (c & 31) << shift
+        shift += 5
+        if c < 32 { break }
+    }
+    if v % 2 == 1 { 0 - ((v + 1) / 2).to_i64() } else { (v / 2).to_i64() }
+}
+
+priv fn outlines(lines: [str]) -> Vec<Outline> {
+    let out: Vec<Outline> = []
+    for s in lines {
+        let at: u64 = 0
+        while at < s.len() {
+            let n = step(s, mut at)
+            let (x, y): (i64, i64) = (0, 0)
+            let o = Outline { pts: Vec.with_capacity(n.to_u64()), x0: EARTH_W, y0: EARTH_W, x1: 0.0, y1: 0.0 }
+            for _i in 0..n {
+                x += step(s, mut at)
+                y += step(s, mut at)
+                let (a, b) = (x.to_f32(), y.to_f32())
+                o.pts.push((a, b))
+                o.x0 = std.num.min<f32>(o.x0, a)
+                o.y0 = std.num.min<f32>(o.y0, b)
+                o.x1 = std.num.max<f32>(o.x1, a)
+                o.y1 = std.num.max<f32>(o.y1, b)
+            }
+            out.push(move o)
+        }
+    }
+    out
+}
+
+priv fn places(lines: [str]) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for s in lines {
+        for one in s.split(";") {
+            let p = one.split("|")
+            if p.len() != 5 { continue }
+            out.push(Place { from: count_of(p[0]) / 10.0, town: p[1] == "1", name: p[2].clone(), x: count_of(p[3]) / EARTH_W.to_f64(), y: count_of(p[4]) / EARTH_W.to_f64() })
+        }
+    }
+    out
+}
+
+priv fn count_of(s: str) -> f64 { std.num.parse_f64(s) catch { std.Malformed { .. } => 0.0 } }
+
+/// Tile `x`, `y` of the 2^`z` by 2^`z` that make up the map, as rows of RGBA pixels.
+pub fn World.tile(w: World, z: u64, x: u64, y: u64, ink: TileInk) -> Vec<u8> {
+    let span = EARTH_W / (1u64 << z).to_f32()
+    let (left, top, k) = (x.to_f32() * span, y.to_f32() * span, TILE_PX.to_f32() / span)
+    let area = TILE_PX * TILE_PX
+    let out: Vec<u8> = Vec.filled(area * 4, 255u8)
+    let sea = shades(ink.sea)
+    for i in 0..area { out[i * 4] = sea.0; out[i * 4 + 1] = sea.1; out[i * 4 + 2] = sea.2 }
+    let cover: Vec<f32> = Vec.filled(area, 0.0)
+    fill_in(w.land, left, top, k, mut cover)
+    lay_on(mut out, mut cover, ink.land)
+    fill_in(w.lakes, left, top, k, mut cover)
+    lay_on(mut out, mut cover, ink.sea)
+    for o in w.borders {
+        if o.x1 < left || o.x0 > left + span || o.y1 < top || o.y0 > top + span { continue }
+        for i in 1..o.pts.len() { stroke_on(mut cover, (o.pts[i - 1].0 - left) * k, (o.pts[i - 1].1 - top) * k, (o.pts[i].0 - left) * k, (o.pts[i].1 - top) * k) }
+    }
+    lay_on(mut out, mut cover, ink.line)
+    out
+}
+
+priv fn shades(c: u32) -> (u8, u8, u8) { (((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()) }
+
+/// Paints `ink` where `cover` says, and clears `cover` for the next.
+priv fn lay_on(mut out: Vec<u8>, mut cover: Vec<f32>, ink: u32) {
+    let c = shades(ink)
+    for i in 0..cover.len() {
+        let a = std.num.min<f32>(cover[i], 1.0)
+        if a <= 0.0 { continue }
+        cover[i] = 0.0
+        out[i * 4] = blend(out[i * 4], c.0, a)
+        out[i * 4 + 1] = blend(out[i * 4 + 1], c.1, a)
+        out[i * 4 + 2] = blend(out[i * 4 + 2], c.2, a)
+    }
+}
+
+priv fn blend(under: u8, over: u8, a: f32) -> u8 { std.f32.round(under.to_f32() * (1.0 - a) + over.to_f32() * a).to_u8() }
+
+/// Four lines to a row of pixels keep the edges smooth.
+const FINE: u64 = 4
+
+/// Adds how much of each pixel lies inside the outlines.
+priv fn fill_in(all: Vec<Outline>, left: f32, top: f32, k: f32, mut cover: Vec<f32>) {
+    let side = TILE_PX.to_f32()
+    let lines = TILE_PX * FINE
+    let cross: Vec<Vec<f32>> = [Vec.new<f32>() for _i in 0..lines]
+    for o in all {
+        // One wholly to a side crosses every line an even number of times, which changes nothing.
+        if (o.x0 - left) * k > side || (o.y1 - top) * k < 0.0 || (o.y0 - top) * k > side || (o.x1 - left) * k < 0.0 { continue }
+        for i in 1..o.pts.len() {
+            let (xa, ya) = ((o.pts[i - 1].0 - left) * k, (o.pts[i - 1].1 - top) * k)
+            let (xb, yb) = ((o.pts[i].0 - left) * k, (o.pts[i].1 - top) * k)
+            let (lo, hi) = (std.num.min<f32>(ya, yb), std.num.max<f32>(ya, yb))
+            if hi <= 0.0 || lo >= side || lo == hi { continue }
+            let first = std.num.clamp<f32>(std.f32.ceil(lo * FINE.to_f32() - 0.5), 0.0, lines.to_f32()).to_u64()
+            let last = std.num.clamp<f32>(std.f32.ceil(hi * FINE.to_f32() - 0.5), 0.0, lines.to_f32()).to_u64()
+            let lean = (xb - xa) / (yb - ya)
+            for n in first..last { cross[n].push(std.num.clamp<f32>(xa + ((n.to_f32() + 0.5) / FINE.to_f32() - ya) * lean, 0.0, side)) }
+        }
+    }
+    for n in 0..lines {
+        if cross[n].len() < 2 { continue }
+        cross[n].sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        let row = n / FINE * TILE_PX
+        for i in 0..cross[n].len() / 2 {
+            let (a, b) = (cross[n][i * 2], cross[n][i * 2 + 1])
+            if b <= a { continue }
+            let (p, q) = (std.f32.floor(a).to_u64(), std.num.min(std.f32.floor(b).to_u64(), TILE_PX - 1))
+            if p >= TILE_PX { continue }
+            if p == q { cover[row + p] += (b - a) / FINE.to_f32(); continue }
+            cover[row + p] += (1.0 - (a - p.to_f32())) / FINE.to_f32()
+            for x in p + 1..q { cover[row + x] += 1.0 / FINE.to_f32() }
+            cover[row + q] += (b - q.to_f32()) / FINE.to_f32()
+        }
+    }
+}
+
+/// Marks a thin line.
+priv fn stroke_on(mut cover: Vec<f32>, xa: f32, ya: f32, xb: f32, yb: f32) {
+    let side = TILE_PX.to_f32()
+    let flat = (xb - xa).abs() >= (yb - ya).abs()
+    // `a` runs along the line and `b` across it.
+    let (a0, b0, a1, b1) = if flat { (xa, ya, xb, yb) } else { (ya, xa, yb, xb) }
+    if a0 > a1 { std.mem.swap(mut a0, mut a1); std.mem.swap(mut b0, mut b1) }
+    if a1 < 0.0 || a0 > side { return }
+    let lean = if a1 > a0 { (b1 - b0) / (a1 - a0) } else { 0.0 }
+    let from = std.num.max<f32>(std.f32.floor(a0), 0.0).to_u64()
+    let to = std.num.min(std.num.max<f32>(std.f32.ceil(a1), 0.0).to_u64(), TILE_PX)
+    for n in from..to {
+        let mid = b0 + (std.num.clamp<f32>(n.to_f32() + 0.5, a0, a1) - a0) * lean
+        for d in 0..4 {
+            let at = std.f32.floor(mid) - 1.0 + d.to_f32()
+            if at < 0.0 || at >= side { continue }
+            let near = std.num.clamp<f32>(1.4 - (at + 0.5 - mid).abs(), 0.0, 1.0)
+            let i = if flat { at.to_u64() * TILE_PX + n } else { n * TILE_PX + at.to_u64() }
+            cover[i] = std.num.max<f32>(cover[i], near)
+        }
+    }
+}
+
+/// `34.1, -118.3`, or a list of the two, as latitude and longitude.
+pub fn coordinates(v: Val) -> Option<(f64, f64)> {
+    match v {
+        .List(all) => if all.len() >= 2 { fits(degrees(all[0])?, degrees(all[1])?) } else { .None }
+        .Str(s) => {
+            let p = s.replace("[", "").replace("]", "").replace("\"", "").split(",")
+            if p.len() < 2 { return .None }
+            fits(degrees(.Str(p[0].trim()))?, degrees(.Str(p[1].trim()))?)
+        }
+        _ => .None
+    }
+}
+
+priv fn degrees(v: Val) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n)
+        .Str(s) => .Some(std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => return .None })
+        _ => .None
+    }
+}
+
+priv fn fits(lat: f64, lon: f64) -> Option<(f64, f64)> { if lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 { .Some((lat, lon)) } else { .None } }

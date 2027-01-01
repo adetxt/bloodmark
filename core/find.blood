@@ -1,0 +1,31 @@
+/// Find and replace inside one note. ASCII case is ignored, as in the vault search.
+namespace bloodmark.core
+
+/// Where `query` starts, each match beginning after the last one ends.
+pub fn matches(text: str, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if query.is_empty() { return out }
+    let low = std.text.ascii_lower_str(text)
+    let want = std.text.ascii_lower_str(query)
+    let at: u64 = 0
+    while find_at(low, want, at) is .Some(i) {
+        out.push(i)
+        at = i + want.len()
+    }
+    out
+}
+
+/// Replaces every match from `floor` on as one undo step. Returns how many there were.
+pub fn Buffer.replace_all(mut b: Buffer, query: str, with: str, floor: u64 = 0) -> u64 {
+    let hits = [h for h in matches(b.text, query) if h >= floor]
+    if hits.is_empty() { return 0 }
+    let made = ""
+    let done = hits[0]
+    for h in hits {
+        made.push(cut(b.text, done, h))
+        made.push(with)
+        done = h + query.len()
+    }
+    b.replace(hits[0], done, made)
+    hits.len()
+}

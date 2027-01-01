@@ -1,0 +1,441 @@
+/// The top of a note, on its own page or on a canvas card: its name and its properties, laid
+/// out, painted and pointed at.
+namespace bloodmark.app
+
+pub fn prop_id(s: State) -> ui.Id { pane_id(s).child(if s.on_canvas() { "desk" } else { "note" }).child("prop").child("q") }
+
+/// How far a value's further lines, and further rows of its items, are apart.
+const LINE_H: f32 = 21.0
+const ITEM_H: f32 = 27.0
+/// Obsidian cuts a long text after this many lines until it is written in.
+const MOST_LINES: u64 = 3
+/// Where values start, right of their names.
+const VALUE_X: f32 = CARD_PAD + 129.0
+
+/// Everything here is in canvas units from the card's top left corner, before it is scrolled.
+struct Bit { words: str, x: f32, y: f32, w: f32, h: f32, font: u64, ink: ui.Color, pill: bool }
+
+struct Mark { icon: str, x: f32, y: f32, size: f32, ink: ui.Color }
+
+/// A place that does something when pressed.
+@derive(Copy)
+struct Zone { row: u64, part: PropPart, at: ui.Rect }
+
+/// A place on a note's own page that isn't part of a value.
+@derive(Copy)
+enum PageSpot { Title, Fold, Add, Icon(u64) }
+
+/// How a note's own page shows its head. A card shows it in its own way.
+@derive(Copy)
+struct PageHead { title: bool, props: bool, folded: bool, broken: bool }
+
+pub struct Head {
+    bits: Vec<Bit>
+    marks: Vec<Mark>
+    zones: Vec<Zone>
+    spots: Vec<(PageSpot, ui.Rect)>
+    ticks: Vec<(f32, f32, bool)>
+    /// Where the value being written goes.
+    field: Option<ui.Rect>
+    /// Where the word "Properties" is, to fold them away.
+    fold: Option<ui.Rect>
+    /// How far down the card its note's text starts.
+    pub height: f32
+    /// How much larger than usual the name is.
+    size: f32
+}
+
+fn no_head() -> Head { Head { bits: [], marks: [], zones: [], spots: [], ticks: [], field: .None, fold: .None, height: 0.0, size: 1.0 } }
+
+/// What a press at (`x`, `y`) on the card would do. A second press in a row writes in a link
+/// rather than following it.
+fn Head.hit(h: Head, x: f32, y: f32, twice: bool) -> Option<(u64, PropPart)> {
+    for z in h.zones {
+        if !holds(z.at, x, y) { continue }
+        if twice && z.part is .Link(n) { return .Some((z.row, .Value(n))) }
+        return .Some((z.row, z.part))
+    }
+    .None
+}
+
+fn Head.spot(h: Head, x: f32, y: f32) -> Option<PageSpot> {
+    for p in h.spots { if holds(p.1, x, y) { return .Some(p.0) } }
+    .None
+}
+
+priv fn holds(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// Breaks `text` into lines no wider than `width`. Past `most` lines the last one ends in "…";
+/// a `most` of 0 keeps them all.
+fn wrap(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let used: f32 = 0.0
+    let gap = v.measure_text(" ", font)
+    for part in text.replace("\n", " \n").split(" ") {
+        let fresh = part.starts_with("\n")
+        if fresh { out.push(std.mem.take(mut line)); used = 0.0 }
+        let word = if fresh { bloodmark.core.cut(part, 1, part.len()) } else { part.clone() }
+        let w = v.measure_text(word, font)
+        if !line.is_empty() && used + gap + w > width { out.push(std.mem.take(mut line)); used = 0.0 }
+        if !line.is_empty() { line.push(" "); used += gap }
+        if w <= width { line.push(word); used += w; continue }
+        // A word wider than the line, such as an address, is broken where it reaches the edge.
+        let from: u64 = 0
+        while from < word.len() {
+            let to = std.text.next_grapheme(word, from)
+            let part = bloodmark.core.cut(word, from, to)
+            let pw = v.measure_text(part, font)
+            if !line.is_empty() && used + pw > width { out.push(std.mem.take(mut line)); used = 0.0 }
+            line.push(part)
+            used += pw
+            from = to
+        }
+    }
+    if !line.is_empty() || out.is_empty() { out.push(move line) }
+    if most == 0 || out.len() <= most { return out }
+    let kept = out.slice(0, most - 1)
+    kept.push(fit(mut v, "${out[most - 1]} ${out[most]}", font.size_pt, font.face, width))
+    kept
+}
+
+/// Where each line of `text` starts and ends when it is broken to fit `width`. A line's end leaves
+/// out the space or line break that ends it.
+fn wrap_places(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (start, at): (u64, u64) = (0, 0)
+    let used: f32 = 0.0
+    while at < text.len() {
+        if text.byte(at) == '\n' { out.push((start, at)); at += 1; start = at; used = 0.0; continue }
+        let end = at
+        while end < text.len() && text.byte(end) != ' ' && text.byte(end) != '\n' { end += 1 }
+        let space = end < text.len() && text.byte(end) == ' '
+        let w = v.measure_text(bloodmark.core.cut(text, at, end), font)
+        if used + w > width && start < at { out.push((start, at)); start = at; used = 0.0 }
+        if w > width {
+            // A word wider than the line is broken where it reaches the edge.
+            while at < end {
+                let to = std.text.next_grapheme(text, at)
+                let gw = v.measure_text(bloodmark.core.cut(text, at, to), font)
+                if used + gw > width && start < at { out.push((start, at)); start = at; used = 0.0 }
+                used += gw
+                at = to
+            }
+        } else { used += w; at = end }
+        if space { at += 1; used += v.measure_text(" ", font) }
+    }
+    out.push((start, text.len()))
+    out
+}
+
+/// The place in lines `at` nearest to (`x`, `y`), the corner of the first line being the start.
+priv fn place_in(mut v: ui.View<Msg>, text: str, at: Vec<(u64, u64)>, font: ui.Font, x: f32, y: f32) -> u64 {
+    let n = std.num.min(std.num.max<f32>(y / LINE_H, 0.0).to_u64(), at.len() - 1)
+    let (a, z) = at[n]
+    let to = a
+    while to < z {
+        let next = std.text.next_grapheme(text, to)
+        let mid = (v.measure_text(bloodmark.core.cut(text, a, to), font) + v.measure_text(bloodmark.core.cut(text, a, next), font)) / 2.0
+        if x < mid { break }
+        to = next
+    }
+    to
+}
+
+/// A property's text while it is written: it wraps, Shift-Return starts a line, Return saves.
+priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, f: ui.Rect, k: f32) {
+    let small = ui.Font.sized(14.0, FACE_TEXT)
+    let font = zoomed(mut v, small, k)
+    let lines = wrap_places(mut v, b.text, small, f.w - 16.0)
+    let (sel_a, sel_z) = b.range()
+    let row: u64 = 0
+    for i in 0..lines.len() { if lines[i].0 <= b.caret { row = i } }
+    let caret_x = v.measure_text(bloodmark.core.cut(b.text, lines[row].0, b.caret), small)
+    // Up and Down keep to the caret's place across.
+    let above = if row == 0 { 0 } else { place_in(mut v, b.text, lines, small, caret_x, (row - 1).to_f32() * LINE_H + 1.0) }
+    let below = if row + 1 >= lines.len() { b.text.len() } else { place_in(mut v, b.text, lines, small, caret_x, (row + 1).to_f32() * LINE_H + 1.0) }
+    // Where each letter of each line ends, for the pointer.
+    let steps: Vec<Vec<(u64, f32)>> = []
+    for l in lines {
+        let one: Vec<(u64, f32)> = [(l.0, 0.0)]
+        let to = l.0
+        while to < l.1 { to = std.text.next_grapheme(b.text, to); one.push((to, v.measure_text(bloodmark.core.cut(b.text, l.0, to), small))) }
+        steps.push(move one)
+    }
+    let st = v.style(ui.Style { clip_children: true, bg: .Some(look.hover), radius: 2.0 * k })
+    v.stack("q", ui.Box { w: .Fixed(f.w * k), h: .Fixed(f.h * k), style: st }) { mut v =>
+        if b.text.is_empty() && s.compose.is_empty() { paint_mid(mut v, "empty", 8.0 * k, 0.0, f.w * k, 30.0 * k, font, look.faint) }
+        for i in 0..lines.len() {
+            let (a, z) = lines[i]
+            let y = (4.5 + i.to_f32() * LINE_H) * k
+            if sel_a < sel_z && sel_a <= z && sel_z > a {
+                let x0 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.max(sel_a, a)), small)
+                let x1 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.min(sel_z, z)), small)
+                paint_box(mut v, (8.0 + x0) * k, y, std.num.max<f32>(x1 - x0, 4.0) * k, LINE_H * k, look.select, 2.0)
+            }
+            if i == row && !s.compose.is_empty() {
+                let before = "${bloodmark.core.cut(b.text, a, b.caret)}${s.compose}"
+                paint_mid(mut v, "$before${bloodmark.core.cut(b.text, b.caret, z)}", 8.0 * k, y, f.w * k, LINE_H * k, font, look.text)
+                paint_box(mut v, (8.0 + v.measure_text(before, small)) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0)
+                continue
+            }
+            paint_mid(mut v, bloodmark.core.cut(b.text, a, z), 8.0 * k, y, f.w * k, LINE_H * k, font, look.text)
+            if i == row { paint_box(mut v, (8.0 + caret_x) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0) }
+        }
+    }
+    v.describe_label("Property value")
+    v.on_input { move e =>
+        match e.kind {
+            .Down { clicks, .. } => {
+                let i = std.num.min(std.num.max<f32>((e.y / k - 4.5) / LINE_H, 0.0).to_u64(), steps.len() - 1)
+                let at = steps[i][0].0
+                let x = e.x / k - 8.0
+                for n in 1..steps[i].len() { if x > (steps[i][n - 1].1 + steps[i][n].1) / 2.0 { at = steps[i][n].0 } }
+                .Send(.Prop(.Type(if clicks == 2 { .Word { at } } else if clicks > 2 { .All } else { .Place { at, extend: e.mods.shift } })))
+            }
+            .Text { text } => .Send(.Prop(.Type(.Insert(text.clone()))))
+            .Composing { text, .. } => .Send(.Prop(.Type(.Compose(text.clone()))))
+            .Key { key, .. } => {
+                if key == .Enter { return .Send(.Prop(if e.mods.shift { .Type(.Insert("\n")) } else { .Done })) }
+                if key == .Tab { return .Send(.Prop(.Next)) }
+                if key == .Escape { return .Send(.Prop(.Leave)) }
+                if (key == .Up || key == .Down) && !e.mods.cmd { return .Send(.Prop(.Type(.Jump { at: if key == .Up { above } else { below }, extend: e.mods.shift }))) }
+                if key_act(key, e.mods) is .Some(act) { .Send(.Prop(.Type(act.clone()))) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// Lays out a note's name and properties `wide` across, for card `id` or for the note's own page.
+fn lay_head(mut v: ui.View<Msg>, s: State, look: Look, id: str, title: str, rows: Vec<PropRow>, wide: f32, page: Option<PageHead>) -> Head {
+    let out = no_head()
+    let own = page is .Some(_)
+    let show = page ?? PageHead { title: !title.is_empty(), props: true, folded: false, broken: false }
+    if !own && !show.title { return out }
+    let small = ui.Font.sized(14.0, FACE_TEXT)
+    let full = std.num.max<f32>(wide - CARD_PAD * 2.0, 1.0)
+    let mine = if s.prop is .Some(p) { p.card == id } else { false }
+    let y: f32 = if show.title { 28.0 } else { 0.0 }
+    if show.title {
+        let z = s.text_k()
+        out.size = z
+        let big = heading_font(1, s.minimal(), z)
+        let step = big.size_pt * 1.2
+        let first = y
+        let lines: Vec<str> = if mine && s.prop_is(.Title) { [""] } else { wrap(mut v, title, big, full, 0) }
+        if mine && s.prop_is(.Title) { out.field = .Some(ui.Rect.new(CARD_PAD - 8.0, y - 3.0, full + 16.0, 38.0 * z)) }
+        for line in lines {
+            out.bits.push(Bit { words: line.clone(), x: CARD_PAD, y, w: full, h: 32.0 * z, font: 0, ink: look.head(1), pill: false })
+            y += step
+        }
+        // Where the lines after the first have pushed everything else.
+        y += 32.0 * z - step
+        if own { out.spots.push((.Title, ui.Rect.new(CARD_PAD - 8.0, first, full + 16.0, y - first))) }
+    }
+    let adding = mine && s.prop_is(.Name) && (if s.prop is .Some(p) { p.key.is_empty() } else { false })
+    out.height = if !own { y + 2.0 } else if show.title { y + 12.0 } else { TOP }
+    if show.broken {
+        out.bits.push(Bit { words: "Invalid properties", x: CARD_PAD, y: y + 12.0, w: full, h: 24.0, font: 2, ink: look.bad, pill: false })
+        out.height = y + 44.0
+        return out
+    }
+    if !show.props || (rows.is_empty() && !adding) { return out }
+    out.bits.push(Bit { words: "PROPERTIES", x: CARD_PAD, y: y + 20.0, w: full, h: 24.0, font: 1, ink: look.text, pill: false })
+    if own {
+        let at = ui.Rect.new(CARD_PAD - 22.0, y + 20.0, 110.0, 24.0)
+        out.fold = .Some(at)
+        out.spots.push((.Fold, at))
+        if show.folded { out.height = y + 92.0; return out }
+    }
+    y += 52.0
+    let room = std.num.max<f32>(wide - VALUE_X - CARD_PAD, 1.0)
+    for r in 0..rows.len() {
+        let row = rows[r]
+        let writing: Option<u64> = .None
+        let naming = false
+        if s.prop is .Some(p) { if mine && p.key == row.key { if p.what == .Value { writing = .Some(p.item) } else { naming = p.what == .Name } } }
+        out.marks.push(Mark { icon: prop_icon(row.kind), x: CARD_PAD - 0.8, y: y + PROP_H / 2.0 - 8.0, size: 16.0, ink: look.muted })
+        if naming { out.field = .Some(name_box(y)) } else { out.bits.push(Bit { words: fit(mut v, row.key, small.size_pt, small.face, 98.0), x: CARD_PAD + 24.0, y, w: 98.0, h: PROP_H, font: 2, ink: look.muted, pill: false }) }
+        if own { out.spots.push((.Icon(r), ui.Rect.new(CARD_PAD - 6.0, y, 26.0, PROP_H))) }
+        if own || !naming {
+            out.zones.push(Zone { row: r, part: .Name, at: ui.Rect.new(CARD_PAD + 20.0, y, 101.0, PROP_H) })
+        }
+        let tall = if row.many() { lay_items(mut v, mut out, look, row, r, y, room, writing, s.word, small) } else { lay_value(mut v, mut out, s, look, row, r, y, room, writing is .Some(_), small) }
+        // Anywhere else beside the name writes the value, or adds one more to a list.
+        out.zones.push(Zone { row: r, part: .Value(if row.many() { std.u64.MAX } else { 0 }), at: ui.Rect.new(VALUE_X - 8.0, y, room + 16.0, tall) })
+        y += tall
+    }
+    out.height = y + 4.0
+    if adding {
+        out.marks.push(Mark { icon: "text", x: CARD_PAD - 0.8, y: y + PROP_H / 2.0 - 8.0, size: 16.0, ink: look.faint })
+        out.field = .Some(name_box(y))
+        y += PROP_H
+        out.height = y + 4.0
+    }
+    if !own { return out }
+    out.marks.push(Mark { icon: "plus", x: CARD_PAD + 2.0, y: y + 13.0, size: 16.0, ink: look.muted })
+    out.bits.push(Bit { words: "add property", x: CARD_PAD + 24.0, y: y + 7.0, w: 98.0, h: 28.0, font: 2, ink: look.muted, pill: false })
+    out.spots.push((.Add, ui.Rect.new(CARD_PAD - 4.0, y + 7.0, 126.0, 28.0)))
+    out.height = y + 75.0
+    out
+}
+
+/// Where the name of the property at `y` is written.
+priv fn name_box(y: f32) -> ui.Rect { ui.Rect.new(CARD_PAD + 16.0, y + 1.75, 106.0, 30.0) }
+
+pub fn State.prop_is(s: State, what: Written) -> bool { if s.prop is .Some(p) { p.what == what } else { false } }
+
+priv fn prop_icon(kind: str) -> str {
+    match kind { "text" => "text", "aliases" => "forward", "tags" => "tags", "date" => "calendar", "datetime" => "clock", "number" => "binary", "checkbox" => "square-check-big", "unknown" => "circle-question-mark", _ => "list" }
+}
+
+/// One value: a tick box, a day, or text on up to three lines. Answers how tall the row is.
+priv fn lay_value(mut v: ui.View<Msg>, mut out: Head, s: State, look: Look, row: PropRow, r: u64, y: f32, room: f32, writing: bool, small: ui.Font) -> f32 {
+    if writing {
+        let extra: f32 = if s.area is .Some(b) { (wrap_places(mut v, b.text, small, room).len() - 1).to_f32() * LINE_H } else { 0.0 }
+        out.field = .Some(ui.Rect.new(VALUE_X - 8.0, y + 1.75, room + 16.0, 30.0 + extra))
+        return PROP_H + extra
+    }
+    if row.kind == "unknown" {
+        out.bits.push(Bit { words: fit(mut v, row.values[0], small.size_pt, small.face, room), x: VALUE_X, y, w: room, h: PROP_H, font: 2, ink: look.muted, pill: false })
+        return PROP_H
+    }
+    if row.kind == "checkbox" {
+        out.ticks.push((VALUE_X, y + PROP_H / 2.0 - 8.0, !row.blank() && row.values[0] == "true"))
+        out.zones.push(Zone { row: r, part: .Tick, at: ui.Rect.new(VALUE_X - 4.0, y, 24.0, PROP_H) })
+        return PROP_H
+    }
+    if row.blank() {
+        out.bits.push(Bit { words: if row.kind == "date" { s.dates.clone() } else { "empty" }, x: VALUE_X, y, w: room, h: PROP_H, font: 2, ink: look.faint, pill: false })
+        return PROP_H
+    }
+    if row.kind == "date" {
+        if bloodmark.core.parse_moment(row.values[0]) is .Some(at) {
+            let x = VALUE_X
+            // The marks between day, month and year are fainter than the digits.
+            let shown = in_order(s.dates, at.0)
+            let from: u64 = 0
+            while from < shown.len() {
+                let digit = shown.byte(from) >= '0' && shown.byte(from) <= '9'
+                let to = from + 1
+                while to < shown.len() && (shown.byte(to) >= '0' && shown.byte(to) <= '9') == digit { to += 1 }
+                let part = bloodmark.core.cut(shown, from, to)
+                let w = v.measure_text(part, small)
+                out.bits.push(Bit { words: move part, x, y, w, h: PROP_H, font: 2, ink: if digit { look.text } else { look.faint }, pill: false })
+                x += w
+                from = to
+            }
+            out.marks.push(Mark { icon: "link", x: x + 13.0, y: y + PROP_H / 2.0 - 7.0, size: 14.0, ink: look.muted })
+            out.zones.push(Zone { row: r, part: .Day, at: ui.Rect.new(x + 8.0, y, 24.0, PROP_H) })
+            return PROP_H
+        }
+    }
+    let what = bloodmark.core.guess(row.values[0])
+    let link = what is .Link { .. }
+    let words = if what is .Link { label, .. } { label.clone() } else { row.values[0].clone() }
+    let lines = wrap(mut v, words, small, room, MOST_LINES)
+    for i in 0..lines.len() {
+        let top = y + i.to_f32() * LINE_H
+        out.bits.push(Bit { words: lines[i].clone(), x: VALUE_X, y: top, w: room, h: PROP_H, font: 2, ink: if link { look.accent } else { look.text }, pill: false })
+        if link { out.zones.push(Zone { row: r, part: .Link(0), at: ui.Rect.new(VALUE_X, top + 6.0, v.measure_text(lines[i], small), LINE_H) }) }
+    }
+    PROP_H + (lines.len() - 1).to_f32() * LINE_H
+}
+
+/// The items of a list, each with its ×, on as many rows as they need.
+priv fn lay_items(mut v: ui.View<Msg>, mut out: Head, look: Look, row: PropRow, r: u64, y: f32, room: f32, writing: Option<u64>, word: str, small: ui.Font) -> f32 {
+    let (x, top) = (VALUE_X, y)
+    let edge = VALUE_X + room
+    let items: u64 = if row.blank() { 0 } else { row.values.len() }
+    if items == 0 && writing is .None {
+        out.bits.push(Bit { words: "empty", x, y, w: room, h: PROP_H, font: 2, ink: look.faint, pill: false })
+        return PROP_H
+    }
+    let slot = std.num.min<f32>(std.num.max<f32>(v.measure_text(word, small) + 34.0, 90.0), room + 16.0)
+    for i in 0..items {
+        if writing == .Some(i) {
+            if x > VALUE_X && x + slot - 8.0 > edge { x = VALUE_X; top += ITEM_H }
+            out.field = .Some(ui.Rect.new(x - 8.0, top + 1.75, slot, 30.0))
+            x += slot
+            continue
+        }
+        let what = bloodmark.core.guess(row.values[i])
+        let link = what is .Link { .. }
+        let shown = fit(mut v, if what is .Link { label, .. } { label.clone() } else { row.values[i].clone() }, small.size_pt, small.face, std.num.max<f32>(room - 18.0, 1.0))
+        let w = v.measure_text(shown, small)
+        if x > VALUE_X && x + w + 18.0 > edge { x = VALUE_X; top += ITEM_H }
+        out.bits.push(Bit { words: move shown, x, y: top, w, h: PROP_H, font: 2, ink: if row.kind == "tags" { look.tag ?? look.accent } else if link { look.accent } else { look.text }, pill: row.kind == "tags" })
+        out.marks.push(Mark { icon: "x", x: x + w + 3.0, y: top + PROP_H / 2.0 - 6.0, size: 12.0, ink: if row.kind == "tags" { look.tag ?? look.faint } else { look.faint } })
+        out.zones.push(Zone { row: r, part: .Cross(i), at: ui.Rect.new(x + w + 1.0, top + 5.0, 18.0, PROP_H - 10.0) })
+        out.zones.push(Zone { row: r, part: if link { .Link(i) } else { .Value(i) }, at: ui.Rect.new(x, top + 5.0, w + 1.0, PROP_H - 10.0) })
+        x += w + if row.kind == "tags" { 32.0 } else { 26.0 }
+    }
+    if writing is .Some(n) {
+        if n >= items {
+            if x > VALUE_X && x + slot - 8.0 > edge { x = VALUE_X; top += ITEM_H }
+            out.field = .Some(ui.Rect.new(x - 8.0, top + 1.75, slot, 30.0))
+        }
+    }
+    top - y + PROP_H
+}
+
+/// Paints a head into a `cw` by `ch` box, `left` points in and moved up by `roll` canvas units.
+fn paint_head(mut v: ui.View<Msg>, look: Look, h: Head, minimal: bool, left: f32, roll: f32, cw: f32, ch: f32, k: f32) {
+    let fonts = [zoomed(mut v, heading_font(1, minimal, h.size), k), zoomed(mut v, ui.Font.sized(15.0, FACE_LABEL), k), zoomed(mut v, ui.Font.sized(14.0, FACE_TEXT), k), zoomed(mut v, ui.Font.sized(14.0, FACE_STRONG), k)]
+    for b in h.bits {
+        let y = (b.y - roll) * k
+        if y > ch || y + b.h * k < 0.0 { continue }
+        if b.pill { stamp(mut v, left + (b.x - 6.0) * k, y + 5.0 * k, (b.w + 26.0) * k, (b.h - 10.0) * k, look.tag_bg, k) }
+        paint_mid(mut v, b.words, left + b.x * k, y, b.w * k + 2.0, b.h * k, fonts[if b.pill { 3 } else { b.font }], b.ink)
+    }
+    for t in h.ticks {
+        let on = t.2
+        let y = (t.1 - roll) * k
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + t.0 * k, y, 16.0 * k, 16.0 * k), fill: if on { look.fill } else { ui.Color.clear() }, radius: 2.0 * k, border_w: 1.0, border_color: if on { look.fill } else { look.faint } })
+        if on { paint_mid(mut v, "✓", left + (t.0 + 3.0) * k, y, 14.0 * k, 16.0 * k, fonts[2], look.on_fill) }
+    }
+    // Icons are nodes of their own, so they come after everything painted here. One canvas holds
+    // 256 strokes, and an icon takes up to about 25.
+    let seen: Vec<u64> = []
+    for i in 0..h.marks.len() {
+        let y = (h.marks[i].y - roll) * k
+        if y < ch && y + h.marks[i].size * k > 0.0 { seen.push(i) }
+    }
+    for page in 0..(seen.len() + 7) / 8 {
+        v.stack_at("icons", page, ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v =>
+            v.canvas_static("c", ui.Size.new(cw, ch)) { mut g =>
+                for j in page * 8..std.num.min(page * 8 + 8, seen.len()) {
+                    let m = h.marks[seen[j]]
+                    strokes(mut g, m.icon, left + m.x * k, (m.y - roll) * k, m.size * k, 2.0, m.ink)
+                }
+            }
+        }
+    }
+}
+
+/// A day written in the given order, such as `DD/MM/YYYY`.
+pub fn in_order(order: str, ms: i64) -> str {
+    let d = std.time.civil_from_days(bloodmark.core.day_of(ms))
+    bloodmark.core.format_date(std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }, order)
+}
+
+/// The box a name or a property is written in, its corner at (`left`, `top`).
+fn prop_field(s: State, mut v: ui.View<Msg>, look: Look, f: ui.Rect, left: f32, top: f32, k: f32, w: f32, page_h: f32) {
+    let .Some(p) = s.prop else { return }
+    let title = p.what == .Title
+    let font = zoomed(mut v, if title { heading_font(1, s.minimal(), s.text_k()) } else { ui.Font.sized(14.0, FACE_TEXT) }, k)
+    let hint = match p.what { .Title => bare_name(p.path), .Name => "Property name", .Value => if s.kind_at(p.path, p.key) == "date" { s.dates.clone() } else { "empty" } }
+    v.stack("prop", ui.Box { w: .Fixed(w), h: .Fixed(page_h), pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        if s.area is .Some(b) { prop_area(s, b, mut v, look, f, k); return }
+        let st = v.style(ui.Style { bg: if title { .None } else { .Some(look.hover) }, radius: 2.0 * k, color: .Some(if s.word.is_empty() { look.faint } else { look.text }), pad: ui.Insets.xy(8.0 * k, 2.0 * k), font })
+        v.field("q", hint, s.word, ui.FieldSpec { style: st, w: .Fixed(f.w * k), h: .Fixed(f.h * k) }) { move q => .Prop(.Word(move q)) }
+        v.on_key(.Enter, ui.Mods {}, .Prop(.Done))
+        v.on_key(.Tab, ui.Mods {}, .Prop(.Next))
+        v.on_key(.Escape, ui.Mods {}, .Prop(.Leave))
+        if p.what == .Name {
+            v.on_key(.Down, ui.Mods {}, .Pick { down: true })
+            v.on_key(.Up, ui.Mods {}, .Pick { down: false })
+        }
+    }
+}

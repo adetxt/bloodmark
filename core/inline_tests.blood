@@ -1,0 +1,84 @@
+namespace bloodmark.core
+
+/// The visible text of the runs whose flags contain `want`, joined by `|`.
+priv fn shown(line: str, want: u32) -> str {
+    let parts: Vec<str> = []
+    for r in parse_inline(line).runs {
+        if (r.flags & MARKER) == 0 && (r.flags & want) == want && want != 0 { parts.push(cut(line, r.start, r.end)) }
+    }
+    std.text.join(parts, "|")
+}
+
+priv fn covers(line: str) -> bool {
+    let at: u64 = 0
+    for r in parse_inline(line).runs {
+        if r.start != at || r.end <= r.start { return false }
+        at = r.end
+    }
+    at == line.len()
+}
+
+test "emphasis toggles and nests" {
+    assert shown("a **b** c", BOLD) == "b"
+    assert shown("a *b* _c_", ITALIC) == "b|c"
+    assert shown("**a _b_ c**", BOLD | ITALIC) == "b"
+    assert shown("~~x~~ ==y==", STRIKE) == "x"
+    assert shown("~~x~~ ==y==", MARK) == "y"
+}
+
+test "delimiters that do not close stay text" {
+    assert shown("2 * 3 * 4", ITALIC) == ""
+    assert shown("snake_case_name", ITALIC) == ""
+    assert shown("**open", BOLD) == ""
+}
+
+test "code hides other syntax" {
+    assert shown("`**a** [[b]]` c", CODE) == "**a** [[b]]"
+    assert parse_inline("`[[b]]`").links.len() == 0
+}
+
+test "wikilinks split into target, heading and label" {
+    let p = parse_inline("see [[Folder/Note#Part one|the part]] and ![[pic.png]]")
+    assert p.links.len() == 2
+    assert p.links[0].target == "Folder/Note"
+    assert p.links[0].sub == "Part one"
+    assert p.links[0].label == "the part"
+    assert !p.links[0].embed
+    assert p.links[1].target == "pic.png"
+    assert p.links[1].embed
+    assert shown("see [[A|b]]", LINK) == "b"
+    assert shown("see [[A]]", LINK) == "A"
+}
+
+test "markdown links decode paths and keep urls whole" {
+    let p = parse_inline("[x](My%20Note.md#Top) [y](https://a.b/c#d)")
+    assert p.links[0].target == "My Note.md"
+    assert p.links[0].sub == "Top"
+    assert p.links[1].target == "https://a.b/c#d"
+    assert unescape_url("100%") == "100%"
+}
+
+test "bare urls stop before punctuation" {
+    let p = parse_inline("go to https://a.b/c.")
+    assert p.links[0].target == "https://a.b/c"
+}
+
+test "tags need a letter and a boundary" {
+    assert shown("#work/big and #2026 a#b", TAG) == "#work/big"
+    assert shown("(#y2)", TAG) == "#y2"
+}
+
+test "every byte lands in exactly one run" {
+    assert covers("a **b _c_** `d` [[e|f]] ![g](h) #i %%j%% $$k$$ ==l== \\* é 👩‍💻")
+    assert covers("[not a link] ![[ ** __ == ~~ ` $ %")
+    assert covers("")
+}
+
+test "a link's address may hold brackets and spaces" {
+    let one = parse_inline("[a](https://x.org/b_(c)) d")
+    assert one.links[0].target == "https://x.org/b_(c)"
+    let two = parse_inline("([a](b.md))")
+    assert two.links[0].target == "b.md"
+    let three = parse_inline("[a](<my note (1).md>)")
+    assert three.links[0].target == "my note (1).md"
+}

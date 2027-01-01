@@ -1,0 +1,211 @@
+/// The vault index: every file, every parsed note, and the links between them. It holds text
+/// it is given and never touches the disk.
+namespace bloodmark.core
+
+pub struct File {
+    /// Path from the vault root, with `/` separators.
+    pub path: str
+    /// File name without `.md`; other files keep their extension.
+    pub name: str
+    pub folder: str
+    pub note: bool
+    pub modified: i64 = 0
+    /// When the file was first made, or the earliest time bloodmark knows of.
+    pub created: i64 = 0
+    /// The path a link names, in small letters and without `.md`, so matching links is cheap.
+    priv low: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Edge {
+    pub source: u64
+    pub target: u64
+    pub line: u64
+    pub start: u64
+    pub end: u64
+}
+
+pub struct Index {
+    pub files: Vec<File>
+    pub texts: Vec<str>
+    pub notes: Vec<Note>
+    pub edges: Vec<Edge>
+    /// Link targets that match no file, each once.
+    pub missing: Vec<str>
+    /// Goes up with every `link`, so a view can tell when it is out of date.
+    pub version: u64
+    priv by_name: Map<str, Vec<u64>>
+    priv by_path: Map<str, u64>
+}
+
+pub fn base_name(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i + 1 } }
+    cut(path, at, path.len())
+}
+
+pub fn folder_of(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { at = i } }
+    cut(path, 0, at)
+}
+
+pub fn is_note_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".md") }
+
+pub fn strip_md(path: str) -> str {
+    if is_note_path(path) { cut(path, 0, path.len() - 3) } else { path.clone() }
+}
+
+pub fn File.of(path: str, modified: i64) -> File {
+    File { path: path.clone(), name: strip_md(base_name(path)), folder: folder_of(path), note: is_note_path(path), modified, low: std.text.ascii_lower_str(strip_md(path)) }
+}
+
+pub fn Index.new() -> Index {
+    Index { files: [], texts: [], notes: [], edges: [], missing: [], version: 0, by_name: Map.new(), by_path: Map.new() }
+}
+
+/// Adds a file, or replaces the text of the one already at `path`. Call `link` afterwards.
+pub fn Index.put(mut ix: Index, path: str, move text: str, modified: i64, created: i64 = 0) -> u64 {
+    if ix.find_path(path) is .Some(at) {
+        ix.notes[at] = parse_note(text)
+        ix.texts[at] = move text
+        ix.files[at].modified = modified
+        if created > 0 { ix.files[at].created = created }
+        return at
+    }
+    let at = ix.files.len()
+    let file = File.of(path, modified)
+    file.created = if created > 0 { created } else { modified }
+    let key = std.text.ascii_lower_str(file.name)
+    let same = ix.by_name.lookup(key) ?? []
+    same.push(at)
+    ix.by_name.insert(move key, move same)
+    ix.by_path.insert(path.clone(), at)
+    ix.notes.push(if file.note { parse_note(text) } else { parse_note("") })
+    ix.texts.push(move text)
+    ix.files.push(move file)
+    at
+}
+
+pub fn Index.find_path(ix: Index, path: str) -> Option<u64> {
+    ix.by_path.lookup(path)
+}
+
+/// Finds the file a link names, the way Obsidian does: an exact path first, then a file in
+/// the linking note's folder, then the shortest path that ends in the link's text.
+pub fn Index.resolve(ix: Index, target: str, r#from: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(strip_md(target.trim()))
+    if want.is_empty() { return ix.find_path(r#from) }
+    if want.starts_with("./") { want = cut(want, 2, want.len()) }
+    while want.starts_with("../") { want = cut(want, 3, want.len()) }
+    let near = std.text.ascii_lower_str(folder_of(r#from))
+    let best: Option<u64> = .None
+    let best_len: u64 = std.u64.MAX
+    let tail = "/$want"
+    for i in ix.by_name.lookup(base_name(want)) ?? [] {
+        let path = ix.files[i].low
+        if path == want { return .Some(i) }
+        if !path.ends_with(tail) { continue }
+        let len = if folder_of(path) == near { 0 } else { path.len() }
+        if len < best_len {
+            best = .Some(i)
+            best_len = len
+        }
+    }
+    best
+}
+
+/// Rebuilds every edge. Run it after a batch of `put`s.
+pub fn Index.link(mut ix: Index) {
+    let edges: Vec<Edge> = []
+    let missing: Vec<str> = []
+    let gone: Set<str> = Set.new()
+    for i in 0..ix.files.len() {
+        for r in ix.notes[i].refs {
+            if r.link.target.contains("://") || r.link.target.starts_with("mailto:") { continue }
+            if ix.resolve(r.link.target, ix.files[i].path) is .Some(to) {
+                edges.push(Edge { source: i, target: to, line: r.line, start: r.link.start, end: r.link.end })
+            } else if !r.link.target.is_empty() && gone.insert(r.link.target.clone()) {
+                missing.push(r.link.target.clone())
+            }
+        }
+    }
+    ix.edges = move edges
+    ix.missing = move missing
+    ix.version += 1
+}
+
+pub fn Index.backlinks(ix: Index, file: u64) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for e in ix.edges { if e.target == file && e.source != file { out.push(e) } }
+    out
+}
+
+pub fn Index.line_text(ix: Index, file: u64, line: u64) -> str {
+    if file >= ix.notes.len() || line >= ix.notes[file].lines.len() { return "" }
+    let ln = ix.notes[file].lines[line]
+    cut(ix.texts[file], ln.start, ln.end)
+}
+
+/// Every tag with how many notes carry it, most used first.
+pub fn Index.tags(ix: Index) -> Vec<(str, u64)> {
+    let seen: Map<str, u64> = Map.new()
+    for n in ix.notes { for t in n.tags { seen.insert(t.clone(), (seen.lookup(t) ?? 0) + 1) } }
+    let out: Vec<(str, u64)> = []
+    seen.for_each { k, v => out.push((k.clone(), v)) }
+    out.sort_by { a, b => if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    out
+}
+
+/// The shortest link text that still resolves to `file` from anywhere in the vault.
+pub fn Index.link_text(ix: Index, file: u64) -> str {
+    let name = ix.files[file].name.clone()
+    let same = ix.by_name.lookup(std.text.ascii_lower_str(name)) ?? []
+    if same.len() <= 1 { move name } else { strip_md(ix.files[file].path) }
+}
+
+/// Whether `path` is `root` or lies inside it.
+pub fn inside(path: str, root: str) -> bool { path == root || path.starts_with("$root/") }
+
+/// `text` with each link in `at` pointed at `target`, keeping headings and labels. A Markdown
+/// link to a note also needs its extension.
+pub fn retarget(text: str, note: Note, at: Vec<Edge>, target: str, to_note: bool = true) -> str {
+    let out = ""
+    let done: u64 = 0
+    for e in at {
+        let ln = note.lines[e.line]
+        let start = ln.text + e.start
+        let end = ln.text + e.end
+        if start < done || end > text.len() { continue }
+        out.push(cut(text, done, start))
+        let old = cut(text, start, end)
+        out.push(relink(old, target, to_note))
+        done = end
+    }
+    out.push(cut(text, done, text.len()))
+    out
+}
+
+priv fn relink(old: str, target: str, to_note: bool) -> str {
+    let bang = if old.starts_with("!") { "!" } else { "" }
+    let p = parse_inline(old)
+    if p.links.is_empty() { return old.clone() }
+    let l = p.links[0]
+    let sub = if l.sub.is_empty() { "" } else { "#${l.sub}" }
+    if l.wiki {
+        let label = if l.label.is_empty() { "" } else { "|${l.label}" }
+        return "$bang[[$target$sub$label]]"
+    }
+    let path = (if to_note { "$target.md" } else { target.clone() }).replace(" ", "%20")
+    "$bang[${l.label}]($path$sub)"
+}
+
+/// Whether the note carries `tag` or a tag nested under it.
+pub fn Index.has_tag(ix: Index, file: u64, tag: str) -> bool {
+    let under = "$tag/"
+    for t in ix.notes[file].tags {
+        let low = std.text.ascii_lower_str(t)
+        if low == tag || low.starts_with(under) { return true }
+    }
+    false
+}

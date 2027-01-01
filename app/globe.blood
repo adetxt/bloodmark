@@ -1,0 +1,211 @@
+/// A base's map view: where it looks, and how it is drawn.
+namespace bloodmark.app
+
+/// The middle of a map, from 0 to 1 across and down, and how far in it is. As in Obsidian, the
+/// world is 512 points wide at 0 and twice as wide with each step.
+@derive(Copy, Eq, Show)
+pub struct Globe {
+    pub x: f64
+    pub y: f64
+    pub zoom: f64
+}
+
+const MOST_ZOOM: f64 = 14.0
+
+pub fn Globe.width(g: Globe) -> f64 { 512.0 * std.f64.exp2(g.zoom) }
+
+/// Where a place is in a map `w` by `h`.
+pub fn Globe.place(g: Globe, x: f64, y: f64, w: f32, h: f32) -> (f32, f32) {
+    (((x - g.x) * g.width()).to_f32() + w / 2.0, ((y - g.y) * g.width()).to_f32() + h / 2.0)
+}
+
+pub fn Globe.moved(g: Globe, dx: f32, dy: f32) -> Globe {
+    Globe { x: std.num.clamp<f64>(g.x - dx.to_f64() / g.width(), 0.0, 1.0), y: std.num.clamp<f64>(g.y - dy.to_f64() / g.width(), 0.0, 1.0), zoom: g.zoom }
+}
+
+/// Closer or further by `by`, with the place `dx`, `dy` points from the middle staying put.
+pub fn Globe.zoomed(g: Globe, by: f64, dx: f32, dy: f32, low: f64, high: f64) -> Globe {
+    let near = g.moved(0.0 - dx, 0.0 - dy)
+    Globe { x: near.x, y: near.y, zoom: std.num.clamp<f64>(g.zoom + by, low, high) }.moved(dx, dy)
+}
+
+/// How far in and out a view lets the map go.
+pub fn map_limits(b: Board) -> (f64, f64) {
+    let m: view bloodmark.core.MapSpec = b.base.views[b.view].map
+    let low = std.num.clamp<f64>(m.least, 0.0, MOST_ZOOM)
+    (low, std.num.clamp<f64>(m.most, low, MOST_ZOOM))
+}
+
+/// What a map is remembered by: its base and view.
+pub fn map_key(b: Board) -> str { "${b.path}\n${b.view}\n${if b.path.is_empty() { b.seen.clone() } else { "" }}" }
+
+/// Where a map looks: where it was moved to, or what the view asks for, or all its markers.
+pub fn State.globe(s: State, b: Board, w: f32, h: f32) -> Globe {
+    if s.globes.lookup(map_key(b)) is .Some(g) { return g }
+    let (low, high) = map_limits(b)
+    let spec: view bloodmark.core.MapSpec = b.base.views[b.view].map
+    let g = Globe { x: 0.5, y: 0.5, zoom: if spec.zoom >= 0.0 { spec.zoom } else { 4.0 } }
+    if b.sheet.center is .Some(c) { let (x, y) = bloodmark.core.on_map(c.0, c.1); g.x = x; g.y = y } else if !b.sheet.marks.is_empty() {
+        let first = b.sheet.marks[0]
+        let (x0, y0, x1, y1) = (first.x, first.y, first.x, first.y)
+        for m in b.sheet.marks { x0 = std.num.min<f64>(x0, m.x); y0 = std.num.min<f64>(y0, m.y); x1 = std.num.max<f64>(x1, m.x); y1 = std.num.max<f64>(y1, m.y) }
+        g.x = (x0 + x1) / 2.0
+        g.y = (y0 + y1) / 2.0
+        if spec.zoom < 0.0 && b.sheet.marks.len() > 1 {
+            let across = std.num.max<f64>(w.to_f64() - 100.0, 60.0) / std.num.max<f64>(x1 - x0, 0.000001) / 512.0
+            let down = std.num.max<f64>(h.to_f64() - 100.0, 60.0) / std.num.max<f64>(y1 - y0, 0.000001) / 512.0
+            g.zoom = std.num.min<f64>(std.f64.log2(std.num.min<f64>(across, down)), 10.0)
+        }
+    }
+    g.zoom = std.num.clamp<f64>(g.zoom, low, high)
+    g
+}
+
+/// The tiles in view: their step, and their places, the middle ones first.
+pub fn tiles_in(g: Globe, w: f32, h: f32) -> (u64, Vec<(u64, u64)>) {
+    let z = std.num.clamp<f64>(std.f64.round(g.zoom + 1.0), 0.0, MOST_ZOOM + 1.0).to_u64()
+    let many = 1u64 << z
+    let side = g.width() / many.to_f64()
+    let (cx, cy) = (g.x * many.to_f64(), g.y * many.to_f64())
+    let (rx, ry) = (w.to_f64() / 2.0 / side, h.to_f64() / 2.0 / side)
+    let out: Vec<(u64, u64)> = []
+    for y in tile_at(cy - ry, many)..=tile_at(cy + ry, many) { for x in tile_at(cx - rx, many)..=tile_at(cx + rx, many) { out.push((x, y)) } }
+    out.sort_by { a, b =>
+        let (p, q) = (far_off(a, cx, cy), far_off(b, cx, cy))
+        if p < q { .Less } else if p > q { .Greater } else { .Equal }
+    }
+    (z, out)
+}
+
+priv fn tile_at(v: f64, many: u64) -> u64 { std.num.clamp<f64>(std.f64.floor(v), 0.0, (many - 1).to_f64()).to_u64() }
+
+priv fn far_off(t: (u64, u64), cx: f64, cy: f64) -> f64 {
+    let (x, y) = (t.0.to_f64() + 0.5 - cx, t.1.to_f64() + 0.5 - cy)
+    x * x + y * y
+}
+
+pub fn map_ink(look: Look) -> bloodmark.core.TileInk { bloodmark.core.TileInk { sea: hex_of(look.bg), land: hex_of(ui.Color.mix_srgb(look.bg, look.text, 0.13)), line: hex_of(ui.Color.mix_srgb(look.bg, look.text, 0.36)) } }
+
+priv fn hex_of(c: ui.Color) -> u32 { (color.to_srgb_u8(c.r).to_u32() << 16) | (color.to_srgb_u8(c.g).to_u32() << 8) | color.to_srgb_u8(c.b).to_u32() }
+
+/// Under what name a tile's picture is kept. No file's name starts with a line break.
+pub fn tile_key(z: u64, x: u64, y: u64, ink: bloodmark.core.TileInk) -> str { "\n$z/$x/$y ${ink.sea} ${ink.land}" }
+
+/// Every map on screen, with its size. `size` is the window's, in points.
+pub fn State.maps_on_screen(s: State, size: ui.Size) -> Vec<(Globe, f32, f32)> {
+    let out: Vec<(Globe, f32, f32)> = []
+    let room = panes_box(s, size)
+    for r in s.rects(room.w, room.h) {
+        let .Some(n) = s.shown(r.0) else { continue }
+        if !s.base_tab(n) { continue }
+        let (w, h) = (r.1.w, r.1.h - TAB_H - HEAD_H - BAR_H)
+        if s.sheet_of(n) is .Some(b) { if b.is_map() { out.push((s.globe(b, w, h), w, h)) } }
+    }
+    s.insets.for_each { _key, b => if b.is_map() { let h = b.base.views[b.view].map.tall; out.push((s.globe(b, PAGE_W, h), PAGE_W, h)) } }
+    out
+}
+
+pub fn Board.is_map(b: Board) -> bool { b.sheet.trouble.is_empty() && b.base.views[b.view].kind == "map" }
+
+/// The tiles still to draw.
+pub fn State.missing_tiles(s: State, size: ui.Size) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let maps = s.maps_on_screen(size)
+    if maps.is_empty() { return out }
+    let ink = map_ink(s.look())
+    for m in maps {
+        let (z, all) = tiles_in(m.0, m.1, m.2)
+        for t in all { if !s.pictures.contains(tile_key(z, t.0, t.1, ink)) { out.push((z, t.0, t.1)) } }
+    }
+    out
+}
+
+const MARK_R: f32 = 8.0
+
+/// Where a map's markers are: row and place, those of the rows further down on top.
+pub fn marks_at(b: Board, g: Globe, w: f32, h: f32) -> Vec<(u64, f32, f32)> {
+    let out: Vec<(u64, f32, f32)> = []
+    for m in b.sheet.marks {
+        let (x, y) = g.place(m.x, m.y, w, h)
+        if x > 0.0 - MARK_R && y > 0.0 - MARK_R && x < w + MARK_R && y < h + MARK_R { out.push((m.row, x, y)) }
+    }
+    out
+}
+
+/// Draws a map `w` by `h` at (`x`, `y`) of the node being built, `k` times its size.
+pub fn draw_map(s: State, b: Board, mut v: ui.View<Msg>, look: Look, x: f32, y: f32, w: f32, h: f32, k: f32, hover: u64) {
+    let g = s.globe(b, w, h)
+    let ink = map_ink(look)
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.bg) })
+    let full = ui.Box { w: .Fixed(w * k), h: .Fixed(h * k) }
+    v.col("map", placed(x, y, w * k, h * k)) { mut v =>
+    v.stack("in", ui.Box { w: .Fixed(w * k), h: .Fixed(h * k), style: clip }) { mut v =>
+        let (z, tiles) = tiles_in(g, w, h)
+        let side = (g.width() / (1u64 << z).to_f64()).to_f32()
+        for n in 0..tiles.len() {
+            let t = tiles[n]
+            let .Some(pic) = s.pictures.lookup(tile_key(z, t.0, t.1, ink)) else { continue }
+            let many = (1u64 << z).to_f64()
+            let (px, py) = g.place(t.0.to_f64() / many, t.1.to_f64() / many, w, h)
+            // Tiles overlap a little, so that no gap shows between them.
+            v.col_ix(n, placed(px * k, py * k, (side + 0.5) * k, (side + 0.5) * k)) { mut v => v.image("t", ui.Size.new((side + 0.5) * k, (side + 0.5) * k), pic.id) }
+        }
+        v.stack("names", full) { mut v => map_names(mut v, s, look, g, w, h, k) }
+        v.stack("marks", full) { mut v =>
+            for m in marks_at(b, g, w, h) {
+                let ink = b.sheet.marks_color(m.0)
+                let fill = if ink is .Some(c) { ui.Color.from_rgb((byte_of(c.0) << 16) | (byte_of(c.1) << 8) | byte_of(c.2), 1.0) } else { look.accent }
+                let r = if m.0 == hover { MARK_R + 2.0 } else { MARK_R }
+                paint_box(mut v, (m.1 - r) * k, (m.2 - r) * k, r * 2.0 * k, r * 2.0 * k, ui.Color.from_rgb(0xffffff, 1.0), r * k)
+                paint_box(mut v, (m.1 - r + 2.0) * k, (m.2 - r + 2.0) * k, (r * 2.0 - 4.0) * k, (r * 2.0 - 4.0) * k, fill, (r - 2.0) * k)
+            }
+        }
+        for m in marks_at(b, g, w, h) { if m.0 == hover { v.stack("tip", full) { mut v => map_tip(mut v, s, b, look, m.0, m.1, m.2, w, h) } } }
+        let font = zoomed(mut v, ui.Font.sized(10.0, FACE_TEXT), k)
+        let tw = s.wide(mut v, "Natural Earth", font)
+        v.stack("from", full) { mut v => paint_words(mut v, "Natural Earth", w * k - tw - 6.0 * k, (h - 16.0) * k, tw, 14.0 * k, font, look.faint) }
+    }
+    }
+}
+
+/// Names of countries and towns, those that matter most first, none over another.
+priv fn map_names(mut v: ui.View<Msg>, s: State, look: Look, g: Globe, w: f32, h: f32, k: f32) {
+    let .Some(world) = s.world.get_view(0) else { return }
+    let taken: Vec<ui.Rect> = []
+    for p in world.places {
+        if p.from > g.zoom + 1.0 || (!p.town && g.zoom > 7.0) { continue }
+        let (x, y) = g.place(p.x, p.y, w, h)
+        if x < 0.0 - 40.0 || y < 0.0 - 10.0 || x > w + 40.0 || y > h + 10.0 { continue }
+        let font = ui.Font.sized(if p.town { 11.0 } else { 12.0 }, if p.town { FACE_TEXT } else { FACE_STRONG })
+        let tw = s.wide(mut v, p.name, font)
+        let at = if p.town { ui.Rect.new(x + 5.0, y - 8.0, tw, 16.0) } else { ui.Rect.new(x - tw / 2.0, y - 9.0, tw, 18.0) }
+        let free = true
+        for t in taken { if at.x < t.x + t.w + 4.0 && t.x < at.x + at.w + 4.0 && at.y < t.y + t.h && t.y < at.y + at.h { free = false; break } }
+        if !free { continue }
+        if taken.len() >= 120 { return }
+        taken.push(at)
+        if p.town { paint_box(mut v, (x - 1.5) * k, (y - 1.5) * k, 3.0 * k, 3.0 * k, look.muted, 1.5 * k) }
+        paint_words(mut v, p.name, at.x * k, at.y * k, tw * k, at.h * k, zoomed(mut v, font, k), if p.town { look.muted } else { look.faint })
+    }
+}
+
+/// The name and properties of the note a marker stands for.
+priv fn map_tip(mut v: ui.View<Msg>, s: State, b: Board, look: Look, row: u64, x: f32, y: f32, w: f32, h: f32) {
+    let lines: Vec<str> = [bare_name(s.index.files[b.sheet.rows[row].file].path)]
+    for c in 0..b.sheet.columns.len() {
+        let said = b.sheet.rows[row].cells[c].show(s.index).replace("\n", " ")
+        if b.sheet.columns[c] == "file.name" || said.is_empty() || lines.len() > 6 { continue }
+        lines.push("${b.base.label(b.sheet.columns[c])}: $said")
+    }
+    let (strong, plain) = (ui.Font.sized(13.0, FACE_STRONG), ui.Font.sized(12.0, FACE_TEXT))
+    let wide: f32 = 60.0
+    for i in 0..lines.len() {
+        lines[i] = fit(mut v, lines[i], if i == 0 { 13.0 } else { 12.0 }, if i == 0 { FACE_STRONG } else { FACE_TEXT }, 260.0)
+        wide = std.num.max<f32>(wide, v.measure_text(lines[i], if i == 0 { strong } else { plain }))
+    }
+    let (bw, bh) = (wide + 24.0, lines.len().to_f32() * 19.0 + 14.0)
+    let left = std.num.clamp<f32>(x - bw / 2.0, 6.0, std.num.max<f32>(w - bw - 6.0, 6.0))
+    let top = if y - bh - 16.0 > 6.0 { y - bh - 16.0 } else { std.num.min<f32>(y + 16.0, h - bh) }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, bw, bh), fill: look.side, radius: 2.0, border_w: 1.0, border_color: look.line })
+    for i in 0..lines.len() { paint_mid(mut v, lines[i], left + 12.0, top + 7.0 + i.to_f32() * 19.0, wide, 19.0, if i == 0 { strong } else { plain }, if i == 0 { look.text } else { look.muted }) }
+}

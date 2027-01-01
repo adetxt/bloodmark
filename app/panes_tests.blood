@@ -1,0 +1,172 @@
+/// Several panes side by side, driven by presses and keys.
+namespace bloodmark.app
+
+/// Where the page of pane `id` is.
+fn Rig.pane_page(r: Rig, id: u64) -> ui.Rect {
+    r.w.rect_of(ui.key("window").child("root").child("main").child("panes").child("pane").index(id).child("in").child("box").child("note").child("page")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+fn grabbed(r: Rig, i: u64) -> ui.Rect { r.w.rect_of(pane_id(r.s).child("tabs").index(i)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+fn Rig.saves(r: Rig) -> u64 {
+    let n: u64 = 0
+    for j in r.s.jobs { if j is .Save { .. } { n += 1 } }
+    n
+}
+
+test "splitting shows the note twice, and both follow every edit" {
+    let r = rig("hello")
+    r.tell(.Split(.Right))
+    assert r.s.tabs.len() == 2 && r.s.pane() == 1
+    let (a, b) = (r.pane_page(0), r.pane_page(1))
+    assert a.w > 200.0 && b.x >= a.x + a.w && (a.w - b.w).abs() < 2.0
+    r.click(b.x + b.w - 40.0, b.y + LINE_1)
+    r.send(.Commit { text: "!" })
+    assert r.s.tabs[0].buf.text == "hello!" && r.s.tabs[1].buf.text == "hello!"
+    // A press in the other pane types there straight away.
+    r.click(a.x + a.w - 40.0, a.y + LINE_1)
+    assert r.s.pane() == 0 && r.w.focused() == note_id(r.s)
+    r.send(.Commit { text: "?" })
+    assert r.s.tabs[0].buf.text == "hello!?" && r.s.tabs[1].buf.text == "hello!?"
+    r.s.flush_all()
+    assert r.saves() == 1 && !r.s.tabs[0].dirty() && !r.s.tabs[1].dirty()
+    // Undo in one pane reaches the other.
+    r.key(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert r.s.tabs[1].buf.text == r.s.tabs[0].buf.text && r.s.tabs[0].buf.text != "hello!?"
+}
+
+test "scrolling a pane leaves the focus where it is" {
+    let long = ""
+    for i in 0..200 { long.push("line $i\n") }
+    let r = rig(long)
+    r.tell(.Split(.Down))
+    assert r.s.pane() == 1
+    let a = r.pane_page(0)
+    let b = r.pane_page(1)
+    assert b.y > a.y + a.h && b.x == a.x
+    r.send(.Wheel { x: a.x + 50.0, y: a.y + 50.0, dy: 120.0 })
+    assert r.s.tabs[0].scroll == 120.0 && r.s.tabs[1].scroll == 0.0 && r.s.pane() == 1
+}
+
+test "a link opens in its own pane, and the same note can be open in both" {
+    let r = rig("[[B]]\nx")
+    r.tell(.OpenSide("Works/B.md"))
+    assert r.s.tabs.len() == 2 && r.s.tabs[1].path == "Works/B.md" && r.s.pane() == 1
+    let a = r.pane_page(0)
+    // The other pane's caret is hidden, so its first line shows a link that one press follows.
+    r.click(a.x + (a.w - std.num.min<f32>(PAGE_W, a.w - 64.0)) / 2.0 + 4.0, a.y + LINE_1)
+    assert r.s.pane() == 0 && r.s.tabs[0].path == "Works/B.md" && r.s.tabs[1].path == "Works/B.md"
+    r.tell(.OpenSide("Gone.md"))
+    assert r.s.tabs.len() == 2 && r.s.cols.len() == 2
+}
+
+test "closing the last tab of a pane gives its room back" {
+    let r = rig("x")
+    let whole = r.page().w
+    r.tell(.Split(.Right))
+    r.tell(.Split(.Down))
+    assert r.s.cols.len() == 2 && r.s.cols[1].panes.len() == 2
+    r.key(.Char { ch: 'w' }, ui.Mods { cmd: true })
+    assert r.s.cols[1].panes.len() == 1 && r.s.pane() == 1 && r.w.focused() == note_id(r.s)
+    r.key(.Char { ch: 'w' }, ui.Mods { cmd: true })
+    assert r.s.cols.len() == 1 && r.s.pane() == 0 && r.page().w == whole
+    r.key(.Char { ch: 'w' }, ui.Mods { cmd: true })
+    assert r.s.tabs.len() == 1 && r.s.tabs[0].path.is_empty() && r.s.cols.len() == 1
+    r.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true })
+    assert r.s.tabs[r.s.active].path == "A.md"
+}
+
+test "tabs are dragged into order, into other panes and to their edges" {
+    let r = rig("x")
+    r.tell(.Open { path: "Works/B.md", tab: true })
+    let bar = r.w.rect_of(pane_id(r.s).child("tabs")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert bar.w > 400.0
+    let b = grabbed(r, 1)
+    // To the front of the row.
+    r.send(.Down { x: b.x + 20.0, y: b.y + 10.0 })
+    r.send(.Move { x: b.x - 60.0, y: b.y + 10.0 })
+    r.send(.Move { x: bar.x + 45.0, y: b.y + 10.0 })
+    assert r.s.tab_drag is .Some(_)
+    r.send(.Up { x: bar.x + 45.0, y: b.y + 10.0 })
+    assert r.s.tab_drag is .None && r.s.tabs[0].path == "Works/B.md" && r.s.active == 0
+    // To the right edge, which makes a pane.
+    let c = grabbed(r, 1)
+    let p = r.page()
+    r.send(.Down { x: c.x + 20.0, y: c.y + 10.0 })
+    r.send(.Move { x: p.x + 200.0, y: p.y + 200.0 })
+    r.send(.Move { x: p.x + p.w - 30.0, y: p.y + 300.0 })
+    r.send(.Up { x: p.x + p.w - 30.0, y: p.y + 300.0 })
+    assert r.s.cols.len() == 2 && r.s.tabs[r.s.active].path == "A.md" && r.s.pane() == 1
+    // Back into the middle of the first pane, which leaves the second one empty and gone.
+    r.tell(.TabDrop { tab: r.s.active, to: .Some(.Into { pane: 0, before: 9 }) })
+    assert r.s.cols.len() == 1 && r.s.tabs_in(0).len() == 2
+    // A press without a drag only opens the tab.
+    let d = grabbed(r, 0)
+    r.click(d.x + 20.0, d.y + 10.0)
+    assert r.s.active == 0 && r.s.tab_drag is .None
+}
+
+test "the line between panes moves and stops short of the edge" {
+    let r = rig("x")
+    r.tell(.Split(.Right))
+    let a = r.pane_page(0)
+    r.send(.Down { x: a.x + a.w, y: a.y + 100.0 })
+    r.send(.Move { x: a.x + a.w - 100.0, y: a.y + 100.0 })
+    r.send(.Up { x: a.x + a.w - 100.0, y: a.y + 100.0 })
+    assert (r.pane_page(0).w - (a.w - 100.0)).abs() < 3.0
+    r.tell(.Divide { col: 0, row: .None, to: 0.0 })
+    assert r.pane_page(0).w > 60.0
+}
+
+test "keys go between tabs and panes" {
+    let r = rig("x")
+    r.tell(.Open { path: "Works/B.md", tab: true })
+    r.key(.Tab, ui.Mods { ctrl: true })
+    assert r.s.active == 0
+    r.key(.Tab, ui.Mods { ctrl: true, shift: true })
+    assert r.s.active == 1
+    r.tell(.Split(.Right))
+    r.tell(.StepPane(.Left))
+    // The tab used last in that pane, not its first.
+    assert r.s.pane() == 0 && r.s.tabs[r.s.active].path == "Works/B.md"
+    r.tell(.StepPane(.Left))
+    assert r.s.pane() == 0
+    r.tell(.StepPane(.Right))
+    assert r.s.pane() == 1
+}
+
+test "two canvases stay open side by side with their own views" {
+    let r = rig("x")
+    let card = "{\"nodes\":[{\"id\":\"a\",\"type\":\"text\",\"text\":\"one\",\"x\":0,\"y\":0,\"width\":200,\"height\":100}],\"edges\":[]}"
+    let _ = r.s.index.put("1.canvas", card.clone(), 1)
+    let _ = r.s.index.put("2.canvas", card.replace("one", "two"), 1)
+    r.s.index.link()
+    r.tell(.Open { path: "1.canvas", tab: false })
+    r.tell(.OpenSide("2.canvas"))
+    assert r.s.desk.path == "2.canvas" && r.s.desks.contains("1.canvas")
+    assert r.s.desk_of(0) is .Some(_)
+    r.s.desk.edit = "a"
+    r.s.desk.buf = bloodmark.core.Buffer.new("changed")
+    // Going to the other canvas keeps what was typed in this one.
+    r.tell(.StepPane(.Left))
+    assert r.s.desk.path == "1.canvas" && r.s.tabs[1].buf.text.contains("changed") && !r.s.tabs[0].buf.text.contains("changed")
+    r.tell(.Open { path: "A.md", tab: false })
+    assert !r.s.desks.contains("1.canvas") && r.s.desk.path != "1.canvas"
+    r.tell(.CloseTab(1))
+    assert r.s.desks.is_empty() && r.s.desk.path.is_empty()
+}
+
+test "a property being written is kept when the other pane is pressed" {
+    let r = rig("---\nname: Bob\n---\nBody")
+    r.tell(.OpenSide("Works/B.md"))
+    let b = r.pane_page(1)
+    r.tell(.StepPane(.Left))
+    let a = r.pane_page(0)
+    r.click(a.x + (a.w - std.num.min<f32>(PAGE_W, a.w - 64.0)) / 2.0 - CARD_PAD + 200.0, a.y + 112.0 + 16.0)
+    assert r.s.prop is .Some(_)
+    r.tell(.Prop(.Word("Rob")))
+    r.click(b.x + b.w - 40.0, b.y + LINE_1)
+    assert r.s.prop is .None && r.s.tabs[0].buf.text.contains("name: Rob") && r.s.pane() == 1
+    r.send(.Commit { text: "z" })
+    assert r.s.tabs[1].buf.text.contains("z") && !r.s.tabs[0].buf.text.contains("z")
+}

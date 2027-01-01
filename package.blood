@@ -1,0 +1,33 @@
+Package {
+    name: "bloodmark"
+    version: "0.1.0"
+    entry: "bloodmark.main"
+    ffi: Ffi {
+        symbols: [
+            "NSApplication", "NSMagnificationGestureRecognizer", "sharedApplication", "mainWindow", "windows", "firstObject", "lastObject"
+            "contentView", "subviews", "new", "addGestureRecognizer:", "magnification", "setMagnification:", "locationInView:"
+            "NSWorkspace", "sharedWorkspace", "accessibilityDisplayShouldReduceMotion"
+        ]
+        macos: Link { frameworks: ["AppKit"] }
+    }
+    grants: [Grant { via: ["watch", "walk"], source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    deps: [
+        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "lua", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "math.tex", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "text.font", source: .Blood }
+    ]
+}

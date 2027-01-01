@@ -1,0 +1,782 @@
+/// The graph view: which notes, tags and files it shows, and the simulation that moves them.
+/// Positions are in graph units; the camera (`ox`, `oy`, `scale`) maps them to points measured
+/// from the middle of the view.
+namespace bloodmark.app
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Note, Tag, Attachment, Missing }
+
+@derive(Copy, Show)
+pub struct Node {
+    pub kind: Kind
+    /// Index of the file, for notes and attachments.
+    pub file: u64
+    /// Colour from the first matching group, or zero.
+    pub tint: u32
+    pub degree: u64 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    /// 1 when lit, falling to 0 while another note is under the pointer.
+    pub glow: f32 = 1.0
+}
+
+/// Obsidian's graph settings, with its defaults.
+pub struct GraphOptions {
+    pub search: str = ""
+    pub tags: bool = false
+    pub attachments: bool = false
+    pub existing_only: bool = false
+    pub orphans: bool = true
+    pub arrows: bool = false
+    /// A search query and the colour of the notes it finds.
+    pub groups: Vec<(str, u32)> = []
+    pub fade: f32 = 0.0
+    pub node_size: f32 = 1.0
+    pub line_size: f32 = 1.0
+    pub center: f32 = 0.5187
+    pub repel: f32 = 10.0
+    pub link: f32 = 1.0
+    pub distance: f32 = 250.0
+    /// For a local graph: how many links away to go, which links to walk, and whether to
+    /// show links between the notes it finds.
+    pub depth: u64 = 1
+    pub incoming: bool = true
+    pub outgoing: bool = true
+    pub neighbors: bool = false
+}
+
+/// The sliders of the settings panel: name, lowest and highest value.
+pub const SLIDERS: [(str, f32, f32); 8] = [
+    ("Text fade", -3.0, 3.0), ("Node size", 0.1, 5.0), ("Link thickness", 0.1, 5.0),
+    ("Center force", 0.0, 1.0), ("Repel force", 0.0, 20.0), ("Link force", 0.0, 1.0), ("Link distance", 30.0, 500.0),
+    ("Depth", 1.0, 5.0),
+]
+
+pub const TOGGLES: [str; 8] = ["Tags", "Attachments", "Existing files only", "Orphans", "Arrows", "Incoming links", "Outgoing links", "Neighbor links"]
+
+pub const NOBODY: u64 = std.u64.MAX
+
+const MIN_SCALE: f32 = 0.02
+const MAX_SCALE: f32 = 8.0
+/// Below this the simulation has settled, as in d3-force.
+const COLD: f32 = 0.002
+const STEP_NS: u64 = 16_666_667
+
+/// The rest of a time-lapse: nodes in the order they were made, and links in the order both
+/// their ends exist.
+pub struct Film {
+    pub nodes: Vec<Node>
+    pub names: Vec<str>
+    pub links: Vec<(u64, u64)>
+    pub mutual: Vec<bool>
+    pub next: u64
+    pub next_link: u64
+    /// Nodes due, and how many fall due per tick.
+    pub due: f32
+    pub rate: f32
+}
+
+pub struct Graph {
+    /// The note a local graph is about, or empty for the whole vault.
+    pub focus: str
+    /// How much of the view a settled graph fills, in points.
+    pub room: f32
+    pub film: Option<Film>
+    pub options: GraphOptions
+    pub nodes: Vec<Node>
+    /// What each node is called: a path, `#tag`, or the text of a link to nothing.
+    pub names: Vec<str>
+    /// Each linked pair once. `mutual` marks the pairs that link both ways.
+    pub links: Vec<(u64, u64)>
+    pub mutual: Vec<bool>
+    /// How much energy is left, and where it is heading.
+    pub heat: f32
+    pub warm: f32
+    pub ox: f32
+    pub oy: f32
+    pub scale: f32
+    /// Zoom eases to `goal` around the point (`ax`, `ay`).
+    pub goal: f32
+    pub ax: f32
+    pub ay: f32
+    /// The camera keeps everything in view until the user moves it.
+    pub follow: bool
+    pub hover: u64
+    pub held: u64
+    /// The button is down on the background.
+    pub panning: bool
+    pub moved: bool
+    pub px: f32
+    pub py: f32
+    /// Glide left over from a pan.
+    pub gx: f32
+    pub gy: f32
+    /// How far the hover highlight has faded in.
+    pub lift: f32
+    /// The last note highlighted, kept while its highlight fades out.
+    pub lit: u64
+    pub panel: bool
+    /// The slider being dragged.
+    pub sliding: u64
+    pub clock: u64
+    pub busy: bool
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        focus: "", room: 600.0, film: .None, options: GraphOptions {}, nodes: [], names: [], links: [], mutual: [], heat: 0.0, warm: 0.0, ox: 0.0, oy: 0.0, scale: 1.0, goal: 1.0
+        ax: 0.0, ay: 0.0, follow: true, hover: NOBODY, held: NOBODY, panning: false, moved: false, px: 0.0, py: 0.0
+        gx: 0.0, gy: 0.0, lift: 0.0, lit: NOBODY, panel: false, sliding: NOBODY, clock: 0, busy: false
+    }
+}
+
+/// A graph for the sidebar.
+pub fn Graph.small() -> Graph {
+    let g = Graph.new()
+    g.room = 190.0
+    g
+}
+
+/// Does everything `GraphMsg` asks except `Up`, which may open a note.
+pub fn Graph.answer(mut g: Graph, ix: bloodmark.core.Index, move what: GraphMsg) {
+    match move what {
+        .Down { x, y } => g.press(x, y)
+        .Move { x, y } => g.point(x, y)
+        .Up => {}
+        .Leave => {
+            g.hover = NOBODY
+            g.busy = true
+        }
+        .Wheel { x, y, k } => g.zoom(x, y, k)
+        .Panel => g.panel = !g.panel
+        .Toggle(n) => {
+            g.flip(n)
+            if n != 4 { g.build(ix) }
+        }
+        .Slide { which, part } => {
+            let was = g.options.depth
+            g.slide(which, part)
+            if g.options.depth != was { g.build(ix) }
+        }
+        .Slid => g.sliding = NOBODY
+        .Search(q) => {
+            g.options.search = move q
+            g.build(ix)
+        }
+        .Film => if g.film is .Some(_) { g.end_film() } else { g.start_film(ix) }
+    }
+}
+
+/// Reads the vault into nodes and links. A node that was already there keeps its place.
+pub fn Graph.build(mut g: Graph, ix: bloodmark.core.Index) {
+    g.end_film()
+    let old: Map<str, (f32, f32)> = Map.new()
+    for i in 0..g.nodes.len() { old.insert(g.names[i].clone(), (g.nodes[i].x, g.nodes[i].y)) }
+    let o = g.options.clone()
+    let n = ix.files.len()
+    let shown: Vec<bool> = Vec.filled(n, o.search.trim().is_empty())
+    if !o.search.trim().is_empty() { for h in ix.search(o.search) { shown[h.file] = true } }
+    let middle = if g.focus.is_empty() { Option<u64>.None } else { ix.find_path(g.focus) }
+    if middle is .Some(f) { shown[f] = true }
+    let tint: Vec<u32> = Vec.filled(n, 0)
+    for group in o.groups { for h in ix.search(group.0) { if tint[h.file] == 0 { tint[h.file] = group.1 } } }
+
+    let nodes: Vec<Node> = []
+    let names: Vec<str> = []
+    let slot: Vec<u64> = Vec.filled(n, NOBODY)
+    for f in 0..n {
+        let note = ix.files[f].note
+        // What a local graph is about is in it, even a canvas while attachments are left out.
+        if note && !shown[f] || !note && !o.attachments && middle != .Some(f) { continue }
+        slot[f] = nodes.len()
+        nodes.push(Node { kind: if note { .Note } else { .Attachment }, file: f, tint: tint[f] })
+        names.push(ix.files[f].path.clone())
+    }
+    let links: Vec<(u64, u64)> = []
+    let mutual: Vec<bool> = []
+    let seen: Map<(u64, u64), u64> = Map.new()
+    for e in ix.edges {
+        let (a, b) = (slot[e.source], slot[e.target])
+        if a == b || a == NOBODY || b == NOBODY || seen.contains((a, b)) { continue }
+        if seen.lookup((b, a)) is .Some(at) {
+            mutual[at] = true
+            continue
+        }
+        seen.insert((a, b), links.len())
+        links.push((a, b))
+        mutual.push(false)
+    }
+    // Tags and missing notes have no file, so they are found by name.
+    let extra: Map<str, u64> = Map.new()
+    for f in 0..n {
+        if slot[f] == NOBODY || !ix.files[f].note { continue }
+        let ends: Vec<(str, Kind)> = []
+        if o.tags { for t in ix.notes[f].tags { ends.push(("#$t", .Tag)) } }
+        if !o.existing_only {
+            for r in ix.notes[f].refs {
+                if r.link.target.contains("://") || r.link.target.starts_with("mailto:") { continue }
+                if ix.resolve(r.link.target, ix.files[f].path) is .None { ends.push((r.link.target.clone(), .Missing)) }
+            }
+        }
+        for end in ends {
+            let key = std.text.ascii_lower_str(end.0)
+            let to = extra.lookup(key) ?? nodes.len()
+            if to == nodes.len() {
+                extra.insert(move key, to)
+                nodes.push(Node { kind: end.1, file: NOBODY, tint: 0 })
+                names.push(end.0.clone())
+            }
+            if seen.contains((slot[f], to)) { continue }
+            seen.insert((slot[f], to), links.len())
+            links.push((slot[f], to))
+            mutual.push(false)
+        }
+    }
+    for l in links {
+        nodes[l.0].degree += 1
+        nodes[l.1].degree += 1
+    }
+    let keep: Vec<bool> = []
+    let away: Vec<u64> = []
+    if middle is .Some(f) {
+        away = distances(nodes.len(), links, mutual, slot[f], o)
+        for d in away { keep.push(d != NOBODY) }
+    } else {
+        // A tag or attachment nothing uses says nothing, and orphans are the user's choice.
+        for n in nodes { keep.push(n.degree > 0 || (o.orphans && n.kind != .Tag && g.focus.is_empty())) }
+    }
+    let was = std.mem.take(mut g.nodes)
+    let was_names = std.mem.take(mut g.names)
+    let was_links = std.mem.take(mut g.links)
+    g.mutual = []
+    let moved: Vec<u64> = Vec.filled(nodes.len(), NOBODY)
+    for i in 0..nodes.len() {
+        if !keep[i] { continue }
+        moved[i] = g.nodes.len()
+        g.nodes.push(Node { degree: 0, ..nodes[i] })
+        g.names.push(names[i].clone())
+    }
+    for i in 0..links.len() {
+        let (a, b) = links[i]
+        if !keep[a] || !keep[b] { continue }
+        // Without neighbour links, a local graph shows only the steps that lead outwards.
+        if !away.is_empty() && !o.neighbors && away[a] == away[b] { continue }
+        g.links.push((moved[a], moved[b]))
+        g.mutual.push(mutual[i])
+        g.nodes[moved[a]].degree += 1
+        g.nodes[moved[b]].degree += 1
+    }
+    if g.names == was_names && g.links == was_links {
+        // Typing in a note saves it every few seconds; that alone must not stir the layout.
+        for i in 0..was.len() { g.nodes[i] = Node { x: was[i].x, y: was[i].y, vx: was[i].vx, vy: was[i].vy, glow: was[i].glow, ..g.nodes[i] } }
+        return
+    }
+
+    let place: u64 = 0
+    let known: u64 = 0
+    for i in spread_order(g) {
+        if old.lookup(g.names[i]) is .Some(at) {
+            g.nodes[i].x = at.0
+            g.nodes[i].y = at.1
+            known += 1
+        } else {
+            let turn = place.to_f32() * 2.39996
+            let r = 60.0 * std.f32.sqrt(place.to_f32() + 0.5)
+            g.nodes[i].x = r * std.f32.cos(turn)
+            g.nodes[i].y = r * std.f32.sin(turn)
+        }
+        place += 1
+    }
+    g.hover = NOBODY
+    g.held = NOBODY
+    g.lit = NOBODY
+    g.lift = 0.0
+    // A vault edit nudges the layout; a new graph starts from scratch.
+    g.heat = if known * 2 > g.nodes.len() { std.num.max<f32>(g.heat, 0.3) } else { 1.0 }
+    if known == 0 || !g.focus.is_empty() { g.follow = true }
+    if known == 0 { g.fit() }
+    g.busy = true
+}
+
+/// How many links each node is from `start`, or `NOBODY` beyond the depth asked for.
+priv fn distances(n: u64, links: Vec<(u64, u64)>, mutual: Vec<bool>, start: u64, o: GraphOptions) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, NOBODY)
+    out[start] = 0
+    for d in 0..o.depth {
+        for i in 0..links.len() {
+            let (a, b) = links[i]
+            let there = o.outgoing || (mutual[i] && o.incoming)
+            let back = o.incoming || (mutual[i] && o.outgoing)
+            if there && out[a] == d && out[b] == NOBODY { out[b] = d + 1 }
+            if back && out[b] == d && out[a] == NOBODY { out[a] = d + 1 }
+        }
+    }
+    out
+}
+
+/// Clears the graph and starts adding its nodes back, oldest first.
+pub fn Graph.start_film(mut g: Graph, ix: bloodmark.core.Index) {
+    let n = g.nodes.len()
+    if n == 0 { return }
+    // A tag or missing note is as old as the first note that names it.
+    let born: Vec<i64> = [if p.file == NOBODY { std.i64.MAX } else { ix.files[p.file].created } for p in g.nodes]
+    for l in g.links {
+        if g.nodes[l.1].file == NOBODY { born[l.1] = std.num.min(born[l.1], born[l.0]) }
+    }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by { a, b =>
+        let (fa, fb) = (g.nodes[a].file == NOBODY, g.nodes[b].file == NOBODY)
+        if born[a] != born[b] { born[a].cmp(born[b]) } else if fa != fb { if fb { .Less } else { .Greater } } else { a.cmp(b) }
+    }
+    let place: Vec<u64> = Vec.filled(n, 0)
+    let film = Film { nodes: [], names: [], links: [], mutual: [], next: 0, next_link: 0, due: 1.0, rate: 0.0 }
+    for i in order {
+        place[i] = film.nodes.len()
+        film.nodes.push(Node { degree: 0, vx: 0.0, vy: 0.0, glow: 0.0, ..g.nodes[i] })
+        film.names.push(g.names[i].clone())
+    }
+    let ready: Vec<u64> = [i for i in 0..g.links.len()]
+    ready.sort_by { a, b =>
+        let la = std.num.max(place[g.links[a].0], place[g.links[a].1])
+        let lb = std.num.max(place[g.links[b].0], place[g.links[b].1])
+        if la == lb { a.cmp(b) } else { la.cmp(lb) }
+    }
+    for i in ready {
+        film.links.push((place[g.links[i].0], place[g.links[i].1]))
+        film.mutual.push(g.mutual[i])
+    }
+    // About eight notes a second, but never shorter than 5 seconds or longer than 20.
+    let seconds = std.num.clamp<f32>(n.to_f32() * 0.12, 5.0, 20.0)
+    film.rate = n.to_f32() / seconds / 60.0
+    g.nodes = []
+    g.names = []
+    g.links = []
+    g.mutual = []
+    g.film = .Some(move film)
+    g.hover = NOBODY
+    g.held = NOBODY
+    g.lit = NOBODY
+    g.lift = 0.0
+    g.heat = 0.5
+    g.follow = true
+    g.busy = true
+}
+
+/// Adds the next node of `f`, beside a note it links to if one is already there.
+priv fn reveal_next(mut g: Graph, mut f: Film) {
+    let i = f.next
+    f.next += 1
+    let turn = i.to_f32() * 2.39996
+    let r = 60.0 * std.f32.sqrt(i.to_f32() + 0.5)
+    let p = Node { x: r * std.f32.cos(turn), y: r * std.f32.sin(turn), ..f.nodes[i] }
+    let beside = NOBODY
+    g.nodes.push(p)
+    g.names.push(f.names[i].clone())
+    while f.next_link < f.links.len() {
+        let l = f.links[f.next_link]
+        if std.num.max(l.0, l.1) > i { break }
+        g.links.push(l)
+        g.mutual.push(f.mutual[f.next_link])
+        g.nodes[l.0].degree += 1
+        g.nodes[l.1].degree += 1
+        if beside == NOBODY { beside = std.num.min(l.0, l.1) }
+        f.next_link += 1
+    }
+    if beside != NOBODY {
+        g.nodes[i].x = g.nodes[beside].x + 40.0 * std.f32.cos(turn)
+        g.nodes[i].y = g.nodes[beside].y + 40.0 * std.f32.sin(turn)
+    }
+    g.heat = std.num.max<f32>(g.heat, 0.3)
+}
+
+/// Skips to the end of the time-lapse.
+pub fn Graph.end_film(mut g: Graph) {
+    let .Some(f) = std.mem.replace(mut g.film, .None) else { return }
+    while f.next < f.nodes.len() { reveal_next(mut g, mut f) }
+    g.busy = true
+}
+
+priv fn roll(mut g: Graph) {
+    let .Some(f) = std.mem.replace(mut g.film, .None) else { return }
+    f.due += f.rate
+    while f.due >= 1.0 && f.next < f.nodes.len() {
+        f.due -= 1.0
+        reveal_next(mut g, mut f)
+    }
+    if f.next < f.nodes.len() { g.film = .Some(move f) }
+}
+
+/// Nodes with linked ones next to each other, so the layout starts nearly untangled.
+priv fn spread_order(g: Graph) -> Vec<u64> {
+    let n = g.nodes.len()
+    let first: Vec<u64> = Vec.filled(n + 1, 0)
+    for l in g.links { first[l.0 + 1] += 1; first[l.1 + 1] += 1 }
+    for i in 0..n { first[i + 1] += first[i] }
+    let at = first.clone()
+    let near: Vec<u64> = Vec.filled(g.links.len() * 2, 0)
+    for l in g.links {
+        near[at[l.0]] = l.1
+        at[l.0] += 1
+        near[at[l.1]] = l.0
+        at[l.1] += 1
+    }
+    let big: Vec<u64> = [i for i in 0..n]
+    big.sort_by { a, b => if g.nodes[a].degree == g.nodes[b].degree { a.cmp(b) } else { g.nodes[b].degree.cmp(g.nodes[a].degree) } }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    for start in big {
+        if seen[start] { continue }
+        seen[start] = true
+        out.push(start)
+        while next < out.len() {
+            let i = out[next]
+            next += 1
+            for k in first[i]..first[i + 1] {
+                if !seen[near[k]] {
+                    seen[near[k]] = true
+                    out.push(near[k])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One tick of the simulation: repulsion, link springs, and a pull to the middle.
+pub fn Graph.step(mut g: Graph) {
+    g.heat += (g.warm - g.heat) * 0.0228
+    let n = g.nodes.len()
+    if n == 0 { return }
+    repel(mut g)
+    for l in g.links {
+        let (a, b) = (g.nodes[l.0], g.nodes[l.1])
+        let dx = b.x + b.vx - a.x - a.vx
+        let dy = b.y + b.vy - a.y - a.vy
+        let d = std.num.max<f32>(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+        let (da, db) = (a.degree.to_f32(), b.degree.to_f32())
+        // A hub's many links are each weak, and the smaller end does most of the moving.
+        let k = (d - g.options.distance) / d * g.heat * g.options.link / std.num.min<f32>(da, db)
+        let share = da / (da + db)
+        g.nodes[l.1].vx -= dx * k * share
+        g.nodes[l.1].vy -= dy * k * share
+        g.nodes[l.0].vx += dx * k * (1.0 - share)
+        g.nodes[l.0].vy += dy * k * (1.0 - share)
+    }
+    let pull = g.options.center * 0.1 * g.heat
+    for i in 0..n {
+        if i == g.held { continue }
+        let p = g.nodes[i]
+        let vx = std.num.clamp<f32>((p.vx - p.x * pull) * 0.6, -120.0, 120.0)
+        let vy = std.num.clamp<f32>((p.vy - p.y * pull) * 0.6, -120.0, 120.0)
+        g.nodes[i] = Node { vx, vy, x: p.x + vx, y: p.y + vy, ..p }
+    }
+}
+
+/// Pushes nodes apart. Near ones count one by one; a far cell counts as a single heavy node,
+/// which keeps thousands of notes moving smoothly.
+priv fn repel(mut g: Graph) {
+    let n = g.nodes.len()
+    let (x0, y0, x1, y1) = bounds(g)
+    let side = std.num.clamp(std.f32.sqrt(3.0 * std.f32.sqrt(n.to_f32())).to_u64(), 1, 40)
+    let w = std.num.max<f32>((x1 - x0) / side.to_f32(), 1.0)
+    let h = std.num.max<f32>((y1 - y0) / side.to_f32(), 1.0)
+    let cell: Vec<u64> = []
+    let first: Vec<u64> = Vec.filled(side * side + 1, 0)
+    let sx: Vec<f32> = Vec.filled(side * side, 0.0)
+    let sy: Vec<f32> = Vec.filled(side * side, 0.0)
+    for p in g.nodes {
+        let cx = std.num.min(((p.x - x0) / w).to_u64(), side - 1)
+        let cy = std.num.min(((p.y - y0) / h).to_u64(), side - 1)
+        let c = cy * side + cx
+        cell.push(c)
+        first[c + 1] += 1
+        sx[c] += p.x
+        sy[c] += p.y
+    }
+    for c in 0..side * side { first[c + 1] += first[c] }
+    let at = first.clone()
+    let inside: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        inside[at[cell[i]]] = i
+        at[cell[i]] += 1
+    }
+    let power = g.options.repel * 100.0 * g.heat
+    for i in 0..n {
+        let p = g.nodes[i]
+        let (cx, cy) = (cell[i] % side, cell[i] / side)
+        let fx: f32 = 0.0
+        let fy: f32 = 0.0
+        for c in 0..side * side {
+            let count = first[c + 1] - first[c]
+            if count == 0 { continue }
+            let (ox, oy) = (c % side, c / side)
+            if ox + 1 >= cx && ox <= cx + 1 && oy + 1 >= cy && oy <= cy + 1 {
+                for k in first[c]..first[c + 1] {
+                    let j = inside[k]
+                    if j == i { continue }
+                    let dx = p.x - g.nodes[j].x
+                    let dy = p.y - g.nodes[j].y
+                    let d2 = std.num.max<f32>(dx * dx + dy * dy, 100.0)
+                    fx += dx / d2
+                    fy += dy / d2
+                }
+            } else {
+                let m = count.to_f32()
+                let dx = p.x - sx[c] / m
+                let dy = p.y - sy[c] / m
+                let d2 = std.num.max<f32>(dx * dx + dy * dy, 100.0)
+                fx += dx * m / d2
+                fy += dy * m / d2
+            }
+        }
+        g.nodes[i].vx += fx * power
+        g.nodes[i].vy += fy * power
+    }
+}
+
+priv fn bounds(g: Graph) -> (f32, f32, f32, f32) {
+    if g.nodes.is_empty() { return (0.0, 0.0, 0.0, 0.0) }
+    let (x0, y0, x1, y1) = (g.nodes[0].x, g.nodes[0].y, g.nodes[0].x, g.nodes[0].y)
+    for n in g.nodes {
+        x0 = std.num.min<f32>(x0, n.x)
+        y0 = std.num.min<f32>(y0, n.y)
+        x1 = std.num.max<f32>(x1, n.x)
+        y1 = std.num.max<f32>(y1, n.y)
+    }
+    (x0, y0, x1, y1)
+}
+
+/// The camera that shows everything: offset and scale.
+priv fn fitted(g: Graph) -> (f32, f32, f32) {
+    let (x0, y0, x1, y1) = bounds(g)
+    let span = std.num.max<f32>(std.num.max<f32>(x1 - x0, y1 - y0), 1.0)
+    let k = std.num.clamp<f32>(g.room / span, MIN_SCALE, 1.0)
+    (0.0 - (x0 + x1) / 2.0 * k, 0.0 - (y0 + y1) / 2.0 * k, k)
+}
+
+/// Puts the camera where `follow` would take it, at once.
+pub fn Graph.fit(mut g: Graph) {
+    let (x, y, k) = fitted(g)
+    g.ox = x
+    g.oy = y
+    g.scale = k
+    g.goal = k
+}
+
+/// Whether link `l` touches the highlighted note.
+pub fn Graph.touches(g: Graph, l: (u64, u64)) -> bool { g.lit != NOBODY && (l.0 == g.lit || l.1 == g.lit) }
+
+/// Moves everything on to time `now`. Afterwards `busy` says whether another frame is needed.
+pub fn Graph.advance(mut g: Graph, now: u64) {
+    let gap = if g.clock == 0 || now <= g.clock { STEP_NS } else { std.num.min(now - g.clock, STEP_NS * 3) }
+    // Simulation steps are a fixed length, so a 120 Hz screen doesn't run the layout twice as fast.
+    let steps = gap / STEP_NS
+    if steps == 0 { return }
+    g.clock = if g.clock == 0 || now > g.clock + STEP_NS * 3 { now } else { g.clock + steps * STEP_NS }
+    for _i in 0..steps { g.tick() }
+}
+
+priv fn Graph.tick(mut g: Graph) {
+    roll(mut g)
+    let settling = g.heat > COLD || g.warm > 0.0
+    if settling { g.step() }
+    let easing = false
+
+    if g.follow {
+        let (x, y, k) = fitted(g)
+        easing = (k - g.scale).abs() > 0.0005 || (x - g.ox).abs() > 0.3 || (y - g.oy).abs() > 0.3
+        g.ox += (x - g.ox) * 0.15
+        g.oy += (y - g.oy) * 0.15
+        g.scale += (k - g.scale) * 0.15
+        g.goal = g.scale
+    } else if (g.goal / g.scale - 1.0).abs() > 0.001 {
+        easing = true
+        let k = g.scale + (g.goal - g.scale) * 0.25
+        // The graph point under the pointer stays under the pointer.
+        g.ox = g.ax - (g.ax - g.ox) * k / g.scale
+        g.oy = g.ay - (g.ay - g.oy) * k / g.scale
+        g.scale = k
+    }
+    if !g.panning && (g.gx.abs() > 0.1 || g.gy.abs() > 0.1) {
+        easing = true
+        g.ox += g.gx
+        g.oy += g.gy
+        g.gx *= 0.9
+        g.gy *= 0.9
+    }
+
+    let focus = if g.held != NOBODY { g.held } else { g.hover }
+    if focus != NOBODY { g.lit = focus }
+    let to: f32 = if focus == NOBODY { 0.0 } else { 1.0 }
+    if (to - g.lift).abs() > 0.01 { easing = true }
+    g.lift += (to - g.lift) * 0.2
+    if to == 0.0 && g.lift < 0.01 { g.lift = 0.0; g.lit = NOBODY }
+    let near: Vec<bool> = Vec.filled(g.nodes.len(), focus == NOBODY)
+    if focus != NOBODY {
+        near[focus] = true
+        for l in g.links { if g.touches(l) { near[l.0] = true; near[l.1] = true } }
+    }
+    for i in 0..g.nodes.len() {
+        let want: f32 = if near[i] { 1.0 } else { 0.0 }
+        let gap = want - g.nodes[i].glow
+        if gap.abs() > 0.01 { easing = true }
+        g.nodes[i].glow += gap * 0.2
+    }
+    g.busy = settling || easing || g.held != NOBODY || g.film is .Some(_)
+}
+
+/// Radius on screen. Dots shrink more slowly than the distances between them.
+pub fn Graph.radius(g: Graph, i: u64) -> f32 {
+    let r = std.num.clamp<f32>(3.0 * std.f32.sqrt(g.nodes[i].degree.to_f32() + 1.0), 8.0, 30.0)
+    r * g.options.node_size * std.f32.sqrt(g.scale)
+}
+
+pub fn Graph.at(g: Graph, i: u64) -> (f32, f32) { (g.nodes[i].x * g.scale + g.ox, g.nodes[i].y * g.scale + g.oy) }
+
+/// The node under a point, preferring the nearest.
+pub fn Graph.pick(g: Graph, x: f32, y: f32) -> u64 {
+    let best = NOBODY
+    let least: f32 = 1.0e12
+    for i in 0..g.nodes.len() {
+        let (nx, ny) = g.at(i)
+        let d2 = (nx - x) * (nx - x) + (ny - y) * (ny - y)
+        let reach = g.radius(i) + 4.0
+        if d2 <= reach * reach && d2 < least {
+            best = i
+            least = d2
+        }
+    }
+    best
+}
+
+pub fn Graph.press(mut g: Graph, x: f32, y: f32) {
+    g.held = g.pick(x, y)
+    g.panning = g.held == NOBODY
+    g.moved = false
+    g.px = x
+    g.py = y
+    g.gx = 0.0
+    g.gy = 0.0
+    g.busy = true
+}
+
+pub fn Graph.point(mut g: Graph, x: f32, y: f32) {
+    let (dx, dy) = (x - g.px, y - g.py)
+    if g.held == NOBODY && !g.panning {
+        let over = g.pick(x, y)
+        if over != g.hover { g.busy = true }
+        g.hover = over
+        return
+    }
+    // A small wobble during a click isn't a drag.
+    if !g.moved && dx * dx + dy * dy < 9.0 { return }
+    g.moved = true
+    g.follow = false
+    g.goal = g.scale
+    if g.held != NOBODY {
+        g.warm = 0.3
+        g.nodes[g.held] = Node { x: (x - g.ox) / g.scale, y: (y - g.oy) / g.scale, vx: 0.0, vy: 0.0, ..g.nodes[g.held] }
+    } else {
+        g.ox += dx
+        g.oy += dy
+        g.gx = g.gx * 0.4 + dx * 0.6
+        g.gy = g.gy * 0.4 + dy * 0.6
+    }
+    g.px = x
+    g.py = y
+    g.busy = true
+}
+
+/// Lets go. Returns the node that was clicked rather than dragged.
+pub fn Graph.release(mut g: Graph) -> u64 {
+    let hit = if g.moved { NOBODY } else { g.held }
+    g.held = NOBODY
+    g.panning = false
+    g.warm = 0.0
+    g.busy = true
+    hit
+}
+
+pub fn Graph.zoom(mut g: Graph, x: f32, y: f32, k: f32) {
+    g.follow = false
+    g.goal = std.num.clamp<f32>(g.goal * k, MIN_SCALE, MAX_SCALE)
+    g.ax = x
+    g.ay = y
+    g.busy = true
+}
+
+pub fn GraphOptions.slider(o: GraphOptions, which: u64) -> f32 { [o.fade, o.node_size, o.line_size, o.center, o.repel, o.link, o.distance, o.depth.to_f32()][which] }
+
+/// Sets slider `which` to `part` (0 to 1) of its range.
+pub fn Graph.slide(mut g: Graph, which: u64, part: f32) {
+    let (_, low, high) = SLIDERS[which]
+    let v = low + (high - low) * std.num.clamp<f32>(part, 0.0, 1.0)
+    match which {
+        0 => g.options.fade = v
+        1 => g.options.node_size = v
+        2 => g.options.line_size = v
+        3 => g.options.center = v
+        4 => g.options.repel = v
+        5 => g.options.link = v
+        6 => g.options.distance = v
+        _ => g.options.depth = std.f32.round(v).to_u64()
+    }
+    g.sliding = which
+    if which >= 3 && which <= 6 { g.heat = std.num.max<f32>(g.heat, 0.5) }
+    g.busy = true
+}
+
+pub fn GraphOptions.toggle(o: GraphOptions, which: u64) -> bool { [o.tags, o.attachments, o.existing_only, o.orphans, o.arrows, o.incoming, o.outgoing, o.neighbors][which] }
+
+pub fn Graph.flip(mut g: Graph, which: u64) {
+    match which {
+        0 => g.options.tags = !g.options.tags
+        1 => g.options.attachments = !g.options.attachments
+        2 => g.options.existing_only = !g.options.existing_only
+        3 => g.options.orphans = !g.options.orphans
+        4 => g.options.arrows = !g.options.arrows
+        5 => g.options.incoming = !g.options.incoming
+        6 => g.options.outgoing = !g.options.outgoing
+        _ => g.options.neighbors = !g.options.neighbors
+    }
+}
+
+/// Reads Obsidian's `graph.json`. Anything missing keeps Obsidian's default.
+pub fn GraphOptions.read(doc: std.json.Value) -> GraphOptions {
+    let o = GraphOptions {}
+    o.search = member(doc, "search", "")
+    o.tags = flag(doc, "showTags", false)
+    o.attachments = flag(doc, "showAttachments", false)
+    o.existing_only = flag(doc, "hideUnresolved", false)
+    o.orphans = flag(doc, "showOrphans", true)
+    o.arrows = flag(doc, "showArrow", false)
+    o.fade = number(doc, "textFadeMultiplier", o.fade)
+    o.node_size = number(doc, "nodeSizeMultiplier", o.node_size)
+    o.line_size = number(doc, "lineSizeMultiplier", o.line_size)
+    o.center = number(doc, "centerStrength", o.center)
+    o.repel = number(doc, "repelStrength", o.repel)
+    o.link = number(doc, "linkStrength", o.link)
+    o.distance = number(doc, "linkDistance", o.distance)
+    if doc.get_view("colorGroups") is .Some(list) {
+        if list is .List { items: groups } {
+            for i in 0..groups.len() {
+                let query = member(groups[i], "query", "")
+                if groups[i].get_view("color") is .Some(c) { o.groups.push((move query, number(c, "rgb", 0.0).to_u32())) }
+            }
+        }
+    }
+    o
+}
+
+priv fn flag(doc: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(v) = doc.get_view(key) else { return fallback }
+    if v is .Bool { value } { value } else { fallback }
+}
+
+priv fn number(doc: std.json.Value, key: str, fallback: f32) -> f32 {
+    let .Some(v) = doc.get_view(key) else { return fallback }
+    match v.as_f64() { .Some(x) => x.to_f32(), .None => fallback }
+}

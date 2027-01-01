@@ -1,0 +1,145 @@
+/// Earlier versions of notes, as in Obsidian's File recovery. Before a save replaces a file's
+/// text, that text is put in bloodmark's own folder, at most once every five minutes per file.
+namespace bloodmark.app
+
+@derive(std.Json, Eq, Show)
+pub struct Version {
+    /// When the text was replaced, in local milliseconds.
+    pub at: i64
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct Past {
+    vault: str
+    path: str
+    /// Oldest first.
+    versions: Vec<Version> = []
+}
+
+const APART: i64 = 300_000
+const KEEP_FOR: i64 = 604_800_000
+const KEEP_MOST: u64 = 50
+
+priv fn past_file(s: State, path: str) -> str { "${s.past}/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${s.vault}\n$path")))}.json" }
+
+priv fn read_past(s: State, path: str) -> Past needs { std.sys.Fs } {
+    let none = Past { vault: s.vault.clone(), path: path.clone() }
+    let text = std.sys.Fs.read_text(past_file(s, path)) catch { std.sys.IoError { .. } => return none, std.Malformed { .. } => return none }
+    let p = std.json.decode<Past>(text) catch { std.json.Bad { .. } => return none }
+    if p.vault == s.vault && p.path == path { p } else { none }
+}
+
+priv fn write_past(s: State, p: Past) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.past)?
+    std.sys.Fs.write_atomic(past_file(s, p.path), std.bytes.of_str(std.json.encode(p)))?
+}
+
+/// Keeps `was`, which is about to be replaced. A failure here never stops the save.
+fn keep_version(mut s: State, path: str, was: str) needs { std.sys.Fs } {
+    if s.past.is_empty() || !s.prefs.history || was.trim().is_empty() { return }
+    let p = read_past(s, path)
+    // What a restore replaces is always kept, however recent the last one is.
+    let now = s.clock
+    let forced = s.keep_next == path
+    if forced { s.keep_next = "" }
+    if !p.versions.is_empty() {
+        let last = p.versions[p.versions.len() - 1].clone()
+        if last.text == was || (!forced && now >= last.at && now - last.at < APART) { return }
+    }
+    p.versions.push(Version { at: now, text: was.clone() })
+    let kept: Vec<Version> = []
+    for i in 0..p.versions.len() {
+        let old = now - p.versions[i].at > KEEP_FOR || p.versions.len() - i > KEEP_MOST
+        if !old { kept.push(p.versions[i].clone()) }
+    }
+    p.versions = move kept
+    write_past(s, p) catch { std.sys.IoError { .. } => say(mut s, "The earlier version of ${bare_name(path)} couldn't be kept") }
+}
+
+/// Lets the versions of a renamed file follow it.
+fn move_versions(s: State, source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.past.is_empty() || source == target { return }
+    let p = read_past(s, source)
+    if p.versions.is_empty() { return }
+    p.path = target.clone()
+    write_past(s, p)?
+    std.sys.Fs.remove(past_file(s, source))?
+}
+
+/// Removes versions older than a week, of every vault, also those of notes that are gone.
+pub fn tidy_versions(s: State, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.past.is_empty() || !std.sys.Fs.exists(s.past)? { return }
+    for f in std.sys.Fs.list(s.past)? {
+        if !f.name.ends_with(".json") { continue }
+        let full = "${s.past}/${f.name}"
+        let text = std.sys.Fs.read_text(full) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        let p = std.json.decode<Past>(text) catch { std.json.Bad { .. } => continue }
+        let kept: Vec<Version> = [v.clone() for v in p.versions if now - v.at <= KEEP_FOR]
+        if kept.is_empty() { std.sys.Fs.remove(full)? } else if kept.len() < p.versions.len() {
+            p.versions = move kept
+            std.sys.Fs.write_atomic(full, std.bytes.of_str(std.json.encode(p)))?
+        }
+    }
+}
+
+/// Opens the dialog; the versions are read right after.
+fn ask_versions(mut s: State, path: str) {
+    s.versions = []
+    s.subject = path.clone()
+    s.pick = 0
+    s.modal = .History
+    s.jobs.push(.Versions { path: path.clone() })
+}
+
+/// Reads the versions of `path`, newest first.
+pub fn show_versions(mut s: State, path: str) needs { std.sys.Fs } {
+    if s.modal != .History || s.subject != path { return }
+    let all = read_past(s, path).versions
+    all.reverse()
+    s.versions = move all
+}
+
+/// Gives the note the text of version `at`. What it says now becomes a version itself.
+fn restore(mut s: State, at: u64) {
+    if at >= s.versions.len() || s.modal != .History { return }
+    let path = s.subject.clone()
+    let text = s.versions[at].text.clone()
+    s.modal = .None
+    s.versions = []
+    if s.index.find_path(path) is .None { say(mut s, "$path isn't there any more"); return }
+    s.flush_all()
+    if s.text_at(path) == text { return }
+    s.keep_next = path.clone()
+    put_text(mut s, path, .Some(move text))
+    say(mut s, "Restored an earlier version of ${bare_name(path)}")
+}
+
+fn history_card(s: State, mut v: ui.View<Msg>, look: Look, tall: f32) {
+    label(mut v, "name", "Earlier versions of ${bare_name(s.subject)}", 15.0, FACE_STRONG, look.text)
+    label(mut v, "about", "The text as it was just before each time. Colored lines aren't in it now.", 12.0, FACE_TEXT, look.faint)
+    let at = std.num.min(s.pick, s.versions.len() - 1)
+    let now: Set<str> = Set.new()
+    for l in s.text_at(s.subject).split("\n") { let _ = now.insert(l.trim_end()) }
+    v.row("both", ui.Box { w: .Fixed(536.0), h: .Fixed(tall), gap: 10.0 }) { mut v =>
+        v.scroll("times", ui.Box { w: .Fixed(174.0), h: .Fixed(tall), gap: 1.0 }) { mut v =>
+            for i in 0..s.versions.len() { item(mut v, look, i, bloodmark.core.moment_text(s.versions[i].at, true), "", 0.0, i == at, 170.0, .Version(i)) }
+        }
+        let page = v.style(ui.Style { bg: .Some(look.bg), radius: 2.0, border_w: 1.0, border: .Some(look.line) })
+        v.scroll("text", ui.Box { w: .Fixed(352.0), h: .Fixed(tall), style: page, pad: ui.Insets.all(10.0) }) { mut v =>
+            let font = ui.Font.sized(13.0, FACE_TEXT)
+            let lines = s.versions[at].text.split("\n")
+            for i in 0..std.num.min(lines.len(), 500) {
+                let ink = if now.contains(lines[i].trim_end()) { look.muted } else { look.accent }
+                let rows = wrap(mut v, lines[i], font, 322.0, 0)
+                v.col_ix(i, ui.Box { w: .Fixed(328.0), h: .Fixed(rows.len().to_f32() * 19.0) }) { mut v => for r in 0..rows.len() { label(mut v, "l$r", rows[r], 13.0, FACE_TEXT, ink) } }
+            }
+        }
+    }
+    v.row("do", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+        pill(mut v, look, "restore", "Restore this version", true, .Restore(at))
+        pill(mut v, look, "copy", "Copy its text", false, .CopyText(s.versions[at].text.clone()))
+        v.space()
+        pill(mut v, look, "close", "Close", false, .Dismiss)
+    }
+}

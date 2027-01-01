@@ -1,0 +1,108 @@
+/// The list of vaults, the welcome window, and the folders and notes set in bloodmark.
+namespace bloodmark.app
+
+priv fn remembered(vault: str) needs { std.sys.Fs } {
+    let s = State.new(vault)
+    s.memory_path = memory_file("/own", vault)
+    s.ready = true
+    remember(mut s)
+}
+
+test "bloodmark lists its own vaults, then those only Obsidian has, without ones that are gone" {
+    provide { std.sys.MemFs } {
+        assert known_vaults("/own").is_empty() && obsidian_vaults("/lib").is_empty()
+        for at in ["/a", "/b", "/c", "/lib/obsidian"] { std.sys.Fs.make_dir_all(at)? }
+        for at in ["/a", "/b", "/gone"] { remembered(at) }
+        put("/own/vaults", "broken.json", "{")?
+        put("/lib/obsidian", "obsidian.json", "{\"vaults\":{\"1\":{\"path\":\"/a\"},\"2\":{\"path\":\"/c\",\"open\":true},\"3\":{\"path\":\"/lost\"}}}")?
+        let own = known_vaults("/own")
+        assert own.len() == 3 && own.contains("/a") && own.contains("/b") && own.contains("/gone")
+        assert obsidian_vaults("/lib") == ["/c", "/a", "/lost"]
+        let s = State.new("/new")
+        list_vaults(mut s, own, obsidian_vaults("/lib"))
+        assert s.vaults.len() == 3 && s.vaults[0] == "/new" && !s.vaults.contains("/gone") && s.others == ["/c"]
+        let labels = [c.label.clone() for c in s.menu_items(.Vaults)]
+        assert labels[0] == "✓ new" && labels.contains("    c (Obsidian)") && labels.contains("New vault…")
+    }
+}
+
+test "a new vault is a folder of its own, and one already there is left as it is" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/Notes")?
+        put("/home/Notes", "A.md", "kept")?
+        let s = State.new("")
+        assert make_vault(mut s, " ~/Documents/bloodmark/ ", "/home") == .Some("/home/Documents/bloodmark") && is_there("/home/Documents/bloodmark")
+        assert make_vault(mut s, "/home/Notes", "/home") == .Some("/home/Notes") && std.sys.Fs.read_text("/home/Notes/A.md")? == "kept"
+        assert s.notice.is_empty()
+        for bad in ["", "Notes", "~", "~/", "/", "/home", "/home/Notes/.."] {
+            s.notice = ""
+            assert make_vault(mut s, bad, "/home") is .None && !s.notice.is_empty()
+        }
+    }
+}
+
+test "the welcome window makes a vault or opens one" {
+    let r = rig("x")
+    r.s = State.new("")
+    r.s.vaults = ["/v/Mine"]
+    r.s.others = ["/v/Theirs"]
+    r.s.query = NEW_VAULT.clone()
+    r.show()
+    let home = ui.key("window").child("hello").child("in")
+    r.press(home.child("new").child("go"))
+    assert r.s.jobs == [Job.MakeVault { path: NEW_VAULT.clone() }]
+    r.s.jobs = []
+    r.press(home.index(1))
+    assert r.s.jobs == [Job.Vault { path: "/v/Theirs" }]
+    r.s.jobs = []
+    r.press(home.child("other").child("pick"))
+    assert r.s.jobs == [Job.Vault { path: "" }]
+    // The keys of an open vault do nothing here.
+    r.key(.Char { ch: 'p' }, ui.Mods { cmd: true })
+    assert r.s.modal == .None
+}
+
+test "folders and notes set in bloodmark stand over Obsidian's until put back" {
+    provide { std.sys.MemFs } {
+        put("/v", ".obsidian/daily-notes.json", "{\"folder\":\"J\",\"template\":\"T/Day\"}")?
+        let s = State.new("/v")
+        absorb(mut s, Sight { epoch: 0, files: [], folders: ["T"], trouble: "", failed: false, config: .Some(read_config("/v")) })
+        assert s.config.daily_folder == "J" && s.config.template_folder == "Templates"
+        let day = bloodmark.core.civil(0)
+        update(mut s, .Settings(.Place { name: "daily_folder", to: .Some(" /Log/../Days/") }))
+        update(mut s, .Settings(.Place { name: "daily_format", to: .Some("") }))
+        assert daily_path(s.config, day) == "Log/Days/1970-01-01.md"
+        update(mut s, .Settings(.Place { name: "daily_folder", to: .Some("") }))
+        assert daily_path(s.config, day) == "1970-01-01.md"
+        update(mut s, .Settings(.Place { name: "template_folder", to: .Some("T") }))
+        assert s.config.template_folder == "T" && s.place_trouble("template_folder").is_empty()
+        update(mut s, .Settings(.Place { name: "template_folder", to: .Some("Nope") }))
+        assert !s.place_trouble("template_folder").is_empty()
+        // What is set is remembered, and the vault's own comes back.
+        assert std.json.decode<Memory>(std.json.encode(s.memory()))?.prefs == s.prefs
+        for p in PLACES { update(mut s, .Settings(.Place { name: p.0.clone(), to: .None })) }
+        assert s.prefs.places.is_empty() && s.config.daily_folder == "J" && s.config.daily_template == "T/Day" && s.config.template_folder == "Templates"
+    }
+}
+
+test "the first note may leave out .md" {
+    let r = rig("x")
+    assert r.s.first_note() is .None
+    update(mut r.s, .Settings(.Place { name: "homepage", to: .Some("Works/B") }))
+    assert r.s.first_note() == .Some("Works/B.md") && r.s.place_trouble("homepage").is_empty()
+    update(mut r.s, .Settings(.Place { name: "homepage", to: .Some("Nowhere") }))
+    assert r.s.first_note() is .None && !r.s.place_trouble("homepage").is_empty()
+}
+
+test "typing a folder in the settings keeps the keys in its box" {
+    let r = rig("x")
+    update(mut r.s, .Show(.Settings))
+    r.show()
+    r.press(ui.key("window").child("modal").child("card").child("tabs").child("notes"))
+    assert r.s.settings == .Notes && r.w.focused() == place_id("daily_folder")
+    r.press(place_id("homepage"))
+    for c in ["A", "b"] { r.send(.Commit { text: c.clone() }) }
+    assert r.w.focused() == place_id("homepage") && r.s.picked_place("homepage") == .Some("Ab")
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None && r.text() == "x"
+}

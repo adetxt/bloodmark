@@ -1,0 +1,88 @@
+/// Maps drawn from the bundled outlines.
+namespace bloodmark.core
+
+const PLAIN: TileInk = TileInk { sea: 0x000000, land: 0x00ff00, line: 0xff0000 }
+
+/// Whether the pixel for a place on tile `z` is land.
+priv fn dry(tile: Vec<u8>, z: u64, lat: f64, lon: f64) -> bool {
+    let (x, y) = on_map(lat, lon)
+    let many = (1u64 << z).to_f64()
+    let (a, b) = (((x * many) % 1.0) * 512.0, ((y * many) % 1.0) * 512.0)
+    tile[(b.to_u64() * TILE_PX + a.to_u64()) * 4 + 1] > 100
+}
+
+test "land and sea are where they should be" {
+    let w = World.read()
+    let world = w.tile(0, 0, 0, PLAIN)
+    assert world.len() == 512 * 512 * 4
+    let land: Vec<(f64, f64)> = [(48.0, 10.0), (0.0, 20.0), (40.0, -100.0), (-25.0, 135.0), (60.0, 100.0), (-10.0, -55.0), (-80.0, 0.0)]
+    for p in land { assert dry(world, 0, p.0, p.1) }
+    let sea: Vec<(f64, f64)> = [(0.0, -30.0), (30.0, -45.0), (0.0, -140.0), (-30.0, 80.0), (35.0, 18.0)]
+    for p in sea { assert !dry(world, 0, p.0, p.1) }
+    // Java from near, on tile 25, 16 of 32 by 32: land in the middle, sea to the north.
+    let (x, y) = on_map(-7.2, 110.0)
+    let near = w.tile(5, (x * 32.0).to_u64(), (y * 32.0).to_u64(), PLAIN)
+    assert dry(near, 5, -7.2, 110.0) && !dry(near, 5, -5.5, 109.0)
+}
+
+test "the Caspian Sea is water and countries have lines between them" {
+    let w = World.read()
+    let (x, y) = on_map(42.0, 51.0)
+    let t = w.tile(4, (x * 16.0).to_u64(), (y * 16.0).to_u64(), PLAIN)
+    assert !dry(t, 4, 42.0, 51.0)
+    let red: u64 = 0
+    for i in 0..TILE_PX * TILE_PX { if t[i * 4] > 200 { red += 1 } }
+    assert red > 100
+}
+
+test "places are named where they are" {
+    let w = World.read()
+    let found = false
+    for p in w.places {
+        assert p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 && !p.name.is_empty()
+        if p.name == "Jakarta" { let (x, y) = on_map(-6.17, 106.83); found = (p.x - x).abs() < 0.002 && (p.y - y).abs() < 0.002 && p.town }
+    }
+    assert found && w.places.len() > 1000
+}
+
+test "coordinates are read as Obsidian reads them" {
+    assert coordinates(.Str("34.13956, -118.38710")) == .Some((34.13956, -118.3871)) && coordinates(.Str("[1.5, 2]")) == .Some((1.5, 2.0))
+    assert coordinates(.List([.Num(1.0), .Num(2.0)])) == .Some((1.0, 2.0)) && coordinates(.List([.Str("1"), .Str("2")])) == .Some((1.0, 2.0))
+    for bad in [Val.Null, .Str(""), .Str("5"), .Str("north, south"), .Str("91, 0"), .Str("0, 181"), .List([]), .Num(4.0), .Str(",")] { assert coordinates(bad) is .None }
+}
+
+const TRIP: str = """
+formulas:
+  spot: location
+views:
+  - type: map
+    name: Trip
+    filters: location
+    coordinates: note.location
+    markerColor: note.color
+    center: "[10, 20]"
+    defaultZoom: 6
+    maxZoom: 9
+    mapHeight: 300
+  - type: map
+    name: Free
+    coordinates: formula.spot
+    center: this.location
+"""
+
+test "a map view finds its markers, colours and middle" {
+    let ix = Index.new()
+    let _ = ix.put("Rome.md", "---\nlocation: 41.9, 12.5\ncolor: red\n---\n", 1)
+    let _ = ix.put("Oslo.md", "---\nlocation:\n  - 59.9\n  - 10.75\ncolor: var(--color-green)\n---\n", 1)
+    let _ = ix.put("None.md", "words", 1)
+    ix.link()
+    let b = parse_base(TRIP)
+    let at = Setting { me: ix.find_path("Rome.md") ?? 9, now: 0, shift: 0 }
+    let one = run_base(b, 0, ix, at)
+    assert one.trouble == "" && one.rows.len() == 2 && one.marks.len() == 2 && one.center == .Some((10.0, 20.0))
+    assert b.views[0].map.zoom == 6.0 && b.views[0].map.most == 9.0 && b.views[0].map.tall == 300.0
+    let (x, y) = on_map(59.9, 10.75)
+    assert one.marks[0].x == x && one.marks[0].y == y && one.marks[1].color == .Some((1.0, 0.0, 0.0, 1.0)) && one.marks[0].color is .Some(_)
+    let two = run_base(b, 1, ix, at)
+    assert two.rows.len() == 3 && two.marks.len() == 2 && two.center == .Some((41.9, 12.5)) && b.views[1].map.zoom < 0.0
+}

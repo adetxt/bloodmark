@@ -1,0 +1,1166 @@
+/// Obsidian Bases: reading a `.base` file, and running one of its views over the vault.
+/// Formulas and filters share one small language, kept as a list of nodes that name each other
+/// by position.
+namespace bloodmark.core
+
+pub fn is_base_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".base") }
+
+/// Files bloodmark opens as text: notes, bases and canvases.
+pub fn is_text_path(path: str) -> bool { is_note_path(path) || is_base_path(path) || is_canvas_path(path) }
+
+@derive(Eq, Show)
+pub enum Val {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    /// Milliseconds since 1970, and whether the time of day matters.
+    Date { ms: i64, time: bool }
+    Span { months: i64, ms: i64 }
+    List(Vec<Val>)
+    /// A file's place in the index.
+    File(u64)
+    Link { target: str, label: str }
+}
+
+/// Why a filter or formula can't be worked out, for the user to read.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str }
+
+priv enum Node {
+    Fixed(Val)
+    Name(str)
+    Member { of: u64, name: str }
+    Index { of: u64, at: u64 }
+    Call { of: u64, args: Vec<u64> }
+    Not(u64)
+    Neg(u64)
+    Pair { op: str, a: u64, b: u64 }
+    Many(Vec<u64>)
+    /// A pattern's place in `Code.patterns`.
+    Pattern(u64)
+}
+
+pub struct Code {
+    priv nodes: Vec<Node>
+    /// Compiled patterns, and whether each is for every match.
+    priv patterns: Vec<(Pattern, bool)>
+    priv root: u64
+    priv trouble: str
+}
+
+priv struct Reader {
+    src: str
+    at: u64
+    nodes: Vec<Node>
+    patterns: Vec<(Pattern, bool)>
+}
+
+priv fn Reader.add(mut r: Reader, move n: Node) -> u64 {
+    r.nodes.push(move n)
+    r.nodes.len() - 1
+}
+
+priv fn Reader.gap(mut r: Reader) { while r.at < r.src.len() && (r.src.byte(r.at) == ' ' || r.src.byte(r.at) == '\n' || r.src.byte(r.at) == '\t') { r.at += 1 } }
+
+priv fn Reader.takes(mut r: Reader, sign: str) -> bool {
+    r.gap()
+    if !at_text(r.src, r.at, sign) { return false }
+    r.at += sign.len()
+    true
+}
+
+priv fn Reader.needs_sign(mut r: Reader, sign: str) fails { Wrong } { if !r.takes(sign) { fail Wrong { why: "Expected $sign in ${r.src}" } } }
+
+/// The signs of each level, loosest first.
+priv fn signs(level: u64) -> Vec<str> {
+    match level { 0 => ["||"], 1 => ["&&"], 2 => ["==", "!="], 3 => [">=", "<=", ">", "<"], 4 => ["+", "-"], _ => ["*", "/", "%"] }
+}
+
+priv fn Reader.pairs(mut r: Reader, level: u64) -> u64 fails { Wrong } {
+    if level == 6 { return r.prefix()? }
+    let a = r.pairs(level + 1)?
+    loop {
+        let found = ""
+        for op in signs(level) { if r.takes(op) { found = op.clone(); break } }
+        if found.is_empty() { return a }
+        let b = r.pairs(level + 1)?
+        a = r.add(.Pair { op: move found, a, b })
+    }
+}
+
+priv fn Reader.prefix(mut r: Reader) -> u64 fails { Wrong } {
+    if r.takes("!") { let of = r.prefix()?; return r.add(.Not(of)) }
+    if r.takes("-") { let of = r.prefix()?; return r.add(.Neg(of)) }
+    let at = r.atom()?
+    loop {
+        if r.takes(".") {
+            r.gap()
+            let name = r.name()
+            if name.is_empty() { fail Wrong { why: "Expected a name after the dot in ${r.src}" } }
+            at = r.add(.Member { of: at, name: move name })
+        } else if r.takes("[") {
+            let key = r.pairs(0)?
+            r.needs_sign("]")?
+            at = r.add(.Index { of: at, at: key })
+        } else if r.takes("(") {
+            let args = r.list(")")?
+            at = r.add(.Call { of: at, args: move args })
+        } else { return at }
+    }
+}
+
+priv fn Reader.list(mut r: Reader, close: str) -> Vec<u64> fails { Wrong } {
+    let out: Vec<u64> = []
+    if r.takes(close) { return out }
+    loop {
+        out.push(r.pairs(0)?)
+        if r.takes(close) { return out }
+        r.needs_sign(",")?
+    }
+}
+
+priv fn Reader.name(mut r: Reader) -> str {
+    let a = r.at
+    while r.at < r.src.len() {
+        let c = r.src.byte(r.at)
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128 || (r.at > a && c >= '0' && c <= '9')
+        if !word { break }
+        r.at += 1
+    }
+    cut(r.src, a, r.at)
+}
+
+priv fn Reader.atom(mut r: Reader) -> u64 fails { Wrong } {
+    r.gap()
+    if r.at >= r.src.len() { fail Wrong { why: "${if r.src.trim().is_empty() { "A formula" } else { r.src.clone() }} is unfinished" } }
+    let c = r.src.byte(r.at)
+    if r.takes("(") { let of = r.pairs(0)?; r.needs_sign(")")?; return of }
+    if r.takes("[") { let all = r.list("]")?; return r.add(.Many(move all)) }
+    if c == '"' || c == '\'' {
+        let out = ""
+        let i = r.at + 1
+        while i < r.src.len() && r.src.byte(i) != c {
+            if r.src.byte(i) == '\\' && i + 1 < r.src.len() {
+                let e = cut(r.src, i + 1, i + 2)
+                out.push(match e { "n" => "\n", "t" => "\t", _ => e.clone() })
+                i += 2
+                continue
+            }
+            let next = std.text.next_grapheme(r.src, i)
+            out.push(cut(r.src, i, next))
+            i = next
+        }
+        if i >= r.src.len() { fail Wrong { why: "A quote is left open in ${r.src}" } }
+        r.at = i + 1
+        return r.add(.Fixed(.Str(move out)))
+    }
+    if c >= '0' && c <= '9' {
+        let a = r.at
+        while r.at < r.src.len() && ((r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9') || (r.src.byte(r.at) == '.' && r.at + 1 < r.src.len() && r.src.byte(r.at + 1) >= '0' && r.src.byte(r.at + 1) <= '9')) { r.at += 1 }
+        let n = std.num.parse_f64(cut(r.src, a, r.at)) catch { std.Malformed { .. } => fail Wrong { why: "${cut(r.src, a, r.at)} isn't a number" } }
+        return r.add(.Fixed(.Num(n)))
+    }
+    if c == '/' {
+        let z = pattern_end(r.src, r.at) ?? fail Wrong { why: "A pattern is left open in ${r.src}" }
+        let src = cut(r.src, r.at + 1, z)
+        r.at = z + 1
+        let (all, ignore, lines, dots) = (false, false, false, false)
+        while r.at < r.src.len() && r.src.byte(r.at) >= 'a' && r.src.byte(r.at) <= 'z' {
+            match cut(r.src, r.at, r.at + 1) { "g" => all = true, "i" => ignore = true, "m" => lines = true, "s" => dots = true, _ => {} }
+            r.at += 1
+        }
+        let made = Pattern.read(src, ignore, lines, dots) catch { regex.Refused { why, .. } => fail Wrong { why: "/$src/ can't be used: $why" } }
+        r.patterns.push((move made, all))
+        return r.add(.Pattern(r.patterns.len() - 1))
+    }
+    let name = r.name()
+    match name {
+        "" => fail Wrong { why: "Can't read ${cut(r.src, r.at, r.src.len())}" }
+        "true" => r.add(.Fixed(.Bool(true)))
+        "false" => r.add(.Fixed(.Bool(false)))
+        "null" => r.add(.Fixed(.Null))
+        _ => r.add(.Name(move name))
+    }
+}
+
+/// Reads a formula. One that can't be read says why when it is used.
+pub fn parse_code(src: str) -> Code {
+    let r = Reader { src: src.clone(), at: 0, nodes: [], patterns: [] }
+    let trouble = ""
+    let root: u64 = 0
+    try {
+        root = r.pairs(0)?
+        r.gap()
+        if r.at < r.src.len() { fail Wrong { why: "Can't read ${cut(r.src, r.at, r.src.len())}" } }
+    } catch { Wrong { why } => trouble = move why }
+    Code { nodes: move r.nodes, patterns: move r.patterns, root, trouble: move trouble }
+}
+
+pub enum Rule {
+    All(Vec<Rule>)
+    Any(Vec<Rule>)
+    None(Vec<Rule>)
+    /// The formula's place in `Base.codes`.
+    Test(u64)
+}
+
+pub struct BaseView {
+    pub kind: str
+    pub name: str
+    pub filter: Rule
+    pub order: Vec<str>
+    /// Property, and whether it runs downwards.
+    pub sort: Vec<(str, bool)>
+    pub group: Option<(str, bool)>
+    pub limit: u64
+    pub sizes: Vec<(str, f32)>
+    pub totals: Vec<(str, str)>
+    /// The property that holds a card's picture, and how wide cards are.
+    pub image: str
+    pub card: f32
+    pub map: MapSpec
+}
+
+/// How a map view looks: Obsidian's names for these are `coordinates`, `center`, `markerColor`,
+/// `defaultZoom`, `minZoom`, `maxZoom` and `mapHeight`.
+pub struct MapSpec {
+    /// The property that says where each file is.
+    pub coords: str = ""
+    pub color: str = ""
+    /// The middle of the map as written, and as a formula.
+    pub center: str = ""
+    priv code: Option<u64> = .None
+    /// Below zero when the view doesn't say.
+    pub zoom: f64 = -1.0
+    pub least: f64 = 0.0
+    pub most: f64 = 18.0
+    pub tall: f32 = 400.0
+}
+
+pub struct Base {
+    pub views: Vec<BaseView>
+    pub trouble: str
+    priv filter: Rule
+    priv codes: Vec<Code>
+    priv formulas: Vec<(str, u64)>
+    priv names: Vec<(str, str)>
+}
+
+priv fn Base.rule(mut b: Base, doc: yaml.Doc, at: Option<yaml.NodeId>) -> Rule {
+    let .Some(id) = at else { return .All([]) }
+    if doc.as_str(id) is .Some(src) {
+        if doc.is_null(id) { return .All([]) }
+        b.codes.push(parse_code(src))
+        return .Test(b.codes.len() - 1)
+    }
+    if doc.get(id, "or") is .Some(k) { return .Any(b.rules(doc, k)) }
+    if doc.get(id, "not") is .Some(k) { return .None(b.rules(doc, k)) }
+    .All(b.rules(doc, doc.get(id, "and") ?? id))
+}
+
+priv fn Base.rules(mut b: Base, doc: yaml.Doc, list: yaml.NodeId) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    if !(doc.kind(list) is .Seq) { return out }
+    let at = doc.first_child(list)
+    while at is .Some(id) {
+        out.push(b.rule(doc, .Some(id)))
+        at = doc.next_child(list, id)
+    }
+    out
+}
+
+priv fn field(doc: yaml.Doc, id: yaml.NodeId, key: str) -> str {
+    let .Some(at) = doc.get(id, key) else { return "" }
+    if doc.is_null(at) { "" } else { doc.as_str(at) ?? "" }
+}
+
+/// The members of a mapping whose values are plain words.
+priv fn words(doc: yaml.Doc, map: Option<yaml.NodeId>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(id) = map else { return out }
+    if !(doc.kind(id) is .Map) { return out }
+    let key = doc.first_child(id)
+    while key is .Some(k) {
+        let .Some(v) = doc.next_sibling(k) else { break }
+        if doc.as_str(k) is .Some(name) { out.push((name, doc.as_str(v) ?? "")) }
+        key = doc.next_child(id, v)
+    }
+    out
+}
+
+/// A property's full name: `status` and `note.status` are the same one.
+pub fn prop_id(id: str) -> str { if id.starts_with("file.") || id.starts_with("formula.") || id.starts_with("note.") { id.clone() } else { "note.$id" } }
+
+priv fn sort_of(doc: yaml.Doc, id: yaml.NodeId) -> Option<(str, bool)> {
+    let prop = field(doc, id, "property")
+    if prop.is_empty() { return .None }
+    .Some((prop_id(prop), std.text.ascii_lower_str(field(doc, id, "direction")) == "desc"))
+}
+
+priv fn number_or(s: str, or: f64) -> f64 { std.num.parse_f64(s) catch { std.Malformed { .. } => or } }
+
+priv fn to_size(s: str) -> f32 { std.num.parse_f64(s).to_f32() catch { std.Malformed { .. } => 0.0 } }
+
+pub fn parse_base(text: str) -> Base {
+    let b = Base { views: [], trouble: "", filter: .All([]), codes: [], formulas: [], names: [] }
+    if !text.trim().is_empty() {
+        let doc = yaml.parse(text) catch { yaml.Error { .. } => { b.trouble = "This base isn't valid YAML"; yaml.Doc.new() } }
+        if doc.root_id() is .Some(root) {
+            b.filter = b.rule(doc, doc.get(root, "filters"))
+            for f in words(doc, doc.get(root, "formulas")) {
+                b.codes.push(parse_code(f.1))
+                b.formulas.push((f.0.clone(), b.codes.len() - 1))
+            }
+            if doc.get(root, "properties") is .Some(all) {
+                for p in words(doc, .Some(all)) {
+                    if doc.get(all, p.0) is .Some(one) { let name = field(doc, one, "displayName"); if !name.is_empty() { b.names.push((prop_id(p.0), move name)) } }
+                }
+            }
+            if doc.get(root, "views") is .Some(list) {
+                let at = if doc.kind(list) is .Seq { doc.first_child(list) } else { Option<yaml.NodeId>.None }
+                while at is .Some(id) {
+                    b.read_view(doc, id)
+                    at = doc.next_child(list, id)
+                }
+            }
+        }
+    }
+    if b.views.is_empty() { b.views.push(BaseView { kind: "table", name: "Table", filter: .All([]), order: [], sort: [], group: .None, limit: 0, sizes: [], totals: [], image: "", card: 0.0, map: MapSpec {} }) }
+    b
+}
+
+priv fn Base.read_view(mut b: Base, doc: yaml.Doc, id: yaml.NodeId) {
+    let kind = field(doc, id, "type")
+    let view = BaseView {
+        kind: if kind.is_empty() { "table" } else { kind.clone() }, name: field(doc, id, "name"), filter: b.rule(doc, doc.get(id, "filters")), order: [], sort: [], group: .None
+        limit: std.num.parse_u64(field(doc, id, "limit")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        sizes: [(prop_id(p.0), to_size(p.1)) for p in words(doc, doc.get(id, "columnSize"))]
+        totals: [(prop_id(p.0), p.1.clone()) for p in words(doc, doc.get(id, "summaries"))]
+        image: field(doc, id, "image"), card: to_size(field(doc, id, "cardSize")), map: MapSpec {}
+    }
+    if kind == "map" {
+        let m = MapSpec { coords: field(doc, id, "coordinates"), color: field(doc, id, "markerColor"), center: field(doc, id, "center") }
+        if doc.get(id, "center") is .Some(at) {
+            if doc.kind(at) is .Seq {
+                let one = doc.first_child(at)
+                while one is .Some(k) { m.center = "${m.center}${if m.center.is_empty() { "" } else { "," }}${doc.as_str(k) ?? ""}"; one = doc.next_child(at, k) }
+            }
+        }
+        if !m.center.is_empty() { b.codes.push(parse_code(m.center)); m.code = .Some(b.codes.len() - 1) }
+        m.zoom = number_or(field(doc, id, "defaultZoom"), -1.0)
+        m.least = number_or(field(doc, id, "minZoom"), 0.0)
+        m.most = number_or(field(doc, id, "maxZoom"), 18.0)
+        m.tall = std.num.clamp<f64>(number_or(field(doc, id, "mapHeight"), 400.0), 100.0, 2000.0).to_f32()
+        view.map = move m
+    }
+    if view.name.is_empty() { view.name = kind }
+    if doc.get(id, "order") is .Some(list) {
+        let at = doc.first_child(list)
+        while at is .Some(k) {
+            if doc.as_str(k) is .Some(p) { view.order.push(prop_id(p)) }
+            at = doc.next_child(list, k)
+        }
+    }
+    if doc.get(id, "sort") is .Some(list) {
+        let at = if doc.kind(list) is .Seq { doc.first_child(list) } else { Option<yaml.NodeId>.None }
+        while at is .Some(k) {
+            if sort_of(doc, k) is .Some(by) { view.sort.push(by.clone()) }
+            at = doc.next_child(list, k)
+        }
+    }
+    if doc.get(id, "groupBy") is .Some(k) { view.group = sort_of(doc, k) }
+    b.views.push(move view)
+}
+
+/// What a column is called.
+pub fn Base.label(b: Base, id: str) -> str {
+    for n in b.names { if n.0 == id { return n.1.clone() } }
+    if id.starts_with("file.") { return "file ${cut(id, 5, id.len())}" }
+    let dot = find_at(id, ".", 0) ?? 0
+    cut(id, dot + 1, id.len())
+}
+
+/// The folder a view is narrowed to with `file.inFolder`, for a new note to go in.
+pub fn Base.home(b: Base, view: u64) -> str {
+    let found = b.home_in(b.views[view].filter)
+    if found.is_empty() { b.home_in(b.filter) } else { found }
+}
+
+priv fn Base.home_in(b: Base, rule: Rule) -> str {
+    match rule {
+        .All(rules) => { for r in rules { let f = b.home_in(r); if !f.is_empty() { return f } } }
+        .Test(at) => {
+            let code: view Code = b.codes[at]
+            if code.trouble.is_empty() && code.nodes[code.root] is .Call { of, args } {
+                if code.nodes[of] is .Member { name: "inFolder", .. } && args.len() == 1 { if code.nodes[args[0]] is .Fixed(.Str(path)) { return path.clone() } }
+            }
+        }
+        _ => {}
+    }
+    ""
+}
+
+pub struct SheetRow {
+    /// The file's place in the index.
+    pub file: u64
+    pub cells: Vec<Val>
+}
+
+pub struct SheetGroup {
+    pub name: str
+    pub first: u64
+    pub count: u64
+}
+
+/// A view worked out: its rows in order, and what to say if it couldn't be.
+pub struct Sheet {
+    pub columns: Vec<str>
+    pub rows: Vec<SheetRow>
+    pub groups: Vec<SheetGroup>
+    pub totals: Vec<str>
+    pub trouble: str
+    /// For a map: where its rows are, and what the view says is its middle.
+    pub marks: Vec<SheetMark> = []
+    pub center: Option<(f64, f64)> = .None
+}
+
+pub struct SheetMark {
+    pub row: u64
+    /// From 0 to 1 across the map and down.
+    pub x: f64
+    pub y: f64
+    pub color: Option<(f32, f32, f32, f32)>
+}
+
+pub fn Sheet.marks_color(s: Sheet, row: u64) -> Option<(f32, f32, f32, f32)> {
+    for m in s.marks { if m.row == row { return m.color } }
+    .None
+}
+
+/// Where and when a base runs. `now` and file times share the vault's clock through `shift`.
+@derive(Copy)
+pub struct Setting {
+    /// The base's own place in the index, or `u64.MAX`.
+    pub me: u64
+    pub now: i64
+    /// Milliseconds to add to UTC.
+    pub shift: i64
+}
+
+priv struct Hand { value: Val, index: u64, acc: Val }
+
+pub fn run_base(b: Base, view: u64, ix: Index, at: Setting) -> Sheet {
+    let v: view BaseView = b.views[view]
+    let out = Sheet { columns: v.order.clone(), rows: [], groups: [], totals: [], trouble: b.trouble.clone() }
+    if out.columns.is_empty() { out.columns.push("file.name") }
+    if !out.trouble.is_empty() { return out }
+    let keyed: Vec<(u64, Vec<Val>)> = []
+    try {
+        for f in 0..ix.files.len() {
+            if !b.passes(ix, at, f, b.filter)? || !b.passes(ix, at, f, v.filter)? { continue }
+            let keys: Vec<Val> = []
+            if v.group is .Some(g) { keys.push(b.cell(ix, at, f, g.0)) }
+            for s in v.sort { keys.push(b.cell(ix, at, f, s.0)) }
+            keyed.push((f, move keys))
+        }
+    } catch { Wrong { why } => { out.trouble = move why; return out } }
+    let down: Vec<bool> = []
+    if v.group is .Some(g) { down.push(g.1) }
+    for s in v.sort { down.push(s.1) }
+    keyed.sort_by { x, y =>
+        for i in 0..down.len() {
+            let (p, q) = (x.1[i].is_blank(), y.1[i].is_blank())
+            // Blanks go last whichever way the column runs.
+            if p != q { return if p { .Greater } else { .Less } }
+            let o = if down[i] { order(ix, y.1[i], x.1[i]) } else { order(ix, x.1[i], y.1[i]) }
+            if o != .Equal { return o }
+        }
+        natural(ix.files[x.0].name, ix.files[y.0].name)
+    }
+    for k in keyed {
+        if v.limit > 0 && out.rows.len() >= v.limit { break }
+        if v.group is .Some(_) {
+            let name = k.1[0].show(ix)
+            let n = out.groups.len()
+            if n == 0 || out.groups[n - 1].name != name { out.groups.push(SheetGroup { name: move name, first: out.rows.len(), count: 1 }) } else { out.groups[n - 1].count += 1 }
+        }
+        out.rows.push(SheetRow { file: k.0, cells: [b.cell(ix, at, k.0, c) for c in out.columns] })
+    }
+    if v.kind == "map" { place_marks(b, v.map, ix, at, mut out) }
+    for i in 0..out.columns.len() {
+        let kind = ""
+        for t in v.totals { if t.0 == out.columns[i] { kind = t.1.clone() } }
+        out.totals.push(if kind.is_empty() { "" } else { total(ix, kind, [r.cells[i].clone() for r in out.rows]) })
+    }
+    out
+}
+
+priv fn place_marks(b: Base, m: MapSpec, ix: Index, at: Setting, mut out: Sheet) {
+    if !m.coords.is_empty() {
+        let (coords, color) = (prop_id(m.coords), prop_id(m.color))
+        for i in 0..out.rows.len() {
+            let .Some(c) = coordinates(b.cell(ix, at, out.rows[i].file, coords)) else { continue }
+            let (x, y) = on_map(c.0, c.1)
+            let said = if m.color.is_empty() { "" } else { b.cell(ix, at, out.rows[i].file, color).show(ix) }
+            out.marks.push(SheetMark { row: i, x, y, color: if said.is_empty() { .None } else { parse_color(said) } })
+        }
+    }
+    out.center = coordinates(.Str(m.center.clone()))
+    if out.center is .None && m.code is .Some(code) {
+        if at.me < ix.files.len() { out.center = coordinates((try b.run(ix, at, at.me, code, 0)).ok() ?? .Null) }
+    }
+}
+
+priv fn Base.passes(b: Base, ix: Index, at: Setting, file: u64, rule: Rule) -> bool fails { Wrong } {
+    match rule {
+        .All(rules) => { for r in rules { if !b.passes(ix, at, file, r)? { return false } }; true }
+        .Any(rules) => { for r in rules { if b.passes(ix, at, file, r)? { return true } }; rules.is_empty() }
+        .None(rules) => { for r in rules { if b.passes(ix, at, file, r)? { return false } }; true }
+        .Test(code) => b.run(ix, at, file, code, 0)?.truthy()
+    }
+}
+
+/// One cell. A formula that fails shows why in its own cell, not across the whole view.
+priv fn Base.cell(b: Base, ix: Index, at: Setting, file: u64, id: str) -> Val {
+    let dot = find_at(id, ".", 0) ?? 0
+    let name = cut(id, dot + 1, id.len())
+    try {
+        match cut(id, 0, dot) {
+            "file" => if name == "name" { .File(file) } else { file_part(ix, at, file, name)? }
+            "formula" => b.formula(ix, at, file, name, 0)?
+            _ => prop(ix, file, name)
+        }
+    } catch { Wrong { why } => .Str("⚠ $why") }
+}
+
+priv fn Base.formula(b: Base, ix: Index, at: Setting, file: u64, name: str, depth: u64) -> Val fails { Wrong } {
+    if depth > 20 { fail Wrong { why: "The formula $name refers to itself" } }
+    for f in b.formulas { if f.0 == name { return b.run(ix, at, file, f.1, depth + 1)? } }
+    fail Wrong { why: "This base has no formula named $name" }
+}
+
+priv fn Base.run(b: Base, ix: Index, at: Setting, file: u64, code: u64, depth: u64) -> Val fails { Wrong } {
+    let c: view Code = b.codes[code]
+    if !c.trouble.is_empty() { fail Wrong { why: c.trouble.clone() } }
+    b.eval(ix, at, file, c, c.root, .None, depth)?
+}
+
+/// What a property's text means: a number, a date, a link, a checkbox or plain words.
+pub fn guess(s: str) -> Val {
+    if s == "true" || s == "false" { return .Bool(s == "true") }
+    if parse_moment(s) is .Some(d) { return .Date { ms: d.0, time: d.1 } }
+    if s.starts_with("[[") && s.ends_with("]]") && s.len() > 4 {
+        let body = cut(s, 2, s.len() - 2)
+        let bar = find_at(body, "|", 0) ?? body.len()
+        let target = cut(body, 0, bar)
+        return .Link { target: target.clone(), label: if bar < body.len() { cut(body, bar + 1, body.len()) } else { move target } }
+    }
+    let c: u8 = if s.is_empty() { ' ' } else { s.byte(0) }
+    if (c >= '0' && c <= '9') || c == '-' || c == '.' { return try { Val.Num(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .Str(s.clone()) } }
+    .Str(s.clone())
+}
+
+pub fn prop(ix: Index, file: u64, name: str) -> Val {
+    for p in ix.notes[file].props {
+        if p.key != name { continue }
+        if p.list { return .List([guess(x) for x in p.values]) }
+        return if p.values.is_empty() { .Null } else { guess(p.values[0]) }
+    }
+    .Null
+}
+
+priv fn names_in(ix: Index, all: Vec<Edge>, back: bool) -> Val {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<Val> = []
+    for e in all { let f = if back { e.source } else { e.target }; if seen.insert(f) { out.push(.File(f)) } }
+    .List(move out)
+}
+
+priv fn file_part(ix: Index, at: Setting, file: u64, name: str) -> Val fails { Wrong } {
+    let f: view File = ix.files[file]
+    match name {
+        "name" => .Str(base_name(f.path))
+        "basename" => {
+            let leaf = base_name(f.path)
+            let dot = leaf.len()
+            for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i } }
+            .Str(cut(leaf, 0, dot))
+        }
+        "path" => .Str(f.path.clone())
+        "folder" => .Str(f.folder.clone())
+        "ext" => {
+            let leaf = base_name(f.path)
+            let dot = leaf.len()
+            for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i + 1 } }
+            .Str(cut(leaf, dot, leaf.len()))
+        }
+        // Only text files are read, so only theirs is known.
+        "size" => if is_text_path(f.path) { .Num(ix.texts[file].len().to_f64()) } else { .Null }
+        "mtime" => .Date { ms: f.modified / 1_000_000 + at.shift, time: true }
+        "ctime" => .Date { ms: f.created / 1_000_000 + at.shift, time: true }
+        "tags" => .List([.Str("#$t") for t in ix.notes[file].tags])
+        "links" | "embeds" => names_in(ix, [e for e in ix.edges if e.source == file], false)
+        "backlinks" => names_in(ix, ix.backlinks(file), true)
+        "file" => .File(file)
+        "properties" => .List([.Str(p.key.clone()) for p in ix.notes[file].props])
+        _ => prop(ix, file, name)
+    }
+}
+
+pub fn Val.is_blank(v: Val) -> bool {
+    match v { .Null => true, .Str(s) => s.is_empty(), .List(l) => l.is_empty(), _ => false }
+}
+
+pub fn Val.truthy(v: Val) -> bool { match v { .Bool(b) => b, .Num(n) => n != 0.0, _ => !v.is_blank() } }
+
+/// A number the way people write it: no trailing zeros, and no rounding dust.
+pub fn number_text(n: f64) -> str {
+    let near = std.f64.round(n * 1.0e9) / 1.0e9
+    if near == std.f64.round(near) && near.abs() < 9.0e15 { "${near.to_i64()}" } else { "$near" }
+}
+
+priv fn span_text(months: i64, ms: i64) -> str {
+    let parts: Vec<str> = []
+    let size = if ms < 0 { 0 - ms } else { ms }
+    if months != 0 { parts.push("$months ${if months == 1 { "month" } else { "months" }}") }
+    for u in [(DAY_MS, "day"), (3_600_000, "hour"), (60_000, "minute"), (1000, "second")] {
+        // The largest unit says enough.
+        if size >= u.0 {
+            let n = ms / u.0
+            parts.push("$n ${u.1}${if n == 1 || n == -1 { "" } else { "s" }}")
+            break
+        }
+    }
+    if parts.is_empty() { "0 seconds" } else { std.text.join(parts, " ") }
+}
+
+pub fn Val.show(v: Val, ix: Index) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => "$b"
+        .Num(n) => number_text(n)
+        .Str(s) => s.clone()
+        .Date { ms, time } => moment_text(ms, time)
+        .Span { months, ms } => span_text(months, ms)
+        .List(all) => std.text.join([x.show(ix) for x in all], ", ")
+        .File(f) => ix.files[f].name.clone()
+        .Link { label, .. } => label.clone()
+    }
+}
+
+priv fn as_number(v: Val) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n)
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Date { ms, .. } => .Some(ms.to_f64())
+        .Span { months, ms } => .Some((months * 30 * DAY_MS + ms).to_f64())
+        .Str(s) => match guess(s.trim()) { .Num(n) => .Some(n), .Date { ms, .. } => .Some(ms.to_f64()), _ => .None }
+        _ => .None
+    }
+}
+
+/// Compares names as people sort them: letter case aside, and `Note 2` before `Note 10`.
+pub fn natural(x: str, y: str) -> std.Ordering {
+    let a = std.text.ascii_lower_str(x)
+    let b = std.text.ascii_lower_str(y)
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len() && j < b.len() {
+        let (p, q) = (a.byte(i), b.byte(j))
+        if p >= '0' && p <= '9' && q >= '0' && q <= '9' {
+            while i < a.len() && a.byte(i) == '0' { i += 1 }
+            while j < b.len() && b.byte(j) == '0' { j += 1 }
+            let (m, n) = (i, j)
+            while i < a.len() && a.byte(i) >= '0' && a.byte(i) <= '9' { i += 1 }
+            while j < b.len() && b.byte(j) >= '0' && b.byte(j) <= '9' { j += 1 }
+            if i - m != j - n { return (i - m).cmp(j - n) }
+            let o = cut(a, m, i).cmp(cut(b, n, j))
+            if o != .Equal { return o }
+            continue
+        }
+        if p != q { return p.cmp(q) }
+        i += 1
+        j += 1
+    }
+    (a.len() - i).cmp(b.len() - j)
+}
+
+priv fn order(ix: Index, a: Val, b: Val) -> std.Ordering {
+    let words = a is .Str(_) || b is .Str(_)
+    if as_number(a) is .Some(x) && as_number(b) is .Some(y) {
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        if !words { return .Equal }
+    }
+    natural(a.show(ix), b.show(ix))
+}
+
+priv fn same(ix: Index, a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Null, _) | (_, .Null) => false
+        (.Str(x), .Str(y)) => x == y
+        (.File(f), .Str(s)) | (.Str(s), .File(f)) => ix.files[f].path == s || ix.files[f].name == s
+        (.File(f), .Link { target, .. }) | (.Link { target, .. }, .File(f)) => ix.resolve(target, ix.files[f].path) == .Some(f)
+        (.Link { target: x, .. }, .Link { target: y, .. }) => x == y
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() { if !same(ix, x[i], y[i]) { return false } }
+            true
+        }
+        _ => if as_number(a) is .Some(x) && as_number(b) is .Some(y) { x == y } else { a.show(ix) == b.show(ix) }
+    }
+}
+
+/// `1 day`, `2w`, `3 hours`; `M` is months and `m` minutes.
+priv fn parse_span(s: str) -> Option<(i64, i64)> {
+    let t = s.trim()
+    let i: u64 = 0
+    while i < t.len() && ((t.byte(i) >= '0' && t.byte(i) <= '9') || t.byte(i) == '.' || (i == 0 && t.byte(i) == '-')) { i += 1 }
+    let n = std.num.parse_f64(cut(t, 0, i)) catch { std.Malformed { .. } => return .None }
+    let unit = cut(t, i, t.len()).trim()
+    let ms: f64 = match unit {
+        "M" | "month" | "months" => return .Some((n.to_i64(), 0))
+        "y" | "year" | "years" => return .Some((n.to_i64() * 12, 0))
+        "w" | "week" | "weeks" => 604_800_000.0
+        "d" | "day" | "days" => 86_400_000.0
+        "h" | "hour" | "hours" => 3_600_000.0
+        "m" | "minute" | "minutes" => 60_000.0
+        "s" | "second" | "seconds" => 1000.0
+        _ => return .None
+    }
+    .Some((0, (n * ms).to_i64()))
+}
+
+priv fn as_span(v: Val) -> Option<(i64, i64)> { match v { .Span { months, ms } => .Some((months, ms)), .Str(s) => parse_span(s), _ => .None } }
+
+priv fn pair(ix: Index, op: str, a: Val, b: Val) -> Val fails { Wrong } {
+    match op {
+        "==" => return .Bool(same(ix, a, b))
+        "!=" => return .Bool(!same(ix, a, b))
+        ">" | "<" | ">=" | "<=" => {
+            if a.is_blank() || b.is_blank() { return .Bool(false) }
+            let o = order(ix, a, b)
+            return .Bool(match op { ">" => o == .Greater, "<" => o == .Less, ">=" => o != .Less, _ => o != .Greater })
+        }
+        _ => {}
+    }
+    if a is .Date { ms, time } && (op == "+" || op == "-") {
+        if b is .Date { ms: other, .. } && op == "-" { return .Span { months: 0, ms: ms - other } }
+        if as_span(b) is .Some(d) {
+            let way: i64 = if op == "+" { 1 } else { -1 }
+            return .Date { ms: shift_months(ms, d.0 * way) + d.1 * way, time: time || d.1 % DAY_MS != 0 }
+        }
+    }
+    if op == "+" && (a is .Str(_) || b is .Str(_)) { return .Str("${a.show(ix)}${b.show(ix)}") }
+    if a.is_blank() || b.is_blank() { return .Null }
+    let .Some(x) = as_number(a) else { fail Wrong { why: "Can't work out ${a.show(ix)} $op ${b.show(ix)}" } }
+    let .Some(y) = as_number(b) else { fail Wrong { why: "Can't work out ${a.show(ix)} $op ${b.show(ix)}" } }
+    let n = match op { "+" => x + y, "-" => x - y, "*" => x * y, "/" => if y == 0.0 { return .Null } else { x / y }, _ => if y == 0.0 { return .Null } else { x - y * std.f64.trunc(x / y) } }
+    if a is .Span { .. } && (b is .Span { .. } || op == "*" || op == "/") && !(b is .Span { .. } && op == "/") { return .Span { months: 0, ms: n.to_i64() } }
+    .Num(n)
+}
+
+priv fn Base.eval(b: Base, ix: Index, at: Setting, file: u64, c: Code, n: u64, hand: Option<Hand>, depth: u64) -> Val fails { Wrong } {
+    match c.nodes[n] {
+        .Fixed(v) => v.clone()
+        .Name(name) => {
+            if hand is .Some(h) { match name { "value" => return h.value.clone(), "index" => return .Num(h.index.to_f64()), "acc" => return h.acc.clone(), _ => {} } }
+            if name == "file" { return .File(file) }
+            if name == "this" { return if at.me < ix.files.len() { .File(at.me) } else { .Null } }
+            prop(ix, file, name)
+        }
+        .Member { of, name } => {
+            if c.nodes[of] is .Name(space) {
+                if space == "note" { return prop(ix, file, name) }
+                if space == "formula" { return b.formula(ix, at, file, name, depth)? }
+            }
+            part(ix, at, b.eval(ix, at, file, c, of, hand, depth)?, name)?
+        }
+        .Index { of, at: key } => {
+            let k = b.eval(ix, at, file, c, key, hand, depth)?
+            if c.nodes[of] is .Name("note") { return prop(ix, file, k.show(ix)) }
+            if c.nodes[of] is .Name("formula") { return b.formula(ix, at, file, k.show(ix), depth)? }
+            let v = b.eval(ix, at, file, c, of, hand, depth)?
+            if v is .List(all) {
+                let i = (as_number(k) ?? -1.0).to_i64()
+                if i < 0 { i += all.len().to_i64() }
+                return if i >= 0 && i.to_u64() < all.len() { all[i.to_u64()].clone() } else { .Null }
+            }
+            part(ix, at, v, k.show(ix))?
+        }
+        .Not(of) => .Bool(!b.eval(ix, at, file, c, of, hand, depth)?.truthy())
+        .Neg(of) => {
+            let v = b.eval(ix, at, file, c, of, hand, depth)?
+            if v is .Null { return .Null }
+            let .Some(x) = as_number(v) else { fail Wrong { why: "${v.show(ix)} isn't a number" } }
+            .Num(0.0 - x)
+        }
+        .Pair { op, a, b: z } => {
+            let x = b.eval(ix, at, file, c, a, hand, depth)?
+            if op == "&&" { return .Bool(x.truthy() && b.eval(ix, at, file, c, z, hand, depth)?.truthy()) }
+            if op == "||" { return .Bool(x.truthy() || b.eval(ix, at, file, c, z, hand, depth)?.truthy()) }
+            pair(ix, op, x, b.eval(ix, at, file, c, z, hand, depth)?)?
+        }
+        .Many(all) => {
+            let out: Vec<Val> = []
+            for i in all { out.push(b.eval(ix, at, file, c, i, hand, depth)?) }
+            .List(move out)
+        }
+        .Call { of, args } => {
+            if c.nodes[of] is .Name("if") {
+                if args.len() < 2 { fail Wrong { why: "if needs a test and a value" } }
+                if b.eval(ix, at, file, c, args[0], hand, depth)?.truthy() { return b.eval(ix, at, file, c, args[1], hand, depth)? }
+                return if args.len() > 2 { b.eval(ix, at, file, c, args[2], hand, depth)? } else { .Null }
+            }
+            if c.nodes[of] is .Member { of: owner, name } && (name == "filter" || name == "map" || name == "reduce") && !args.is_empty() {
+                let all: Vec<Val> = match b.eval(ix, at, file, c, owner, hand, depth)? { .List(l) => l.clone(), .Null => [], v => [v.clone()] }
+                let out: Vec<Val> = []
+                let acc: Val = if args.len() > 1 { b.eval(ix, at, file, c, args[1], hand, depth)? } else { .Null }
+                for i in 0..all.len() {
+                    let got = b.eval(ix, at, file, c, args[0], .Some(Hand { value: all[i].clone(), index: i, acc: acc.clone() }), depth)?
+                    if name == "map" { out.push(move got) } else if name == "reduce" { acc = move got } else if got.truthy() { out.push(all[i].clone()) }
+                }
+                return if name == "reduce" { acc } else { .List(move out) }
+            }
+            if c.nodes[of] is .Member { of: owner, name } {
+                if c.nodes[owner] is .Pattern(p) {
+                    if name != "matches" || args.is_empty() { fail Wrong { why: "A pattern can only be asked whether it matches(…)" } }
+                    let text = b.eval(ix, at, file, c, args[0], hand, depth)?
+                    return .Bool(!(text is .Null) && found_in(c.patterns[p].0, text.show(ix))?)
+                }
+                if (name == "replace" || name == "split") && !args.is_empty() {
+                    if c.nodes[args[0]] is .Pattern(p) {
+                        let text = b.eval(ix, at, file, c, owner, hand, depth)?.show(ix)
+                        if name == "split" { return .List(split_by(c.patterns[p].0, text)?) }
+                        let with = if args.len() > 1 { b.eval(ix, at, file, c, args[1], hand, depth)?.show(ix) } else { "" }
+                        return .Str(swap_by(c.patterns[p].0, text, with, c.patterns[p].1)?)
+                    }
+                }
+            }
+            let given: Vec<Val> = []
+            for a in args { given.push(b.eval(ix, at, file, c, a, hand, depth)?) }
+            if c.nodes[of] is .Name(name) { return global(ix, at, name, given)? }
+            if c.nodes[of] is .Member { of: owner, name } { return method(ix, at, file, b.eval(ix, at, file, c, owner, hand, depth)?, name, given)? }
+            fail Wrong { why: "Only a named function can be called" }
+        }
+        .Pattern(_) => fail Wrong { why: "A pattern can be used with matches, replace and split" }
+    }
+}
+
+const TOO_SLOW: str = "This pattern takes too long"
+
+priv fn found_in(p: Pattern, text: str) -> bool fails { Wrong } { p.finds(text) catch { Slow {} => fail Wrong { why: TOO_SLOW.clone() } } }
+
+priv fn matches_in(p: Pattern, text: str) -> Vec<Vec<Option<(u64, u64)>>> fails { Wrong } { p.all(text) catch { Slow {} => fail Wrong { why: TOO_SLOW.clone() } } }
+
+priv fn split_by(p: Pattern, text: str) -> Vec<Val> fails { Wrong } {
+    let out: Vec<Val> = []
+    let from: u64 = 0
+    for c in matches_in(p, text)? {
+        let (lo, hi) = c[0] ?? continue
+        if hi == lo { continue }
+        out.push(.Str(cut(text, from, lo)))
+        from = hi
+    }
+    out.push(.Str(cut(text, from, text.len())))
+    out
+}
+
+/// `text` with the first match, or every one, replaced; `$$1` to `$$9` and `$$&` stand for what matched.
+priv fn swap_by(p: Pattern, text: str, with: str, all: bool) -> str fails { Wrong } {
+    let out = ""
+    let from: u64 = 0
+    for c in matches_in(p, text)? {
+        let whole = c[0] ?? break
+        out.push(cut(text, from, whole.0))
+        let i: u64 = 0
+        while i < with.len() {
+            let next = std.text.next_grapheme(with, i)
+            if with.byte(i) == '$' && i + 1 < with.len() {
+                let d = with.byte(i + 1)
+                let n: u64 = if d == '&' { 0 } else if d >= '1' && d <= '9' { (d - '0').to_u64() } else { 99 }
+                if n < 99 {
+                    if n < c.len() { if c[n] is .Some(g) { out.push(cut(text, g.0, g.1)) } }
+                    i += 2
+                    continue
+                }
+            }
+            out.push(cut(with, i, next))
+            i = next
+        }
+        from = whole.1
+        if !all { break }
+    }
+    out.push(cut(text, from, text.len()))
+    out
+}
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.is_char_boundary(i) { n += 1 } }
+    n
+}
+
+priv fn part(ix: Index, at: Setting, v: Val, name: str) -> Val fails { Wrong } {
+    match v {
+        .File(f) => file_part(ix, at, f, name)?
+        .Null => .Null
+        .Str(s) if name == "length" => .Num(letters(s).to_f64())
+        .List(l) if name == "length" => .Num(l.len().to_f64())
+        .Date { ms, .. } => {
+            let d = civil(ms)
+            match name {
+                "year" => .Num(d.date.year.to_f64())
+                "month" => .Num(d.date.month.to_f64())
+                "day" => .Num(d.date.day.to_f64())
+                "hour" => .Num(d.time.hour.to_f64())
+                "minute" => .Num(d.time.minute.to_f64())
+                "second" => .Num(d.time.second.to_f64())
+                "millisecond" => .Num(((ms - day_of(ms) * DAY_MS) % 1000).to_f64())
+                _ => fail Wrong { why: "A date has no $name" }
+            }
+        }
+        .Span { .. } => {
+            let all = as_number(v) ?? 0.0
+            match name {
+                "days" => .Num(all / 86_400_000.0)
+                "hours" => .Num(all / 3_600_000.0)
+                "minutes" => .Num(all / 60_000.0)
+                "seconds" => .Num(all / 1000.0)
+                "milliseconds" => .Num(all)
+                _ => fail Wrong { why: "A duration has no $name" }
+            }
+        }
+        _ => fail Wrong { why: "${v.show(ix)} has no $name" }
+    }
+}
+
+priv fn global(ix: Index, at: Setting, name: str, args: Vec<Val>) -> Val fails { Wrong } {
+    let first: Val = if args.is_empty() { .Null } else { args[0].clone() }
+    match name {
+        "now" => .Date { ms: at.now, time: true }
+        "today" => .Date { ms: day_of(at.now) * DAY_MS, time: false }
+        "date" => match first {
+            .Str(s) => match parse_moment(s) { .Some(d) => .Date { ms: d.0, time: d.1 }, .None => fail Wrong { why: "$s isn't a date" } }
+            _ => first
+        }
+        "duration" => match as_span(first) { .Some(d) => .Span { months: d.0, ms: d.1 }, .None => fail Wrong { why: "${first.show(ix)} isn't a duration" } }
+        "number" => match as_number(first) { .Some(n) => .Num(n), .None => .Null }
+        "list" => if first is .List(_) { first } else if first is .Null { .List([]) } else { .List([move first]) }
+        "link" => {
+            let target = match first { .File(f) => ix.files[f].path.clone(), .Link { target, .. } => target.clone(), _ => first.show(ix) }
+            .Link { label: if args.len() > 1 { args[1].show(ix) } else { strip_md(base_name(target)) }, target: move target }
+        }
+        "file" => match first {
+            .Link { target, .. } | .Str(target) => match ix.resolve(target, "") { .Some(f) => .File(f), .None => .Null }
+            _ => first
+        }
+        "min" | "max" => {
+            let best: Option<f64> = .None
+            for a in args { if as_number(a) is .Some(n) { best = .Some(match best { .Some(m) => if (n < m) == (name == "min") { n } else { m }, .None => n }) } }
+            match best { .Some(n) => .Num(n), .None => .Null }
+        }
+        "escapeHTML" | "html" | "icon" | "image" => first
+        _ => fail Wrong { why: "bloodmark doesn't know the function $name" }
+    }
+}
+
+priv fn holds(ix: Index, v: Val, want: Val) -> bool {
+    match v {
+        .List(all) => { for x in all { if same(ix, x, want) { return true } }; false }
+        .Str(s) => s.contains(want.show(ix))
+        _ => false
+    }
+}
+
+/// Whether `v` holds every one of `wants`, or any of them.
+priv fn holds_many(ix: Index, v: Val, wants: Vec<Val>, all: bool) -> bool {
+    for w in wants { if holds(ix, v, w) != all { return !all } }
+    all
+}
+
+priv fn to_num(v: Option<Val>, fallback: f64) -> f64 { match v { .Some(x) => as_number(x) ?? fallback, .None => fallback } }
+
+priv fn slice_range(args: Vec<Val>, len: u64) -> (u64, u64) {
+    let n = len.to_i64()
+    let a = to_num(args.get_cloned(0), 0.0).to_i64()
+    let z = to_num(args.get_cloned(1), n.to_f64()).to_i64()
+    if a < 0 { a += n }
+    if z < 0 { z += n }
+    let from = std.num.clamp<i64>(a, 0, n)
+    (from.to_u64(), std.num.clamp<i64>(z, from, n).to_u64())
+}
+
+priv fn method(ix: Index, at: Setting, file: u64, v: Val, name: str, args: Vec<Val>) -> Val fails { Wrong } {
+    let first: Val = if args.is_empty() { .Null } else { args[0].clone() }
+    match name {
+        "isEmpty" => return .Bool(v.is_blank())
+        "isTruthy" => return .Bool(v.truthy())
+        "toString" => return .Str(v.show(ix))
+        "isType" => return .Bool(first.show(ix) == (match v { .Null => "null", .Bool(_) => "boolean", .Num(_) => "number", .Str(_) => "string", .Date { .. } => "date", .Span { .. } => "duration", .List(_) => "list", .File(_) => "file", .Link { .. } => "link" }))
+        "contains" => return .Bool(holds(ix, v, first))
+        "containsAny" => return .Bool(holds_many(ix, v, args, false))
+        "containsAll" => return .Bool(holds_many(ix, v, args, true))
+        _ => {}
+    }
+    match v {
+        .Null => return .Null
+        .File(f) => match name {
+            "hasTag" => {
+                for a in args {
+                    let tag = std.text.ascii_lower_str(a.show(ix))
+                    if ix.has_tag(f, if tag.starts_with("#") { cut(tag, 1, tag.len()) } else { move tag }) { return .Bool(true) }
+                }
+                return .Bool(false)
+            }
+            "inFolder" => {
+                let dir = first.show(ix)
+                while dir.ends_with("/") { dir = cut(dir, 0, dir.len() - 1) }
+                return .Bool(dir.is_empty() || inside(ix.files[f].folder, dir))
+            }
+            "hasProperty" => {
+                let key = first.show(ix)
+                for p in ix.notes[f].props { if p.key == key { return .Bool(true) } }
+                return .Bool(false)
+            }
+            "hasLink" => {
+                let to: Option<u64> = match first { .File(t) => .Some(t), .Link { target, .. } => ix.resolve(target, ix.files[f].path), _ => ix.resolve(first.show(ix), ix.files[f].path) }
+                for e in ix.edges { if e.source == f && to == .Some(e.target) { return .Bool(true) } }
+                return .Bool(false)
+            }
+            "asLink" => return .Link { target: ix.files[f].path.clone(), label: if first is .Null { ix.files[f].name.clone() } else { first.show(ix) } }
+            _ => {}
+        }
+        .Link { target, .. } => match name {
+            "asFile" => return match ix.resolve(target, ix.files[file].path) { .Some(f) => .File(f), .None => .Null }
+            "linksTo" => return .Bool(same(ix, first, v))
+            _ => {}
+        }
+        .Num(n) => {
+            let scale = std.f64.pow(10.0, to_num(args.get_cloned(0), 0.0))
+            match name {
+                "abs" => return .Num(n.abs())
+                "ceil" => return .Num(std.f64.ceil(n))
+                "floor" => return .Num(std.f64.floor(n))
+                "round" => return .Num(std.f64.round(n * scale) / scale)
+                "toFixed" => {
+                    let digits = to_num(args.get_cloned(0), 0.0).to_u64()
+                    let s = number_text(std.f64.round(n * scale) / scale)
+                    let dot = find_at(s, ".", 0) ?? s.len()
+                    if digits > 0 && dot == s.len() { s.push(".") }
+                    while digits > 0 && s.len() < dot + 1 + digits { s.push("0") }
+                    return .Str(move s)
+                }
+                _ => {}
+            }
+        }
+        .Date { ms, time } => match name {
+            "format" => return .Str(format_date(civil(ms), first.show(ix)))
+            "date" => return .Date { ms: day_of(ms) * DAY_MS, time: false }
+            "time" => return .Str(format_date(civil(ms), "HH:mm:ss"))
+            "relative" => {
+                let gap = if time { ms - at.now } else { ms - day_of(at.now) * DAY_MS }
+                if gap == 0 { return .Str(if time { "now" } else { "today" }) }
+                return .Str(if gap > 0 { "in ${span_text(0, gap)}" } else { "${span_text(0, 0 - gap)} ago" })
+            }
+            _ => {}
+        }
+        .List(all) => match name {
+            "join" => return .Str(std.text.join([x.show(ix) for x in all], if args.is_empty() { ", " } else { first.show(ix) }))
+            "reverse" => return .List([all[all.len() - 1 - i].clone() for i in 0..all.len()])
+            "sort" => { let out = all.clone(); out.sort_by { x, y => order(ix, x, y) }; return .List(move out) }
+            "unique" => {
+                let out: Vec<Val> = []
+                for x in all { if !holds(ix, .List(out.clone()), x) { out.push(x.clone()) } }
+                return .List(move out)
+            }
+            "flat" => {
+                let out: Vec<Val> = []
+                for x in all { if x is .List(inner) { for y in inner { out.push(y.clone()) } } else { out.push(x.clone()) } }
+                return .List(move out)
+            }
+            "slice" => { let (a, z) = slice_range(args, all.len()); return .List(all.slice(a, z)) }
+            "sum" | "mean" | "average" => {
+                let sum: f64 = 0.0
+                for x in all { sum += as_number(x) ?? 0.0 }
+                return if name == "sum" { .Num(sum) } else if all.is_empty() { .Null } else { .Num(sum / all.len().to_f64()) }
+            }
+            _ => {}
+        }
+        .Str(s) => match name {
+            "startsWith" => return .Bool(s.starts_with(first.show(ix)))
+            "endsWith" => return .Bool(s.ends_with(first.show(ix)))
+            "lower" => return .Str(std.text.ascii_lower_str(s))
+            "trim" => return .Str(s.trim())
+            "title" => {
+                let out = ""
+                let fresh = true
+                for i in 0..s.len() {
+                    let one = s.byte(i)
+                    if fresh && one >= 'a' && one <= 'z' { out.push(cut("ABCDEFGHIJKLMNOPQRSTUVWXYZ", (one - 'a').to_u64(), (one - 'a').to_u64() + 1)) }
+                    else if s.is_char_boundary(i) { let e = i + 1; while !s.is_char_boundary(e) { e += 1 }; out.push(cut(s, i, e)) }
+                    fresh = one == ' '
+                }
+                return .Str(move out)
+            }
+            "replace" => return .Str(s.replace(first.show(ix), if args.len() > 1 { args[1].show(ix) } else { "" }))
+            "split" => return .List([.Str(x.clone()) for x in s.split(first.show(ix))])
+            "repeat" => { let out = ""; for _i in 0..std.num.min<u64>(to_num(args.get_cloned(0), 0.0).to_u64(), 1000) { out.push(s) }; return .Str(move out) }
+            "slice" => {
+                let (a, z) = slice_range(args, s.len())
+                return .Str(cut(s, s.floor_char_boundary(a), s.floor_char_boundary(z)))
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    fail Wrong { why: "bloodmark doesn't know the function $name for ${if v.show(ix).is_empty() { "this" } else { v.show(ix) }}" }
+}
+
+/// The figure under a column.
+priv fn total(ix: Index, kind: str, cells: Vec<Val>) -> str {
+    let nums: Vec<f64> = []
+    let dates = false
+    let filled: u64 = 0
+    let ticked: u64 = 0
+    let kinds: Set<str> = Set.new()
+    for c in cells {
+        if c.is_blank() { continue }
+        filled += 1
+        let _ = kinds.insert(c.show(ix))
+        if c is .Bool(true) { ticked += 1 }
+        if c is .Date { .. } { dates = true }
+        if as_number(c) is .Some(n) { nums.push(n) }
+    }
+    match kind {
+        "Filled" => return "$filled"
+        "Empty" => return "${cells.len() - filled}"
+        "Unique" => return "${kinds.len()}"
+        "Checked" => return "$ticked"
+        "Unchecked" => return "${filled - ticked}"
+        _ => {}
+    }
+    if nums.is_empty() { return "" }
+    nums.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = nums.len()
+    let sum: f64 = 0.0
+    for x in nums { sum += x }
+    let mean = sum / n.to_f64()
+    match kind {
+        "Sum" => number_text(sum)
+        "Average" => figure(mean, dates)
+        "Min" | "Earliest" => figure(nums[0], dates)
+        "Max" | "Latest" => figure(nums[n - 1], dates)
+        "Median" => figure((nums[(n - 1) / 2] + nums[n / 2]) / 2.0, dates)
+        "Range" => if dates { span_text(0, (nums[n - 1] - nums[0]).to_i64()) } else { number_text(nums[n - 1] - nums[0]) }
+        "Stddev" => {
+            let far: f64 = 0.0
+            for x in nums { far += (x - mean) * (x - mean) }
+            number_text(std.f64.round(std.f64.sqrt(far / n.to_f64()) * 100.0) / 100.0)
+        }
+        _ => ""
+    }
+}
+
+priv fn figure(n: f64, date: bool) -> str { if date { moment_text(n.to_i64(), false) } else { number_text(std.f64.round(n * 100.0) / 100.0) } }

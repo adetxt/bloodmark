@@ -1,0 +1,136 @@
+/// Which vaults there are: bloodmark's own list, Obsidian's, and the window that asks for the first.
+namespace bloodmark.app
+
+/// What the welcome window suggests for a new vault.
+pub const NEW_VAULT: str = "~/Documents/bloodmark"
+
+@derive(Eq, Show)
+pub enum HelloMsg {
+    /// The folder for a new vault, as typed.
+    Path(str)
+    Make
+}
+
+/// The vaults opened in bloodmark, the last one used first. `home` is bloodmark's own folder, where
+/// there is a file for each.
+pub fn known_vaults(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list("$home/vaults") catch { std.sys.IoError { .. } => return [] } {
+        if !e.name.ends_with(".json") { continue }
+        let at = "$home/vaults/${e.name}"
+        let path = member(json_file(at), "vault", "")
+        if path.is_empty() { continue }
+        let used = std.sys.Fs.stat(at) catch { std.sys.IoError { .. } => continue }
+        found.push((used.modified.ns, move path))
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    [f.1.clone() for f in found]
+}
+
+/// The vaults Obsidian knows, the one it has open first. `library` is the user's Application Support.
+pub fn obsidian_vaults(library: str) -> Vec<str> needs { std.sys.Fs } {
+    let doc = json_file("$library/obsidian/obsidian.json")
+    let .Some(vaults) = doc.get_view("vaults") else { return [] }
+    let open: Vec<str> = []
+    let rest: Vec<str> = []
+    if vaults is .Object { values, .. } {
+        for i in 0..values.len() {
+            let path = member(values[i], "path", "")
+            if path.is_empty() { continue }
+            if values[i].get_view("open") is .Some(_) { open.push(move path) } else { rest.push(move path) }
+        }
+    }
+    for path in rest { open.push(path.clone()) }
+    open
+}
+
+/// Whether `path` is a folder that is there now.
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+/// Gives the state its list of vaults: bloodmark's own, then those only Obsidian knows.
+pub fn list_vaults(mut s: State, own: Vec<str>, theirs: Vec<str>) needs { std.sys.Fs } {
+    s.vaults = if s.vault.is_empty() || own.contains(s.vault) { [] } else { [s.vault.clone()] }
+    s.others = []
+    for path in own { if is_there(path) { s.vaults.push(path.clone()) } }
+    for path in theirs { if !s.vaults.contains(path) && is_there(path) { s.others.push(path.clone()) } }
+}
+
+/// Makes the folder typed for a new vault, where `~` is `home`. One that is there already is used as
+/// it is. Returns the folder, or nothing after saying why not.
+pub fn make_vault(mut s: State, typed: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let path = typed.trim()
+    if path.starts_with("~/") { path = "$home/${bloodmark.core.cut(path, 2, path.len())}" }
+    if !path.starts_with("/") { say(mut s, "start the folder with ~/ or /"); return .None }
+    path = std.path.normalize(path)
+    while path.len() > 1 && path.ends_with("/") { path = bloodmark.core.cut(path, 0, path.len() - 1) }
+    // Everything in the folder is read, so not all of the disk or of the home folder.
+    if path == "/" || path == home { say(mut s, "a vault needs a folder of its own"); return .None }
+    if is_there(path) { return .Some(move path) }
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => { say(mut s, "couldn't make $path"); return .None } }
+    .Some(move path)
+}
+
+fn on_hello(mut s: State, move what: HelloMsg) {
+    match move what {
+        .Path(to) => { s.query = move to; s.notice = "" }
+        .Make => s.jobs.push(.MakeVault { path: s.query.clone() })
+    }
+}
+
+/// The first window: a new vault, or one that is there already.
+fn draw_hello(s: State, mut v: ui.View<Msg>) {
+    let look = s.look()
+    let size = v.vp()
+    let wide = std.num.clamp<f32>(size.w - 160.0, 320.0, 640.0)
+    let back = v.style(ui.Style { bg: .Some(look.bg), clip_children: true })
+    v.col("hello", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: back, pad: ui.Insets { left: 80.0, top: std.num.max<f32>(size.h * 0.13, 48.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(wide), gap: 0.0 }) { mut v =>
+            v.row("lockup", ui.Box { h: .Fixed(76.0), align: .Center, gap: 8.0 }) { mut v =>
+                logo(mut v, "logo", 50.0, look.fill)
+                label(mut v, "name", "BLOODMARK", 56.0, FACE_POSTER, look.fill)
+            }
+            v.spacer("gap1", .Fixed(1.0), .Fixed(14.0))
+            v.row("about", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "a", "your notes are", 14.0, FACE_TEXT, look.text)
+                stamped(mut v, look, "files", "PLAIN FILES", 14.0)
+                label(mut v, "b", "in a folder you pick, called a vault.", 14.0, FACE_TEXT, look.text)
+            }
+            v.spacer("gap2", .Fixed(1.0), .Fixed(36.0))
+            label(mut v, "make", "NEW VAULT", 16.0, FACE_LABEL, look.text)
+            v.spacer("gap3", .Fixed(1.0), .Fixed(10.0))
+            v.row("new", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0 }) { mut v =>
+                let spec = field_style(mut v, look, s.query.is_empty())
+                spec.w = .Fixed(wide - 85.0)
+                spec.h = .Fixed(38.0)
+                v.field("path", NEW_VAULT, s.query, spec) { move q => .Hello(.Path(move q)) }
+                v.on_key(.Enter, ui.Mods {}, .Hello(.Make))
+                start_button(mut v, look, "go", "create", "", .Hello(.Make))
+            }
+            v.spacer("gap4", .Fixed(1.0), .Fixed(8.0))
+            let words = if s.notice.is_empty() { "a folder that is already there is opened as it is." } else { s.notice.clone() }
+            label(mut v, "note", fit(mut v, words, 12.0, FACE_TEXT, wide), 12.0, FACE_TEXT, if s.notice.is_empty() { look.faint } else { look.bad })
+            v.spacer("gap5", .Fixed(1.0), .Fixed(36.0))
+            label(mut v, "have", "OPEN ONE", 16.0, FACE_LABEL, look.text)
+            v.spacer("gap6", .Fixed(1.0), .Fixed(8.0))
+            let room = std.num.clamp<f32>((size.h - 520.0) / 30.0, 1.0, 10.0).to_u64()
+            let own = s.vaults.len()
+            for i in 0..std.num.min(own + s.others.len(), room) {
+                let path = if i < own { s.vaults[i].clone() } else { s.others[i - own].clone() }
+                let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+                v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+                    v.on_click(.OpenVault(path.clone()))
+                    label(mut v, "t", fit(mut v, bloodmark.core.base_name(path), 14.0, FACE_TEXT, wide * 0.35), 14.0, FACE_TEXT, look.accent)
+                    label(mut v, "in", fit(mut v, bloodmark.core.folder_of(path), 12.0, FACE_TEXT, wide * 0.45), 12.0, FACE_TEXT, look.faint)
+                    v.space()
+                    if i >= own { label(mut v, "of", "OBSIDIAN", 11.0, FACE_LABEL, look.faint) }
+                }
+                v.describe_click_label("Open ${bloodmark.core.base_name(path)}")
+            }
+            v.spacer("gap7", .Fixed(1.0), .Fixed(10.0))
+            v.row("other", ui.Box { h: .Fixed(38.0) }) { mut v => start_button(mut v, look, "pick", "open a folder…", "", .OpenVault("")) }
+        }
+    }
+}

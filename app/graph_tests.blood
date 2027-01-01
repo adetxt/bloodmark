@@ -1,0 +1,260 @@
+namespace bloodmark.app
+
+priv fn vault() -> bloodmark.core.Index {
+    let ix = bloodmark.core.Index.new()
+    let _ = ix.put("A.md", "[[B]] [[Gone]] #work", 1)
+    let _ = ix.put("B.md", "![[pic.png]] #Work", 1)
+    let _ = ix.put("Alone.md", "nothing", 1)
+    let _ = ix.put("pic.png", "", 1)
+    let _ = ix.put("unused.png", "", 1)
+    ix.link()
+    ix
+}
+
+priv fn names(o: GraphOptions) -> Vec<str> {
+    let g = Graph.new()
+    g.options = o.clone()
+    g.build(vault())
+    let out = g.names.clone()
+    out.sort()
+    out
+}
+
+priv fn rest(mut g: Graph) -> u64 {
+    let now: u64 = 1
+    let frames: u64 = 0
+    while g.busy && frames < 3000 {
+        now += 16_700_000
+        g.advance(now)
+        frames += 1
+    }
+    frames
+}
+
+priv fn gap(g: Graph, a: u64, b: u64) -> f32 {
+    let (dx, dy) = (g.nodes[a].x - g.nodes[b].x, g.nodes[a].y - g.nodes[b].y)
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+test "the graph shows what Obsidian's settings ask for" {
+    assert names(GraphOptions {}) == ["A.md", "Alone.md", "B.md", "Gone"]
+    assert names(GraphOptions { tags: true, attachments: true, existing_only: true, orphans: false }) == ["#work", "A.md", "B.md", "pic.png"]
+    assert names(GraphOptions { search: "tag:work", existing_only: true }) == ["A.md", "B.md"]
+}
+
+test "graph settings read from graph.json" {
+    let text = """
+{"showTags":true,"hideUnresolved":true,"showOrphans":false,"linkDistance":250,"repelStrength":7.5,"colorGroups":[{"query":"tag:#work ","color":{"a":1,"rgb":14701138}}]}
+"""
+    let o = GraphOptions.read(std.json.Value.parse(text)?)
+    assert o.tags && o.existing_only && !o.orphans && !o.attachments && o.distance == 250.0 && o.repel == 7.5
+    let g = Graph.new()
+    g.options = move o
+    g.build(vault())
+    for n in g.nodes { assert (n.tint == 14701138) == (n.kind == .Note) }
+    assert GraphOptions.read(.Null).orphans
+}
+
+test "the graph settles, stops asking for frames, and fits the view" {
+    for n in [1u64, 2, 45, 700] {
+        let ix = bloodmark.core.Index.new()
+        let hub = ""
+        for i in 0..n {
+            hub.push("[[N$i]] ")
+            let _ = ix.put("N$i.md", "[[N${i / 2}]]", 1)
+        }
+        let _ = ix.put("Hub.md", hub, 1)
+        ix.link()
+        let g = Graph.new()
+        g.build(ix)
+        let frames = rest(mut g)
+        assert frames > 20 && frames < 900
+        for i in 0..g.nodes.len() {
+            let (x, y) = g.at(i)
+            assert x.abs() < 310.0 && y.abs() < 310.0
+        }
+    }
+}
+
+test "linked notes rest near the link distance" {
+    let ix = bloodmark.core.Index.new()
+    let _ = ix.put("A.md", "[[B]]", 1)
+    let _ = ix.put("B.md", "", 1)
+    ix.link()
+    let g = Graph.new()
+    g.build(ix)
+    let _ = rest(mut g)
+    assert gap(g, 0, 1) > 200.0 && gap(g, 0, 1) < 300.0
+}
+
+test "dragging a note pulls its neighbour along, and letting go is not a click" {
+    let ix = bloodmark.core.Index.new()
+    let _ = ix.put("A.md", "[[B]]", 1)
+    let _ = ix.put("B.md", "", 1)
+    ix.link()
+    let g = Graph.new()
+    g.build(ix)
+    let _ = rest(mut g)
+    let (x, y) = g.at(0)
+    let was = g.nodes[1].x
+    g.press(x, y)
+    assert g.held == 0
+    g.point(x + 400.0, y)
+    let now: u64 = 1_000_000_000_000
+    for _i in 0..120 {
+        now += 16_700_000
+        g.advance(now)
+    }
+    assert g.nodes[1].x > was + 100.0
+    let (hx, hy) = g.at(0)
+    assert (hx - x - 400.0).abs() < 1.0 && (hy - y).abs() < 1.0
+    assert g.release() == NOBODY
+    assert rest(mut g) < 900
+    let (cx, cy) = g.at(1)
+    g.press(cx, cy)
+    assert g.release() == 1
+}
+
+test "zoom keeps the point under the pointer still, and panning glides to a stop" {
+    let g = Graph.new()
+    g.build(vault())
+    let _ = rest(mut g)
+    let before = (120.0 - g.ox) / g.scale
+    g.zoom(120.0, -40.0, 1.6)
+    let _ = rest(mut g)
+    assert ((120.0 - g.ox) / g.scale - before).abs() < 0.5
+    g.press(9000.0, 9000.0)
+    assert g.panning
+    let ox = g.ox
+    g.point(9030.0, 9000.0)
+    assert (g.ox - ox - 30.0).abs() < 0.01
+    let _ = g.release()
+    let _ = rest(mut g)
+    assert g.ox > ox + 60.0 && g.ox < ox + 300.0
+}
+
+test "hovering lights a note and its links and dims the rest" {
+    let g = Graph.new()
+    g.build(vault())
+    let _ = rest(mut g)
+    let a = NOBODY
+    let alone = NOBODY
+    for i in 0..g.names.len() {
+        if g.names[i] == "A.md" { a = i }
+        if g.names[i] == "Alone.md" { alone = i }
+    }
+    let (x, y) = g.at(a)
+    g.point(x, y)
+    let _ = rest(mut g)
+    assert g.hover == a && g.lift > 0.95 && g.nodes[alone].glow < 0.05 && g.nodes[a].glow > 0.95
+    g.point(5000.0, 5000.0)
+    let _ = rest(mut g)
+    assert g.lit == NOBODY && g.nodes[alone].glow > 0.95
+}
+
+test "an edit to the vault leaves the layout where it was" {
+    let ix = vault()
+    let g = Graph.new()
+    g.build(ix)
+    let _ = rest(mut g)
+    let was = g.nodes[0]
+    let _ = ix.put("New.md", "[[A]]", 2)
+    ix.link()
+    g.build(ix)
+    assert g.nodes[0].x == was.x && g.nodes[0].y == was.y && g.heat < 0.5
+}
+
+/// A chain with a side link: A -> B -> C -> D, and E -> A, and B <-> E.
+priv fn chain() -> bloodmark.core.Index {
+    let ix = bloodmark.core.Index.new()
+    let _ = ix.put("A.md", "[[B]]", 1, 50)
+    let _ = ix.put("B.md", "[[C]] [[E]]", 1, 40)
+    let _ = ix.put("C.md", "[[D]] #deep", 1, 30)
+    let _ = ix.put("D.md", "", 1, 20)
+    let _ = ix.put("E.md", "[[A]] [[B]]", 1, 10)
+    ix.link()
+    ix
+}
+
+priv fn around(note: str, o: GraphOptions) -> (Vec<str>, u64) {
+    let g = Graph.small()
+    g.options = o.clone()
+    g.focus = note.clone()
+    g.build(chain())
+    let out = g.names.clone()
+    out.sort()
+    (move out, g.links.len())
+}
+
+test "a local graph follows depth and direction" {
+    assert around("A.md", GraphOptions {}) == (["A.md", "B.md", "E.md"], 2)
+    assert around("A.md", GraphOptions { neighbors: true }) == (["A.md", "B.md", "E.md"], 3)
+    assert around("A.md", GraphOptions { incoming: false }) == (["A.md", "B.md"], 1)
+    assert around("A.md", GraphOptions { outgoing: false }) == (["A.md", "E.md"], 1)
+    assert around("A.md", GraphOptions { depth: 2 }).0 == ["A.md", "B.md", "C.md", "E.md"]
+    assert around("C.md", GraphOptions { tags: true }).0 == ["#deep", "B.md", "C.md", "D.md"]
+    let alone = bloodmark.core.Index.new()
+    let _ = alone.put("Solo.md", "", 1)
+    alone.link()
+    let g = Graph.small()
+    g.options.orphans = false
+    g.focus = "Solo.md"
+    g.build(alone)
+    assert g.names == ["Solo.md"]
+}
+
+test "the time-lapse adds notes oldest first and ends with the same graph" {
+    let ix = chain()
+    let g = Graph.new()
+    g.options.tags = true
+    g.build(ix)
+    let (nodes, links) = (g.nodes.len(), g.links.len())
+    let _ = rest(mut g)
+    g.start_film(ix)
+    assert g.nodes.is_empty() && g.busy
+    let now: u64 = 1_000_000_000_000
+    let most: u64 = 0
+    while g.film is .Some(_) {
+        now += 16_700_000
+        g.advance(now)
+        assert g.nodes.len() >= most
+        most = g.nodes.len()
+        for l in g.links { assert l.0 < g.nodes.len() && l.1 < g.nodes.len() }
+    }
+    assert g.names == ["E.md", "D.md", "C.md", "#deep", "B.md", "A.md"]
+    assert g.nodes.len() == nodes && g.links.len() == links
+    // About five seconds, the shortest it runs.
+    let seconds = (now - 1_000_000_000_000) / 1_000_000_000
+    assert seconds >= 4 && seconds <= 6
+    assert rest(mut g) < 900
+    for p in g.nodes { assert p.glow > 0.95 && p.degree > 0 }
+}
+
+test "the time-lapse can be skipped, and an edit during it loses nothing" {
+    let ix = chain()
+    let g = Graph.new()
+    g.build(ix)
+    let n = g.nodes.len()
+    g.start_film(ix)
+    g.advance(1)
+    g.answer(ix, .Film)
+    assert g.film is .None && g.nodes.len() == n
+    g.start_film(ix)
+    let _ = ix.put("F.md", "[[A]]", 2, 60)
+    ix.link()
+    g.build(ix)
+    assert g.film is .None && g.nodes.len() == n + 1
+}
+
+test "saving a note without changing its links leaves the layout still" {
+    let ix = chain()
+    let g = Graph.new()
+    g.build(ix)
+    let _ = rest(mut g)
+    let (x, heat) = (g.nodes[2].x, g.heat)
+    let _ = ix.put("A.md", "more words [[B]]", 2)
+    ix.link()
+    g.build(ix)
+    assert !g.busy && g.heat == heat && g.nodes[2].x == x
+    assert ix.files[0].created == 50
+}

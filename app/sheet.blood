@@ -1,0 +1,241 @@
+/// An open base: which view shows, how far it is scrolled, and edits to cells and layout. A
+/// cell edit goes into the note it came from; sorting and widths go into the base file.
+namespace bloodmark.app
+
+pub const COL_W: f32 = 180.0
+pub const ROW_H: f32 = 32.0
+
+@derive(Eq, Show)
+pub enum SheetMsg {
+    View(u64)
+    Scroll { x: f32, y: f32 }
+    /// Sorts by a column: up, then down, then not at all.
+    Sort(u64)
+    /// Starts writing in a cell, or flips its checkbox.
+    Edit { row: u64, col: u64 }
+    Value(str)
+    Done
+    Cancel
+    /// Takes hold of a column's right edge, moves it, and lets go.
+    Grab { col: u64, x: f32, w: f32 }
+    Pull(f32)
+    Drop
+    Hover(u64)
+    /// Takes hold of a map, moves it, and lets go with `Drop`.
+    Hold { x: f32, y: f32, at: Globe }
+    Look(Globe)
+    New
+}
+
+pub struct Board {
+    pub path: str
+    pub seen: str
+    pub version: u64
+    pub day: i64
+    pub base: bloodmark.core.Base
+    pub view: u64
+    pub sheet: bloodmark.core.Sheet
+    pub x: f32
+    pub y: f32
+    /// The cell being written: its row, column and words.
+    pub cell: Option<(u64, u64)>
+    pub value: str
+    /// The column being resized: where it was pressed, its width then and now.
+    pub grab: Option<(u64, f32, f32, f32)>
+    pub hover: u64
+    /// Where a map was taken hold of, and where it looked then.
+    pub hold: Option<(f32, f32, Globe)>
+}
+
+pub fn Board.empty() -> Board {
+    Board {
+        path: "", seen: "", version: std.u64.MAX, day: 0, base: bloodmark.core.parse_base(""), view: 0
+        sheet: bloodmark.core.Sheet { columns: [], rows: [], groups: [], totals: [], trouble: "" }
+        x: 0.0, y: 0.0, cell: .None, value: "", grab: .None, hover: std.u64.MAX, hold: .None
+    }
+}
+
+/// Whether the active tab shows a base, and not its source.
+pub fn State.on_base(s: State) -> bool { s.base_tab(s.active) }
+
+pub fn State.base_tab(s: State, tab: u64) -> bool {
+    let t = s.tabs[tab]
+    t.mode != .Source && bloodmark.core.is_base_path(t.path)
+}
+
+/// Runs the open base again if its file, the vault or the day has changed.
+pub fn State.sync_sheet(mut s: State) {
+    if !s.on_base() { return }
+    let t = s.active
+    swap_views(mut s)
+    let day = bloodmark.core.day_of(s.clock)
+    if s.sheet.path == s.tabs[t].path && s.sheet.seen == s.tabs[t].buf.text && s.sheet.version == s.index.version && s.sheet.day == day { return }
+    if s.sheet.path.is_empty() {
+        s.sheet.path = s.tabs[t].path.clone()
+        s.sheet.view = s.views.lookup(s.sheet.path) ?? 0
+    }
+    s.sheet.seen = s.tabs[t].buf.text.clone()
+    s.sheet.base = bloodmark.core.parse_base(s.sheet.seen)
+    s.sheet.view = std.num.min(s.sheet.view, s.sheet.base.views.len() - 1)
+    // The row being written may have moved, so follow it by its file.
+    let writing: Option<(str, u64)> = match s.sheet.cell {
+        .Some(c) => if c.0 < s.sheet.sheet.rows.len() && s.sheet.sheet.rows[c.0].file < s.index.files.len() { .Some((s.sheet_path(c.0), c.1)) } else { .None }
+        .None => .None
+    }
+    s.sheet.sheet = bloodmark.core.run_base(s.sheet.base, s.sheet.view, s.index, bloodmark.core.Setting { me: s.index.find_path(s.sheet.path) ?? std.u64.MAX, now: s.clock, shift: s.shift })
+    s.sheet.cell = .None
+    if writing is .Some(w) {
+        for i in 0..s.sheet.sheet.rows.len() { if s.sheet_path(i) == w.0 { s.sheet.cell = .Some((i, w.1)) } }
+    }
+    s.sheet.version = s.index.version
+    s.sheet.day = day
+}
+
+pub fn State.sheet_path(s: State, row: u64) -> str { s.index.files[s.sheet.sheet.rows[row].file].path.clone() }
+
+pub fn Board.width(b: Board, col: u64) -> f32 {
+    if b.grab is .Some(g) { if g.0 == col { return g.3 } }
+    for w in b.base.views[b.view].sizes { if w.0 == b.sheet.columns[col] && w.1 > 0.0 { return w.1 } }
+    COL_W
+}
+
+/// The property a column writes to, or empty for one that can't be written.
+pub fn Board.writes(b: Board, col: u64) -> str {
+    let id = b.sheet.columns[col]
+    if id.starts_with("note.") { bloodmark.core.cut(id, 5, id.len()) } else { "" }
+}
+
+/// Changes one member of the open view in the base's own file.
+priv fn put_view(mut s: State, key: str, body: Vec<str>) {
+    let t = s.active
+    let .Some(text) = bloodmark.core.set_view(s.tabs[t].buf.text, s.sheet.view, key, body) else {
+        say(mut s, "bloodmark can't change this base because of how it's laid out")
+        return
+    }
+    let len = s.tabs[t].buf.text.len()
+    s.tabs[t].buf.replace(0, len, text)
+    s.tabs[t].idle = 0
+}
+
+/// Sets a property of a note.
+pub fn write_prop(mut s: State, path: str, key: str, values: Vec<str>, list: bool) {
+    let next = bloodmark.core.put_prop(s.text_at(path), key, values, list)
+    put_text(mut s, path, move next)
+}
+
+/// Gives a note new text and saves it: in its tab if it is open, and in its file otherwise.
+/// `None` is a change its properties are written too unusually for.
+fn put_text(mut s: State, path: str, move next: Option<str>) {
+    let .Some(text) = next else { say(mut s, "These properties are written in a way bloodmark can't change safely. Use source mode."); return }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].path != path { continue }
+        s.tabs[i].buf.become(text)
+        flush(mut s, i)
+        return
+    }
+    let .Some(f) = s.index.find_path(path) else { return }
+    for j in mut s.jobs { if j is .Save { path: to, base, .. } { if to == path { j = .Save { path: path.clone(), text: text.clone(), base: base.clone() }; return } } }
+    let old = s.index.texts[f].clone()
+    if text != old { s.jobs.push(.Save { path: path.clone(), text: text.clone(), base: move old }) }
+}
+
+fn is_list(s: State, b: Board, row: u64, col: u64) -> bool {
+    let key = b.writes(col)
+    if b.sheet.rows[row].cells[col] is .List(_) { return true }
+    for t in s.config.types { if t.0 == key { return t.1 == "multitext" || t.1 == "tags" || t.1 == "aliases" } }
+    key == "tags" || key == "aliases"
+}
+
+/// The words a cell shows while it is written: what the note holds, not how it is dressed up.
+fn raw_cell(s: State, b: Board, row: u64, col: u64) -> str {
+    let file = b.sheet.rows[row].file
+    let key = b.writes(col)
+    for p in s.index.notes[file].props { if p.key == key { return std.text.join(p.values, ", ") } }
+    ""
+}
+
+priv fn finish(mut s: State) {
+    let .Some(c) = s.sheet.cell else { return }
+    s.sheet.cell = .None
+    if c.0 >= s.sheet.sheet.rows.len() { return }
+    let typed = s.sheet.value.trim()
+    if typed == raw_cell(s, s.sheet, c.0, c.1) { return }
+    let (path, key) = (s.sheet_path(c.0), s.sheet.writes(c.1))
+    let list = is_list(s, s.sheet, c.0, c.1)
+    write_cell(mut s, path, key, typed, list)
+}
+
+/// Gives a property the words typed in a cell.
+fn write_cell(mut s: State, path: str, key: str, typed: str, list: bool) {
+    let values: Vec<str> = []
+    if list { for part in typed.split(",") { if !part.trim().is_empty() { values.push(part.trim()) } } } else if !typed.is_empty() { values.push(typed.clone()) }
+    write_prop(mut s, path, key, values, list)
+}
+
+/// What a view's `sort` becomes when the header of column `id` is pressed.
+fn next_sort(b: Board, id: str) -> Vec<str> {
+    let was: Option<bool> = .None
+    for by in b.base.views[b.view].sort { if by.0 == id { was = .Some(by.1) } }
+    if was == .Some(true) { [] } else { ["- property: ${bloodmark.core.yaml_word(id)}", "  direction: ${if was == .Some(false) { "DESC" } else { "ASC" }}"] }
+}
+
+pub fn on_sheet(mut s: State, move what: SheetMsg) {
+    // Anything but typing puts away the cell being written.
+    if !(what is .Value(_)) && !(what is .Cancel) && !(what is .Hover(_)) && !(what is .Scroll { .. }) { finish(mut s) }
+    match move what {
+        .View(at) => {
+            if at >= s.sheet.base.views.len() { return }
+            s.views.insert(s.sheet.path.clone(), at)
+            s.sheet.view = at
+            s.sheet.x = 0.0
+            s.sheet.y = 0.0
+            s.sheet.version = std.u64.MAX
+        }
+        .Scroll { x, y } => { s.sheet.x = x; s.sheet.y = y }
+        .Hold { x, y, at } => s.sheet.hold = .Some((x, y, at))
+        .Look(to) => { let key = map_key(s.sheet); s.globes.insert(move key, to) }
+        .Sort(col) => {
+            let body = next_sort(s.sheet, s.sheet.sheet.columns[col])
+            put_view(mut s, "sort", body)
+        }
+        .Edit { row, col } => {
+            if row >= s.sheet.sheet.rows.len() || s.sheet.writes(col).is_empty() { return }
+            let path = s.sheet_path(row)
+            if !bloodmark.core.is_note_path(path) { say(mut s, "Only notes have properties"); return }
+            if s.sheet.sheet.rows[row].cells[col] is .Bool(on) {
+                let key = s.sheet.writes(col)
+                write_prop(mut s, path, key, [if on { "false" } else { "true" }], false)
+                return
+            }
+            s.sheet.value = raw_cell(s, s.sheet, row, col)
+            s.sheet.cell = .Some((row, col))
+        }
+        .Value(v) => s.sheet.value = move v
+        .Done => {}
+        .Cancel => s.sheet.cell = .None
+        .Grab { col, x, w } => s.sheet.grab = .Some((col, x, w, w))
+        .Pull(x) => if s.sheet.grab is .Some(g) { s.sheet.grab = .Some((g.0, g.1, g.2, std.f32.round(std.num.max<f32>(g.2 + x - g.1, 50.0)))) }
+        .Drop => {
+            s.sheet.hold = .None
+            let .Some(g) = s.sheet.grab else { return }
+            s.sheet.grab = .None
+            if g.2 == g.3 { return }
+            let id = s.sheet.sheet.columns[g.0].clone()
+            let body: Vec<str> = []
+            let found = false
+            for w in s.sheet.base.views[s.sheet.view].sizes {
+                let mine = w.0 == id
+                if mine { found = true }
+                body.push("${bloodmark.core.yaml_word(w.0)}: ${bloodmark.core.number_text((if mine { g.3 } else { w.1 }).to_f64())}")
+            }
+            if !found { body.push("${bloodmark.core.yaml_word(id)}: ${bloodmark.core.number_text(g.3.to_f64())}") }
+            put_view(mut s, "columnSize", body)
+        }
+        .Hover(row) => s.sheet.hover = row
+        .New => {
+            let folder = s.sheet.base.home(s.sheet.view)
+            if folder.is_empty() { folder = bloodmark.core.folder_of(s.sheet.path) }
+            update(mut s, .NewNoteIn(move folder))
+        }
+    }
+}

@@ -1,0 +1,1672 @@
+/// Everything the window shows, and the only code that changes it. `on` never touches the
+/// disk: it queues a `Job`, and the main loop runs it and answers with another message.
+namespace bloodmark.app
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { Live, Source, Reading }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LeftPane { Files, Search, Tags, Marks }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing }
+
+@derive(Copy, Eq, Show)
+pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight }
+
+@derive(Eq, Show)
+pub enum Job {
+    /// Write `text`. `base` is what the file held when it was loaded, so a change made by
+    /// Obsidian or a sync client in the meantime is noticed and never overwritten.
+    Save { path: str, text: str, base: str }
+    Create { path: str, text: str }
+    Rename { source: str, target: str }
+    /// Moves the file into the vault's `.trash`, as Obsidian can be set to do.
+    Trash { path: str }
+    NewFolder { path: str }
+    Duplicate { path: str }
+    Copy { text: str }
+    Paste
+    OpenUrl { url: str }
+    /// Shows an attachment in Finder.
+    Reveal { path: str }
+    /// Opens a note picked by chance.
+    Random
+    /// Reads the colours of the theme in use.
+    Theme
+    /// Makes a PDF of a note on sheets of `paper`, and asks where to when `to` is empty.
+    Print { path: str, paper: str, to: str }
+    /// Opens a file in the app macOS uses for it.
+    Outside { path: str }
+    /// Looks for earlier versions of a file.
+    Versions { path: str }
+    /// Makes a note named after this minute.
+    Unique
+    /// Opens the vault in folder `path` in a window of its own, or asks for a folder when empty.
+    Vault { path: str }
+    /// Makes a vault in the folder `path`, which only the welcome window does. Elsewhere it opens that window.
+    MakeVault { path: str }
+    /// A day number, or `None` for today.
+    Daily { day: Option<i64> }
+    Template { path: str }
+}
+
+pub struct Tab {
+    /// Vault path of the note, or empty for the graph and new tabs.
+    pub path: str
+    pub graph: bool
+    /// The pane it is in, and when it was last the open tab.
+    pub pane: u64
+    pub seen: u64
+    pub buf: bloodmark.core.Buffer
+    /// Text on disk when last loaded or saved.
+    pub base: str
+    pub mode: Mode
+    pub scroll: f32
+    /// Keep the caret in view on the next frame.
+    pub follow: bool
+    pub idle: u64
+    pub back: Vec<str>
+    pub forward: Vec<str>
+}
+
+/// The find bar over a note.
+pub struct Find {
+    pub on: bool = false
+    pub query: str = ""
+    pub with: str = ""
+    /// The replace row is showing.
+    pub swap: bool = false
+}
+
+@derive(Eq, Show)
+pub enum FindMsg {
+    Open { swap: bool }
+    Query(str)
+    With(str)
+    Step { back: bool }
+    /// Replaces the match that is selected and goes to the next.
+    Swap
+    SwapAll
+    Close
+}
+
+/// What a context menu is about.
+@derive(Eq, Show)
+pub enum MenuOf {
+    File(str)
+    /// A folder, or the vault itself when empty.
+    Folder(str)
+    Tab(u64)
+    /// A place in the open note, and the link under it if there is one.
+    Text { at: u64, link: str, sub: str, scroll: f32 }
+    /// A place on the open canvas, and the card or arrow there if there is one.
+    Desk { x: f32, y: f32, id: str }
+    /// The orders of the file list.
+    Sort
+    /// The vaults there are.
+    Vaults
+    /// The views of a base inside the note, by its key.
+    Views(str)
+    /// The gear and the question mark beside a canvas.
+    DeskSettings
+    DeskHelp
+    /// A property of the open note.
+    Prop(str)
+    /// A property of the note on canvas card `card`.
+    PropOn { card: str, key: str }
+}
+
+pub struct Menu {
+    pub x: f32
+    pub y: f32
+    pub of: MenuOf
+    pub pick: Option<u64>
+}
+
+/// One line of a context menu; an empty label is a divider.
+pub struct Choice {
+    pub label: str
+    pub msg: Msg
+}
+
+/// A file or folder being dragged in the file list, and the folder it would land in.
+pub struct Drag {
+    pub path: str
+    pub to: Option<str>
+    pub x: f32
+    pub y: f32
+}
+
+/// A laid-out diagram, or why it can't be drawn.
+pub struct Chart {
+    pub scene: mermaid.Scene
+    pub trouble: str
+}
+
+/// A decoded picture on the GPU. `w` is zero for one that would not decode.
+@derive(Copy)
+pub struct Picture {
+    pub id: ui.ImageId
+    pub w: f32
+    pub h: f32
+}
+
+pub struct State {
+    /// The folder for safety copies, or empty to go without.
+    pub safety: str
+    /// Notes whose last save has not finished.
+    pub unsafe_paths: Set<str>
+    pub pictures: Map<str, Picture>
+    /// The fonts of the file when this state is only for printing, otherwise none.
+    pub press: Vec<Press>
+    /// The folder with the font files, or empty where there is none.
+    pub fonts: str
+    /// Where pages and sounds are made before they show, never in the vault.
+    pub room: str
+    /// What is known about PDFs, sounds and videos, the shapes of pages drawn so far, and how
+    /// large each PDF is shown.
+    pub facts: Map<str, MediaFacts>
+    pub page_sizes: Map<str, f32>
+    pub media_zoom: Map<str, f32>
+    pub tune: Tune
+    /// Where each map looks, the outlines of the world once one is needed, and its drawn tiles.
+    pub globes: Map<str, Globe>
+    pub world: Vec<bloodmark.core.World>
+    pub tile_order: Vec<str>
+    /// The helper is busy with an errand.
+    pub fetching: bool
+    /// Pages in the order they were drawn, so the oldest can make room, and files changed on disk.
+    pub page_order: Vec<str>
+    pub stale: Vec<str>
+    pub vault: str
+    pub index: bloodmark.core.Index
+    pub tabs: Vec<Tab>
+    /// The tab that takes the keys.
+    pub active: u64
+    pub cols: Vec<Column>
+    pub next_pane: u64
+    /// Counts up each time another tab becomes the open one.
+    pub stamp: u64
+    /// Canvases and bases shown by panes without the focus.
+    pub desks: Map<str, Desk>
+    pub sheets: Map<str, Board>
+    pub tab_drag: Option<TabDrag>
+    /// Closed notes, the last one at the end.
+    pub closed: Vec<str>
+    pub left: bool
+    pub right: bool
+    pub left_pane: LeftPane
+    pub right_pane: RightPane
+    pub open_folders: Set<str>
+    pub modal: Modal
+    /// The file or folder a dialog is about; for a new folder, its parent.
+    pub subject: str
+    pub query: str
+    pub pick: u64
+    pub find: Find
+    pub menu: Option<Menu>
+    pub drag: Option<Drag>
+    /// Every folder in the vault, empty ones included.
+    pub folders: Vec<str>
+    pub charts: Map<str, Chart>
+    /// The text and theme `charts` was last checked against.
+    pub charts_seen: (str, bool)
+    /// The ink that is running down the window, and whether the window can show it.
+    pub pour: Option<Pour>
+    pub pours: bool
+    /// Formulas, by whether they stand alone and their source.
+    pub sums: Map<str, Sum>
+    /// The note a link leads to, shown beside it while the pointer is there with ⌘ held.
+    pub peek: Option<Peek>
+    /// Folded headings, lists and callouts, by note.
+    pub folds: Map<str, Folds>
+    /// The next note made is new and still without a name, so its name is written first.
+    pub name_next: str
+    /// bloodmark's own settings for this vault.
+    pub prefs: Prefs
+    pub settings: SettingsTab
+    /// The command the settings dialog waits for keys for.
+    pub listening: Option<u64>
+    /// Where the open tabs and settings are remembered, or empty to forget them, and what was last written.
+    pub memory_path: str
+    pub memory_seen: str
+    /// Mentions of the open note that aren't links: whether their list is open, what is in it, and
+    /// the note and index version it was made for.
+    pub loose_on: bool
+    /// Folders of the vaults opened in bloodmark, and of those only Obsidian knows.
+    pub vaults: Vec<str>
+    pub others: Vec<str>
+    /// The colours of a theme read from its stylesheet, or none for those built in.
+    pub looks: Option<Looks>
+    /// Why the search can't be done, if it can't.
+    pub search_trouble: str
+    /// The cell being written in a base inside the note, its words, and the views picked there.
+    pub inset_cell: Option<InsetCell>
+    pub inset_word: str
+    pub inset_views: Map<str, u64>
+    pub map_hold: Option<MapHold>
+    /// How far a pinch has gone towards the next text size.
+    pub pinched: f32
+    /// The folder for earlier versions, or empty to keep none; the ones being looked at, newest
+    /// first; and a file whose next replaced text is kept whatever its age.
+    pub past: str
+    pub versions: Vec<Version>
+    pub keep_next: str
+    /// The bases inside the notes on screen, by note, view and text.
+    pub insets: Map<str, Board>
+    /// What the clipboard answers next is a property.
+    pub pasting: bool
+    pub loose: Vec<Loose>
+    pub loose_seen: (str, u64)
+    pub widths: Vec<Widths>
+    /// The text, mode and selection of each note on screen when `widths` was last filled.
+    pub widths_seen: Vec<(str, Mode, (u64, u64), u64)>
+    pub desk: Desk
+    /// The property or name being written, and its words.
+    pub prop: Option<PropEdit>
+    pub word: str
+    /// The same words when they are a property's text, which wraps and can hold line breaks.
+    pub area: Option<bloodmark.core.Buffer>
+    /// Notes whose properties are folded away.
+    pub folded: Set<str>
+    /// The types other notes' values suggest for properties, and the index version they are from.
+    pub kinds: Map<str, str>
+    pub kinds_at: u64
+    /// How each canvas was last looked at.
+    pub cams: Map<str, Cam>
+    pub sheet: Board
+    /// Which view of each base was last open.
+    pub views: Map<str, u64>
+    /// The clock on the wall in milliseconds since 1970, and how far it is ahead of UTC.
+    pub clock: i64
+    pub shift: i64
+    /// How dates are written where the user lives, as `DD/MM/YYYY`.
+    pub dates: str
+    /// Cards move in steps of the dots.
+    pub snap: bool
+    /// Canvases can be looked at but not changed.
+    pub locked: bool
+    pub search: str
+    pub hits: Vec<bloodmark.core.Hit>
+    /// What the box that searches everything lists.
+    pub found: Vec<Found>
+    pub notice: str
+    pub notice_age: u64
+    pub dark: bool
+    pub compose: str
+    pub config: Config
+    pub jobs: Vec<Job>
+    pub graph: Graph
+    /// The open note's own graph, in the right sidebar.
+    pub local: Graph
+    /// The index version each graph was built from.
+    pub graph_seen: u64
+    pub local_seen: u64
+    pub ticks: u64
+    /// The mouse button went down in the note and is still held.
+    pub dragging: bool
+    /// The vault has been read at least once.
+    pub ready: bool
+    /// The background reader is working.
+    pub reading: bool
+    /// The tick before which no new scan starts.
+    pub retry: u64
+    /// The system tells when something in the vault changes, so it needn't be scanned to find out.
+    pub watched: bool
+    /// Something changed that no scan has looked at yet.
+    pub stirred: bool
+    /// Counts bloodmark's own writes, to spot a scan that started before one.
+    pub epoch: u64
+    /// Start of the `[[` the user pressed Escape on.
+    pub hush: u64
+    /// Today as a day number, and how many months the calendar is turned from it.
+    pub today: i64
+    pub month: i64
+    /// Changes whenever a sidebar might look different, so an animation can reuse them.
+    pub rev: u64
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    Insert(str)
+    Newline
+    Go { to: bloodmark.core.Move, extend: bool }
+    Erase(bloodmark.core.Move)
+    Place { at: u64, extend: bool }
+    /// `Place` from the keyboard: the view follows the caret.
+    Jump { at: u64, extend: bool }
+    Word { at: u64 }
+    Line { at: u64 }
+    All
+    Undo
+    Redo
+    Copy
+    Cut
+    Paste
+    Wrap(str)
+    Indent { out: bool }
+    /// Marks the selected lines as a list, quote or heading, or takes the mark off.
+    Shape(str)
+    /// Ticks the checkbox the caret is on, or makes one.
+    Check
+    Shift { up: bool }
+    DropLines
+    Around { before: str, after: str }
+    Footnote
+    Task { at: u64 }
+    Compose(str)
+    Scroll
+}
+
+/// What can happen in a graph. Points are measured from the middle of its view.
+@derive(Eq, Show)
+pub enum GraphMsg {
+    Down { x: f32, y: f32 }
+    Move { x: f32, y: f32 }
+    Up
+    Leave
+    Wheel { x: f32, y: f32, k: f32 }
+    Panel
+    Toggle(u64)
+    Slide { which: u64, part: f32 }
+    Slid
+    Search(str)
+    /// Starts the time-lapse, or skips to its end.
+    Film
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Media(MediaMsg)
+    /// An editor action, with the scroll offset on screen when it happened.
+    Edit { act: Act, scroll: f32 }
+    Open { path: str, tab: bool }
+    Follow { target: str, sub: str, tab: bool }
+    GoLine { path: str, line: u64 }
+    Folder(str)
+    Tab(u64)
+    CloseTab(u64)
+    NewTab
+    /// Something that happened in a pane, which may not be the open one.
+    For { pane: u64, msg: Msg }
+    Split(Side)
+    StepPane(Side)
+    StepTab { back: bool }
+    /// Opens the note closed last.
+    Reopen
+    /// Moves the line after a column, or after a pane in it.
+    Divide { col: u64, row: Option<u64>, to: f32 }
+    TabDrag { tab: u64, x: f32, y: f32, to: Option<Landing> }
+    TabDrop { tab: u64, to: Option<Landing> }
+    TabStay
+    /// Opens a file or a link in a new pane to the right.
+    OpenSide(str)
+    FollowSide { target: str, sub: str }
+    Back
+    Forward
+    NewNote
+    ToggleMode
+    SourceMode
+    Left
+    Right
+    ShowLeft(LeftPane)
+    ShowRight(RightPane)
+    Show(Modal)
+    Query(str)
+    Pick { down: bool }
+    Accept
+    Choose(u64)
+    Dismiss
+    Search(str)
+    SearchTag(str)
+    Graph
+    Daily
+    SaveNow
+    Theme
+    Tick
+    Pasted(str)
+    Notice(str)
+    /// Something done in the vault's graph, or in the local one.
+    In { local: bool, what: GraphMsg }
+    DragEnd
+    /// Two fingers on a note, which size its text.
+    Pinch(f32)
+    /// Puts link suggestion `at` into the note.
+    Suggest(u64)
+    Hush
+    /// Folds the line that starts here, or opens it again.
+    Settings(SettingsMsg)
+    OpenVault(str)
+    /// Something done in the welcome window.
+    Hello(HelloMsg)
+    /// Something done to a base inside the note.
+    Inset(InsetMsg)
+    Versions(str)
+    /// Shows an earlier version, or brings it back.
+    Version(u64)
+    Restore(u64)
+    Bookmark(str)
+    OpenMark(u64)
+    DropMark(u64)
+    LooseOn
+    LinkLoose(u64)
+    Sort(str)
+    CollapseAll
+    PropKind { key: str, kind: str }
+    PasteProp
+    /// Runs a command by its place in `COMMANDS`.
+    Run(u64)
+    Fold(u64)
+    FoldAll(bool)
+    FoldHere
+    Peek(Option<Peek>)
+    /// Wakes the main loop to look for a finished scan.
+    Poll
+    DailyOn(i64)
+    Month(i64)
+    Find(FindMsg)
+    Menu { x: f32, y: f32, of: MenuOf }
+    MenuMove { down: bool }
+    /// Runs a line of the menu, or the highlighted one.
+    MenuPick(Option<u64>)
+    MenuClose
+    /// Opens a dialog about a file or folder.
+    Ask { modal: Modal, path: str }
+    NewNoteIn(str)
+    Duplicate(str)
+    Reveal(str)
+    CopyText(str)
+    CloseOthers(u64)
+    Drag { path: str, to: Option<str>, x: f32, y: f32 }
+    Drop { path: str, to: Option<str> }
+    DragStop
+    /// Something done on the open canvas. A camera with no zoom leaves the view as it is.
+    Desk { cam: Cam, what: DeskMsg }
+    /// Something done to a note's name or properties.
+    Prop(PropMsg)
+    /// Something done in the open base.
+    Sheet(SheetMsg)
+    /// Makes an empty canvas or base in a folder.
+    NewBoard { folder: str, base: bool }
+}
+
+pub fn Tab.empty() -> Tab {
+    Tab { path: "", graph: false, pane: 0, seen: 0, buf: bloodmark.core.Buffer.new(""), base: "", mode: .Live, scroll: 0.0, follow: false, idle: 0, back: [], forward: [] }
+}
+
+/// Only text is ever written back, whatever a tab that shows a picture or PDF holds.
+pub fn Tab.dirty(t: Tab) -> bool { !t.path.is_empty() && t.buf.text != t.base && bloodmark.core.is_text_path(t.path) }
+
+pub fn State.new(vault: str) -> State {
+    State {
+        safety: "", unsafe_paths: Set.new(), pictures: Map.new(), press: [], fonts: "", room: "", facts: Map.new(), page_sizes: Map.new(), media_zoom: Map.new(), tune: Tune {}, globes: Map.new(), world: [], tile_order: [], fetching: false, page_order: [], stale: [], vault: vault.clone(), index: bloodmark.core.Index.new(), tabs: [Tab.empty()], active: 0, cols: [Column { wide: 1.0, panes: [Pane { id: 0, tall: 1.0 }] }], next_pane: 1, stamp: 0, desks: Map.new(), sheets: Map.new(), tab_drag: .None, closed: [], left: true, right: true
+        left_pane: .Files, right_pane: .Backlinks, open_folders: Set.new(), modal: .None, subject: "", query: "", pick: 0
+        find: Find {}, menu: .None, drag: .None, folders: [], charts: Map.new(), charts_seen: ("", false), pour: .None, pours: false, widths: [], widths_seen: []
+        map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
+        search: "", hits: [], found: [], notice: "", notice_age: 0, dark: true, compose: "", config: Config {}
+        jobs: [], graph: Graph.new(), local: Graph.small(), graph_seen: 0, local_seen: 0, ticks: 0, dragging: false, ready: false, reading: false, retry: 0, watched: false, stirred: false, epoch: 0, hush: std.u64.MAX, today: 0, month: 0, rev: 0
+    }
+}
+
+/// A file's name without its extension.
+pub fn bare_name(path: str) -> str {
+    let leaf = bloodmark.core.base_name(path)
+    let dot = leaf.len()
+    for i in 1..leaf.len() { if leaf.byte(i) == '.' { dot = i } }
+    bloodmark.core.cut(leaf, 0, dot)
+}
+
+pub fn State.title(s: State, tab: u64) -> str {
+    let t = s.tabs[tab]
+    if t.graph { return "Graph view" }
+    if t.path.is_empty() { "New tab" } else { bare_name(t.path) }
+}
+
+fn flush(mut s: State, tab: u64) {
+    spread(mut s, tab)
+    if s.tabs[tab].dirty() {
+        let (path, text, base) = (s.tabs[tab].path.clone(), s.tabs[tab].buf.text.clone(), s.tabs[tab].base.clone())
+        // Another pane may show the same note, and it must be saved only once.
+        for t in mut s.tabs { if t.path == path { t.base = text.clone(); t.idle = 0 } }
+        s.jobs.push(.Save { path: move path, text: move text, base: move base })
+    }
+}
+
+/// Queues a save for every changed tab. The main loop calls it before the window closes.
+pub fn State.flush_all(mut s: State) {
+    settle(mut s)
+    finish_inset(mut s)
+    end_prop(mut s, true)
+    for i in 0..s.tabs.len() { flush(mut s, i) }
+}
+
+priv fn load(mut s: State, tab: u64, path: str) -> bool {
+    let .Some(file) = s.index.find_path(path) else {
+        say(mut s, "$path is not in this vault")
+        return false
+    }
+    if !bloodmark.core.is_text_path(path) && media_kind(path) is .None {
+        s.jobs.push(.Reveal { path: path.clone() })
+        return false
+    }
+    flush(mut s, tab)
+    // Another tab may hold newer text than the index.
+    let text = s.index.texts[file].clone()
+    let base = text.clone()
+    for t in s.tabs { if t.path == path { text = t.buf.text.clone(); base = t.base.clone() } }
+    s.tabs[tab].buf = bloodmark.core.Buffer.new(move text)
+    s.tabs[tab].base = move base
+    s.tabs[tab].path = path.clone()
+    s.tabs[tab].graph = false
+    s.tabs[tab].scroll = 0.0
+    s.tabs[tab].follow = false
+    reveal(mut s, path)
+    true
+}
+
+/// Opens the folders above `path` in the file list.
+priv fn reveal(mut s: State, path: str) {
+    let dir = bloodmark.core.folder_of(path)
+    while !dir.is_empty() {
+        let _ = s.open_folders.insert(dir.clone())
+        dir = bloodmark.core.folder_of(dir)
+    }
+}
+
+/// Adds an empty tab to the open pane and returns its place.
+fn push_tab(mut s: State) -> u64 {
+    let t = Tab.empty()
+    t.pane = s.pane()
+    s.tabs.push(move t)
+    s.tabs.len() - 1
+}
+
+fn open(mut s: State, path: str, tab: bool) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].path == path && !path.is_empty() && s.tabs[i].pane == s.pane() {
+            s.active = i
+            return
+        }
+    }
+    let here = s.active
+    if tab && !(s.tabs[here].path.is_empty() && !s.tabs[here].graph) { here = push_tab(mut s) }
+    let was = s.tabs[here].path.clone()
+    if load(mut s, here, path) {
+        if !was.is_empty() {
+            s.tabs[here].back.push(move was)
+            s.tabs[here].forward = []
+        }
+        s.active = here
+    } else if here != s.active {
+        let _ = try s.tabs.pop()
+    }
+}
+
+pub fn say(mut s: State, text: str) {
+    s.notice = text.clone()
+    s.notice_age = 0
+}
+
+/// Puts the caret on the heading or `^block` a link names.
+priv fn jump(mut s: State, sub: str) {
+    if sub.is_empty() { return }
+    if s.on_media() { let t = s.active; s.tabs[t].scroll = page_in(sub).to_f32(); return }
+    let text = s.tabs[s.active].buf.text.clone()
+    let note = bloodmark.core.parse_note(text)
+    if sub.starts_with("[^") {
+        // From a footnote's number to its words, and from there back to the number.
+        let back = sub.ends_with(":")
+        let sign = if back { bloodmark.core.cut(sub, 0, sub.len() - 1) } else { "$sub:" }
+        for i in 0..note.lines.len() {
+            let ln = note.lines[i]
+            let line = bloodmark.core.cut(text, ln.start, ln.end)
+            if ln.kind is .Code || (if back { !line.contains(sign) || line.starts_with(sub) } else { !line.starts_with(sign) }) { continue }
+            go_line(mut s, i)
+            return
+        }
+        say(mut s, "This footnote has no text yet")
+        return
+    }
+    let want = std.text.ascii_lower_str(bloodmark.core.base_name(sub.replace("#", "/")))
+    for h in note.headings {
+        if std.text.ascii_lower_str(h.text) == want {
+            go_line(mut s, h.line)
+            return
+        }
+    }
+    if sub.starts_with("^") {
+        for i in 0..note.lines.len() {
+            let ln = note.lines[i]
+            if bloodmark.core.cut(text, ln.start, ln.end).ends_with(sub) {
+                go_line(mut s, i)
+                return
+            }
+        }
+    }
+}
+
+priv fn go_line(mut s: State, line: u64) {
+    let lines = bloodmark.core.scan_lines(s.tabs[s.active].buf.text)
+    if line >= lines.len() { return }
+    s.tabs[s.active].buf.place(lines[line].text, false)
+    s.tabs[s.active].follow = true
+}
+
+priv fn fresh_path(s: State, folder: str, name: str, ext: str = "md") -> str {
+    let n: u64 = 0
+    loop {
+        let leaf = if n == 0 { "$name.$ext" } else { "$name $n.$ext" }
+        let path = if folder.is_empty() { move leaf } else { "$folder/$leaf" }
+        if s.index.find_path(path) is .None { return path }
+        n += 1
+    }
+}
+
+/// What the open modal lists for the current query: a label, and the value `Accept` uses.
+pub fn State.choices(s: State) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    match s.modal {
+        .Switcher => {
+            for f in s.index.files { if bloodmark.core.is_text_path(f.path) { all.push((bloodmark.core.strip_md(f.path), f.path.clone())) } }
+        }
+        .Templates => {
+            let under = "${s.config.template_folder}/"
+            for f in s.index.files { if f.note && f.path.starts_with(under) { all.push((f.name.clone(), f.path.clone())) } }
+        }
+        .Palette => {
+            for i in 0..COMMANDS.len() { let keys = s.chords(i); all.push((COMMANDS[i].0.clone(), if keys.is_empty() { "" } else { chord_words(keys[0]) })) }
+            for p in s.config.ours { for c in p.commands { all.push(("${p.name}: $c", "")) } }
+        }
+        .AddFile | .AddMedia => { for f in s.index.files { if f.path != s.desk.path && is_media(f.path) == (s.modal == .AddMedia) { all.push((bloodmark.core.strip_md(f.path), f.path.clone())) } } }
+        .Themes => {
+            all.push(("Blood, bloodmark's own", ""))
+            all.push(("The one this vault uses in Obsidian", VAULT_THEME.clone()))
+            all.push(("Obsidian's default", DEFAULT_THEME.clone()))
+            for t in s.config.themes { all.push((t.clone(), t.clone())) }
+        }
+        .Paper => {
+            // The sheet used last comes first.
+            for p in PAPERS { if p.0 == s.prefs.paper { all.push((p.0.clone(), p.0.clone())) } }
+            for p in PAPERS { if p.0 != s.prefs.paper { all.push((p.0.clone(), p.0.clone())) } }
+        }
+        .Move => {
+            let own = bloodmark.core.folder_of(s.subject)
+            if !own.is_empty() { all.push(("Vault top folder", "")) }
+            for d in s.all_folders() { if d != own && !bloodmark.core.inside(d, s.subject) { all.push((d.clone(), d.clone())) } }
+        }
+        _ => return all
+    }
+    rank(move all, s.query)
+}
+
+/// Link suggestions for an unclosed `[[` before the caret: a label, and the text to link.
+pub fn State.suggest(s: State) -> Vec<(str, str)> {
+    if s.prop is .Some(_) { return s.prop_ideas() }
+    let t = s.tabs[s.active]
+    if s.modal != .None || s.menu is .Some(_) || t.path.is_empty() || t.mode == .Reading || s.on_canvas() || s.on_base() || s.on_media() { return [] }
+    let .Some(what) = t.buf.asking() else { return [] }
+    let at = asked_from(what)
+    if at == s.hush { return [] }
+    let all: Vec<(str, str)> = []
+    match what {
+        .Name(_) => {}
+        .Part { name, .. } => {
+            let target = bloodmark.core.cut(t.buf.text, name, at - 1).split("#")[0].clone()
+            let file = if target.is_empty() { s.index.find_path(t.path) } else { s.index.resolve(target, t.path) }
+            let .Some(f) = file else { return [] }
+            let heads = if target.is_empty() { bloodmark.core.parse_note(t.buf.text).headings } else { [bloodmark.core.Heading { level: h.level, text: h.text.clone(), line: h.line } for h in s.index.notes[f].headings] }
+            for h in heads { all.push((h.text.clone(), h.text.replace("#", " ").replace("|", " ").replace("[[", "").replace("]]", ""))) }
+        }
+        .Tag(_) => for tag in s.index.tags() { all.push(("#${tag.0}", tag.0.clone())) }
+        .Slash(_) => {
+            if !s.config.slash { return [] }
+            for c in COMMANDS { all.push((c.0.clone(), c.0.clone())) }
+        }
+    }
+    if !(what is .Name(_)) {
+        let best = rank(move all, bloodmark.core.cut(t.buf.text, at, t.buf.caret))
+        // A tag that is already whole needs no help.
+        if what is .Tag(_) && best.len() == 1 && best[0].1 == bloodmark.core.cut(t.buf.text, at, t.buf.caret) { return [] }
+        return best.slice(0, std.num.min(best.len(), 8))
+    }
+    for i in 0..s.index.files.len() {
+        let f = s.index.files[i]
+        all.push((if f.note { bloodmark.core.strip_md(f.path) } else { f.path.clone() }, if f.note { s.index.link_text(i) } else { bloodmark.core.base_name(f.path) }))
+    }
+    let best = rank(move all, bloodmark.core.cut(t.buf.text, at, t.buf.caret))
+    best.slice(0, std.num.min(best.len(), 8))
+}
+
+priv fn suggest_pick(mut s: State, at: u64) {
+    if s.prop is .Some(_) { s.pick = at; on_prop(mut s, .Done); return }
+    let all = s.suggest()
+    let t = s.active
+    let .Some(what) = s.tabs[t].buf.asking() else { return }
+    let from = asked_from(what)
+    if at >= all.len() { return }
+    let end = s.tabs[t].buf.caret
+    if what is .Slash(_) {
+        // The words that asked for the command go, and then it runs.
+        s.tabs[t].buf.replace(from - 1, end, "")
+        s.tabs[t].idle = 0
+        run_command(mut s, all[at].1)
+        return
+    }
+    if what is .Tag(_) {
+        s.tabs[t].buf.replace(from, end, "${all[at].1} ")
+        s.tabs[t].idle = 0
+        return
+    }
+    // Typing inside an existing `[[...]]` must not leave four brackets.
+    let closed = bloodmark.core.at_text(s.tabs[t].buf.text, end, "]]")
+    let put = if closed { all[at].1.clone() } else { "${all[at].1}]]" }
+    s.tabs[t].buf.replace(from, end, put)
+    s.tabs[t].buf.place(from + put.len() + (if closed { 2 } else { 0 }), false)
+    s.tabs[t].idle = 0
+    s.tabs[t].follow = true
+}
+
+fn asked_from(a: bloodmark.core.Asking) -> u64 { match a { .Name(at) | .Tag(at) | .Slash(at) => at, .Part { at, .. } => at } }
+
+fn rank(move all: Vec<(str, str)>, query: str) -> Vec<(str, str)> {
+    if query.trim().is_empty() { return all }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        if m.score_only(std.bytes.of_str(query), std.bytes.of_str(all[i].0)) is .Some(score) { ranked.push((score, i)) }
+    }
+    ranked.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } }
+    [all[r.1].clone() for r in ranked]
+}
+
+/// The sizes the window steps through, in percent. The system allows no smaller or larger.
+pub const ZOOMS: [u64; 9] = [75, 80, 90, 100, 110, 125, 150, 175, 200]
+
+pub fn run_command(mut s: State, name: str) {
+    if act_for(name) is .Some(act) {
+        let scroll = s.tabs[s.active].scroll
+        if s.tabs[s.active].path.is_empty() { say(mut s, "Open a note first") } else { update(mut s, .Edit { act: act.clone(), scroll }) }
+        return
+    }
+    match name {
+        "Open quick switcher" => show(mut s, .Switcher)
+        "Search everything" => show(mut s, .Spotlight)
+        "Create new note" => update(mut s, .NewNote)
+        "Open today's daily note" => update(mut s, .Daily)
+        "Insert template" => show(mut s, .Templates)
+        "Open graph view" => update(mut s, .Graph)
+        "Open local graph" => update(mut s, .ShowRight(.Local))
+        "Start graph time-lapse" => {
+            update(mut s, .Graph)
+            s.graph.end_film()
+            s.graph.start_film(s.index)
+        }
+        "Search current file" => update(mut s, .Find(.Open { swap: false }))
+        "Search and replace in current file" => update(mut s, .Find(.Open { swap: true }))
+        "Create new canvas" | "Create new base" => {
+            let folder = bloodmark.core.folder_of(s.tabs[s.active].path)
+            update(mut s, .NewBoard { folder: move folder, base: name == "Create new base" })
+        }
+        "Create new folder" => {
+            let folder = bloodmark.core.folder_of(s.tabs[s.active].path)
+            ask(mut s, .NewFolder, folder)
+        }
+        "Move file to another folder" => show(mut s, .Move)
+        "Make a copy of the current file" => on_file(mut s, false)
+        "Reveal file in Finder" => on_file(mut s, true)
+        "Search in all files" => update(mut s, .ShowLeft(.Search))
+        "Add file property" => update(mut s, .Prop(.Add))
+        "Toggle reading view" => update(mut s, .ToggleMode)
+        "Toggle Live Preview/Source mode" => update(mut s, .SourceMode)
+        "Rename file" => show(mut s, .Rename)
+        "Delete current file" => show(mut s, .Delete)
+        "Save current file" => update(mut s, .SaveNow)
+        "Toggle left sidebar" => s.left = !s.left
+        "Toggle right sidebar" => s.right = !s.right
+        "Show backlinks" => update(mut s, .ShowRight(.Backlinks))
+        "Show outline" => update(mut s, .ShowRight(.Outline))
+        "Show file properties" => update(mut s, .ShowRight(.Properties))
+        "Show calendar" => update(mut s, .ShowRight(.Calendar))
+        "Show plugins" => show(mut s, .Plugins)
+        "Show bookmarks" => update(mut s, .ShowLeft(.Marks))
+        "Bookmark current file" => { let path = s.tabs[s.active].path.clone(); turn_mark(mut s, path) }
+        "Show outgoing links" => update(mut s, .ShowRight(.Outgoing))
+        "Change theme" => { s.modal = .Themes; s.query = ""; s.pick = 0 }
+        "Export to PDF" => { let path = s.tabs[s.active].path.clone(); if bloodmark.core.is_note_path(path) { ask(mut s, .Paper, path) } else { say(mut s, "Open a note to export it") } }
+        "Open version history" => { let path = s.tabs[s.active].path.clone(); if path.is_empty() { say(mut s, "Open a note first") } else { ask_versions(mut s, path) } }
+        "Open another vault" => s.jobs.push(.Vault { path: "" })
+        "Create new unique note" => s.jobs.push(.Unique)
+        "Extract current selection" => {
+            let (a, z) = s.tabs[s.active].buf.range()
+            if a == z || !bloodmark.core.is_note_path(s.tabs[s.active].path) || s.tabs[s.active].mode == .Reading { say(mut s, "Select some text in a note first"); return }
+            show(mut s, .Extract)
+            s.query = name_from(bloodmark.core.cut(s.tabs[s.active].buf.text, a, z))
+        }
+        "Open random note" => s.jobs.push(.Random)
+        "Reveal current file in navigation" => { let folder = bloodmark.core.folder_of(s.tabs[s.active].path); show_folder(mut s, folder); update(mut s, .ShowLeft(.Files)) }
+        "Zoom in" => { for z in ZOOMS { if z > s.prefs.zoom { s.prefs.zoom = z; return } } }
+        "Zoom out" => { for i in 0..ZOOMS.len() { let z = ZOOMS[ZOOMS.len() - 1 - i]; if z < s.prefs.zoom { s.prefs.zoom = z; return } } }
+        "Reset zoom" => s.prefs.zoom = 100
+        "Collapse all folders" => update(mut s, .CollapseAll)
+        "Show tags" => update(mut s, .ShowLeft(.Tags))
+        "Toggle light/dark mode" => update(mut s, .Theme)
+        "Open command palette" => show(mut s, .Palette)
+        "Open settings" => { s.listening = .None; show(mut s, .Settings) }
+        "New tab" => update(mut s, .NewTab)
+        "Navigate back" => update(mut s, .Back)
+        "Navigate forward" => update(mut s, .Forward)
+        "Undo close tab" => update(mut s, .Reopen)
+        "Go to next tab" => update(mut s, .StepTab { back: false })
+        "Go to previous tab" => update(mut s, .StepTab { back: true })
+        "Toggle fold on the current line" => update(mut s, .FoldHere)
+        "Fold all headings and lists" => update(mut s, .FoldAll(true))
+        "Unfold all headings and lists" => update(mut s, .FoldAll(false))
+        "Split right" => update(mut s, .Split(.Right))
+        "Split down" => update(mut s, .Split(.Down))
+        "Focus on tab group to the left" => update(mut s, .StepPane(.Left))
+        "Focus on tab group to the right" => update(mut s, .StepPane(.Right))
+        "Focus on tab group above" => update(mut s, .StepPane(.Up))
+        "Focus on tab group below" => update(mut s, .StepPane(.Down))
+        "Close current tab" => update(mut s, .CloseTab(s.active))
+        _ => {
+            for i in 0..s.config.ours.len() {
+                for c in s.config.ours[i].commands {
+                    if name == "${s.config.ours[i].name}: $c" {
+                        let command = c.clone()
+                        run_plugin(mut s, i, command)
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn show(mut s: State, m: Modal) {
+    let on_note = !s.tabs[s.active].path.is_empty()
+    if (m == .Rename || m == .Delete || m == .Templates || m == .Move) && !on_note {
+        say(mut s, "Open a note first")
+        return
+    }
+    let path = s.tabs[s.active].path.clone()
+    ask(mut s, m, path)
+}
+
+priv fn ask(mut s: State, m: Modal, path: str) {
+    s.modal = m
+    s.pick = 0
+    s.subject = path.clone()
+    s.query = if m == .Label { s.label_of(path) } else if m == .Rename { if s.is_folder(path) { bloodmark.core.base_name(path) } else { bare_name(path) } } else { "" }
+    if m == .Spotlight { s.found = s.look_up("") }
+}
+
+/// Copies the open file, or shows it in Finder.
+priv fn on_file(mut s: State, reveal: bool) {
+    let path = s.tabs[s.active].path.clone()
+    if path.is_empty() {
+        say(mut s, "Open a note first")
+        return
+    }
+    update(mut s, if reveal { .Reveal(move path) } else { .Duplicate(move path) })
+}
+
+pub fn State.is_folder(s: State, path: str) -> bool { s.index.find_path(path) is .None }
+
+/// Every folder in the vault, whether or not it holds a file.
+pub fn State.all_folders(s: State) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for d in s.folders { if seen.insert(d.clone()) { out.push(d.clone()) } }
+    for f in s.index.files {
+        let d = f.folder.clone()
+        while !d.is_empty() && seen.insert(d.clone()) {
+            out.push(d.clone())
+            d = bloodmark.core.folder_of(d)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Queues moving `path` into `folder`, unless it is there already or the name is taken.
+priv fn move_into(mut s: State, path: str, folder: str) {
+    if bloodmark.core.folder_of(path) == folder || bloodmark.core.inside(folder, path) { return }
+    let leaf = bloodmark.core.base_name(path)
+    let target = if folder.is_empty() { leaf.clone() } else { "$folder/$leaf" }
+    if s.index.find_path(target) is .Some(_) || s.all_folders().contains(target) {
+        say(mut s, "$leaf already exists in ${if folder.is_empty() { "the vault's top folder" } else { folder.clone() }}")
+        return
+    }
+    s.flush_all()
+    s.jobs.push(.Rename { source: path.clone(), target: move target })
+}
+
+const BAD_NAME: str = "Names can't contain any of \\ / : * ? \" < > | # ^ [ ]"
+
+/// A file name Obsidian and every synced system accept.
+pub fn valid_name(name: str) -> bool {
+    if name.trim().is_empty() || name.starts_with(".") { return false }
+    for bad in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", "#", "^", "[", "]"] { if name.contains(bad) { return false } }
+    true
+}
+
+/// The first words of `text`, without what a file name can't hold.
+priv fn name_from(text: str) -> str {
+    let first = text.trim().lines()
+    if first.is_empty() { return "" }
+    let line = first[0].clone()
+    for bad in ["\\", "/", ":", "*", "?", "\"", "<", ">", "|", "#", "^", "[", "]"] { line = line.replace(bad, " ") }
+    let out = ""
+    for word in line.split(" ") {
+        if word.is_empty() || out.len() + word.len() > 60 { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    out
+}
+
+/// Moves the selected text to the note called `name`, at its end if there is one already, and
+/// leaves a link to it.
+priv fn extract(mut s: State, name: str) {
+    let t = s.active
+    let (a, z) = s.tabs[t].buf.range()
+    let here = s.tabs[t].path.clone()
+    let taken = bloodmark.core.cut(s.tabs[t].buf.text, a, z)
+    let folder = bloodmark.core.folder_of(here)
+    let path = if folder.is_empty() { "$name.md" } else { "$folder/$name.md" }
+    if s.index.resolve(name, here) is .Some(f) { path = s.index.files[f].path.clone() }
+    if path == here || !bloodmark.core.is_note_path(path) { say(mut s, "Pick another name for the new note"); return }
+    if s.index.find_path(path) is .Some(_) {
+        let old = s.text_at(path)
+        put_text(mut s, path, .Some("$old${if old.is_empty() || old.ends_with("\n") { "" } else { "\n" }}\n$taken"))
+    } else { s.jobs.push(.Save { path: path.clone(), text: move taken, base: "" }) }
+    s.tabs[t].buf.replace(a, z, "[[$name]]")
+    s.tabs[t].idle = 0
+}
+
+priv fn accept(mut s: State) {
+    if s.modal == .Spotlight { take_found(mut s); return }
+    let modal = s.modal
+    let picked = s.choices()
+    let at = s.pick
+    let typed = s.query.trim()
+    s.modal = .None
+    if modal == .Rename || modal == .NewFolder {
+        if !valid_name(typed) {
+            say(mut s, BAD_NAME)
+            s.modal = modal
+            return
+        }
+        let old = s.subject.clone()
+        let folder = if modal == .Rename { bloodmark.core.folder_of(old) } else { old.clone() }
+        // Only a note's extension is hidden while renaming, so only a note gets it back.
+        // The dialog leaves the extension out, so put the old one back.
+        let was = bloodmark.core.base_name(old)
+        let ext = if modal == .Rename && !s.is_folder(old) { bloodmark.core.cut(was, bare_name(old).len(), was.len()) } else { "" }
+        let leaf = "$typed$ext"
+        let target = if folder.is_empty() { move leaf } else { "$folder/$leaf" }
+        if target == old { return }
+        if s.index.find_path(target) is .Some(_) || s.all_folders().contains(target) {
+            say(mut s, "$typed already exists in this folder")
+            return
+        }
+        if modal == .NewFolder {
+            s.jobs.push(.NewFolder { path: move target })
+            return
+        }
+        s.flush_all()
+        s.jobs.push(.Rename { source: move old, target: move target })
+        return
+    }
+    if modal == .Extract {
+        if !valid_name(typed) { say(mut s, BAD_NAME); s.modal = modal; return }
+        extract(mut s, typed)
+        return
+    }
+    if modal == .Label {
+        let id = s.subject.clone()
+        set_label(mut s, id, typed)
+        return
+    }
+    if modal == .Delete {
+        s.flush_all()
+        s.jobs.push(.Trash { path: s.subject.clone() })
+        return
+    }
+    if modal == .Move {
+        let path = s.subject.clone()
+        if at < picked.len() { move_into(mut s, path, picked[at].1) }
+        return
+    }
+    if at < picked.len() {
+        let (label, value) = picked[at].clone()
+        match modal {
+            .Switcher => open(mut s, value, false)
+            .AddFile | .AddMedia => { let (x, y) = s.desk.spot; add_card(mut s, .File, value, x, y) }
+            .Templates => s.jobs.push(.Template { path: move value })
+            .Palette => run_command(mut s, label)
+            .Themes => { s.prefs.css = move value; s.jobs.push(.Theme) }
+            .Paper => { s.prefs.paper = value.clone(); s.jobs.push(.Print { path: s.subject.clone(), paper: move value, to: "" }) }
+            _ => {}
+        }
+    } else if modal == .Switcher && valid_name(typed) {
+        let path = fresh_path(s, "", typed)
+        s.jobs.push(.Create { path: move path, text: "" })
+    }
+}
+
+priv fn edit(mut s: State, move act: Act, scroll: f32) {
+    let at = s.active
+    if s.on_media() { return }
+    // A canvas or base is not a page of words: only a card being written takes them.
+    if s.on_canvas() || s.on_base() {
+        if act is .Undo || act is .Redo {
+            if s.desk.edit.is_empty() {
+                let done = if act is .Undo { s.tabs[at].buf.undo() } else { s.tabs[at].buf.redo() }
+                if done { s.tabs[at].idle = 0 }
+                return
+            }
+        }
+        if act is .Paste && s.on_canvas() { s.jobs.push(.Paste); return }
+        if s.on_canvas() { on_desk(mut s, Cam {}, .Act(move act)) }
+        return
+    }
+    let reading = s.tabs[at].mode == .Reading
+    let t = std.mem.replace(mut s.tabs[at], Tab.empty())
+    t.scroll = scroll
+    t.follow = true
+    let rev = t.buf.rev
+    let floor = s.floor(t)
+    t.buf.hold(floor)
+    let writes = act is .Insert(_) || act is .Newline || act is .Wrap(_) || act is .Indent { .. } || act is .Shape(_) || act is .Check || act is .Around { .. } || act is .Footnote
+    // Properties can end the file without a line break; words after them need one.
+    if !reading && writes && floor > 0 && floor == t.buf.text.len() && !t.buf.text.ends_with("\n") { t.buf.insert("\n") }
+    if act is .Erase(m) {
+        // Nothing before the text is erased with it.
+        if t.buf.caret == t.buf.anchor && t.buf.target(m) < floor { if t.buf.caret == floor { act = .Scroll } else { t.buf.anchor = floor } }
+    }
+    let dashes = act == .Insert("-")
+    // Reading view shows the note but changes nothing except its checkboxes.
+    let reads = act is .Go { .. } || act is .Place { .. } || act is .Jump { .. } || act is .Word { .. } || act is .Line { .. } || act is .All || act is .Copy || act is .Task { .. } || act is .Scroll
+    match act {
+        .Scroll | .All | .Task { .. } => t.follow = false
+        .Place { extend, .. } => { t.follow = extend; s.dragging = true }
+        .Insert(_) => s.compose = ""
+        .Compose(text) => if !reading { s.compose = text.clone() }
+        _ => {}
+    }
+    if reads || !reading { apply(mut t.buf, mut s.jobs, move act) }
+    if t.buf.rev != rev {
+        t.idle = 0
+        s.pick = 0
+    }
+    // Typing the second --- at the top asks for the first property, as in Obsidian.
+    let opened = dashes && floor == 0 && s.floor(t) > 0
+    s.tabs[at] = move t
+    if opened { on_prop(mut s, .Add) }
+}
+
+priv fn close_tab(mut s: State, at: u64) {
+    if at >= s.tabs.len() { return }
+    settle(mut s)
+    end_prop(mut s, true)
+    flush(mut s, at)
+    let pane = s.tabs[at].pane
+    let front = at == s.active
+    if !s.tabs[at].path.is_empty() { s.closed.push(s.tabs[at].path.clone()) }
+    let _ = try s.tabs.remove(at)
+    if s.active > at { s.active -= 1 }
+    if s.tabs.is_empty() { let t = Tab.empty(); t.pane = pane; s.tabs.push(move t); s.active = 0; return }
+    if front {
+        // The tab to the left takes over, or the first one left in this pane, or the pane used last.
+        let next: Option<u64> = .None
+        for i in s.tabs_in(pane) { if i < at || next is .None { next = .Some(i) } }
+        if next is .None { for i in 0..s.tabs.len() { if next is .Some(b) { if s.tabs[b].seen > s.tabs[i].seen { continue } }; next = .Some(i) } }
+        s.active = next ?? 0
+    }
+    prune_panes(mut s)
+}
+
+priv fn tick(mut s: State) {
+    s.ticks += 1
+    if !s.notice.is_empty() {
+        s.notice_age += 1
+        if s.notice_age > 4 { s.notice = "" }
+    }
+    // Words typed in a card join the canvas after a pause, and are saved like any other edit.
+    s.desk.idle += 1
+    if s.desk.idle >= 2 { settle(mut s) }
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].dirty() {
+            s.tabs[i].idle += 1
+            // Obsidian also writes about two seconds after the last keystroke.
+            if s.tabs[i].idle >= 2 { flush(mut s, i) }
+        }
+    }
+}
+
+priv fn in_graph(mut s: State, local: bool, move what: GraphMsg) {
+    if what is .Up {
+        let hit = if local { s.local.release() } else { s.graph.release() }
+        if hit == NOBODY { return }
+        let name = if local { s.local.names[hit].clone() } else { s.graph.names[hit].clone() }
+        // The whole graph stays open in its own tab; the local one follows the note.
+        match if local { s.local.nodes[hit].kind } else { s.graph.nodes[hit].kind } {
+            .Tag => update(mut s, .SearchTag(bloodmark.core.cut(name, 1, name.len())))
+            .Missing => update(mut s, .Follow { target: move name, sub: "", tab: !local })
+            _ => update(mut s, .Open { path: move name, tab: !local })
+        }
+        return
+    }
+    if local { s.local.answer(s.index, move what) } else { s.graph.answer(s.index, move what) }
+}
+
+/// Whether the local graph is on screen.
+pub fn State.shows_local(s: State) -> bool { s.right && s.right_pane == .Local }
+
+/// Rebuilds the graphs on screen that no longer match the vault or the open note.
+pub fn State.sync_graphs(mut s: State) {
+    let graphs = false
+    for t in s.visible() { if s.tabs[t].graph { graphs = true } }
+    if graphs && s.graph_seen != s.index.version {
+        s.graph.build(s.index)
+        s.graph_seen = s.index.version
+    }
+    if !s.shows_local() { return }
+    let path = s.tabs[s.active].path.clone()
+    // A graph tab or an empty one leaves the last note's graph up.
+    if path.is_empty() { path = s.local.focus.clone() }
+    if path.is_empty() || (path == s.local.focus && s.local_seen == s.index.version) { return }
+    s.local.focus = move path
+    s.local.build(s.index)
+    s.local_seen = s.index.version
+}
+
+/// Messages that only move the graph, and so leave the sidebars as they are.
+fn graph_only(msg: Msg) -> bool {
+    match msg {
+        .Desk { what, .. } => match what { .Move { .. } | .Pan { .. } | .Zoom { .. } | .Roll { .. } => true, _ => false }
+        .Sheet(what) => what is .Scroll { .. } || what is .Hover(_) || what is .Look(_)
+        .In { what, .. } => match what {
+            .Down { .. } | .Move { .. } | .Leave | .Wheel { .. } | .Slide { .. } | .Slid => true
+            _ => false
+        }
+        .Poll | .Drag { .. } | .Peek(_) => true
+        .Media(what) => what is .Scroll(_) || what is .Zoom(_)
+        _ => false
+    }
+}
+
+/// Messages that leave a property being written as it is. Anything else puts it away.
+priv fn keeps_prop(msg: Msg) -> bool {
+    match msg {
+        .Prop(what) => !(what is .Press { .. }) && !(what is .Title { .. }) && !(what is .Add) && !(what is .Fold)
+        .Edit { act, .. } => act is .Scroll
+        // The canvas puts it away itself.
+        .Desk { .. } | .Tick | .Pick { .. } | .Suggest(_) | .DragEnd | .Notice(_) | .SaveNow => true
+        _ => graph_only(msg)
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    if s.inset_cell is .Some(_) && !keeps_prop(msg) && !(msg is .Inset(.Word(_))) && !(msg is .Inset(.Cancel)) { finish_inset(mut s) }
+    // Bold and the like change a note's text, not a property being written.
+    if s.prop is .Some(_) && msg is .Run(at) { if at < COMMANDS.len() && act_for(COMMANDS[at].0) is .Some(_) { return } }
+    if s.prop is .Some(_) && !keeps_prop(msg) && !(msg is .Pasted(_) && s.area is .Some(_)) {
+        end_prop(mut s, true)
+        // What was pressed still goes by the note's old name, so this press only finishes that.
+        if s.renaming() && (msg is .Menu { .. } || msg is .Prop(_) || msg is .Drag { .. }) { s.rev += 1; return }
+    }
+    let quiet = graph_only(msg)
+    act_on(mut s, move msg)
+    if s.stamp == 0 || s.tabs[s.active].seen != s.stamp { s.stamp += 1; s.tabs[s.active].seen = s.stamp }
+    if s.tabs.len() > 1 { let at = s.active; spread(mut s, at) }
+    learn_kinds(mut s)
+    if !quiet { hold_caret(mut s) }
+}
+
+fn look_for(mut s: State) {
+    let (hits, why) = s.index.search_or_why(s.search)
+    s.hits = move hits
+    s.search_trouble = move why
+}
+
+fn act_on(mut s: State, move msg: Msg) {
+    if !graph_only(msg) { s.rev += 1 }
+    match move msg {
+        .Edit { act, scroll } => edit(mut s, move act, scroll)
+        .Open { path, tab } => { s.modal = .None; open(mut s, path, tab) }
+        .Follow { target, sub, tab } => {
+            if target.contains("://") || target.starts_with("mailto:") {
+                s.jobs.push(.OpenUrl { url: move target })
+                return
+            }
+            let here = s.tabs[s.active].path.clone()
+            s.peek = .None
+            if target.is_empty() { jump(mut s, sub); return }
+            if s.index.resolve(target, here) is .Some(file) {
+                let path = s.index.files[file].path.clone()
+                open(mut s, path, tab)
+                jump(mut s, sub)
+            } else if valid_name(bloodmark.core.base_name(target)) {
+                // Following a link to a missing note creates it, as in Obsidian.
+                s.flush_all()
+                let path = "${bloodmark.core.strip_md(target)}.md"
+                s.jobs.push(.Create { path: move path, text: "" })
+            } else {
+                say(mut s, "Can't create a note named $target")
+            }
+        }
+        .GoLine { path, line } => { open(mut s, path, false); go_line(mut s, line) }
+        .Folder(path) => { if !s.open_folders.remove(path) { let _ = s.open_folders.insert(move path) } }
+        .Tab(at) => { if at < s.tabs.len() { s.active = at } }
+        .For { pane, msg } => act_in(mut s, pane, move msg)
+        .Split(side) => split(mut s, side)
+        .StepPane(side) => step_pane(mut s, side)
+        .StepTab { back } => step_tab(mut s, back)
+        .Reopen => {
+            // Skips the ones deleted since.
+            loop {
+                let path = s.closed.pop() catch { std.NotFound { .. } => return }
+                if s.index.find_path(path) is .Some(_) { open(mut s, path, true); return }
+            }
+        }
+        .Divide { col, row, to } => divide(mut s, col, row, to)
+        .TabDrag { tab, x, y, to } => s.tab_drag = .Some(TabDrag { tab, x, y, to })
+        .TabDrop { tab, to } => { s.tab_drag = .None; if to is .Some(l) { land_tab(mut s, tab, l) } }
+        .TabStay => s.tab_drag = .None
+        .OpenSide(path) => { s.modal = .None; side_tab(mut s); open(mut s, path, false); if s.tabs[s.active].path.is_empty() { let at = s.active; close_tab(mut s, at) } }
+        .FollowSide { target, sub } => {
+            let here = s.tabs[s.active].path.clone()
+            if target.contains("://") || s.index.resolve(target, here) is .None { update(mut s, .Follow { target: move target, sub: move sub, tab: true }); return }
+            if s.index.resolve(target, here) is .Some(file) { let path = s.index.files[file].path.clone(); side_tab(mut s); open(mut s, path, false); jump(mut s, sub) }
+        }
+        .CloseTab(at) => close_tab(mut s, at)
+        .NewTab => { let at = push_tab(mut s); s.active = at }
+        .Back => step_history(mut s, true)
+        .Forward => step_history(mut s, false)
+        .NewNote => {
+            let folder = bloodmark.core.folder_of(s.tabs[s.active].path)
+            let path = fresh_path(s, folder, "Untitled")
+            s.name_next = path.clone()
+            s.jobs.push(.Create { path: move path, text: "" })
+        }
+        .ToggleMode => { let t = s.active; s.tabs[t].mode = if s.tabs[t].mode == .Reading { .Live } else { .Reading } }
+        .SourceMode => { let t = s.active; s.tabs[t].mode = if s.tabs[t].mode == .Source { .Live } else { .Source } }
+        .Left => s.left = !s.left
+        .Right => s.right = !s.right
+        .ShowLeft(p) => { s.left = true; s.left_pane = p }
+        .ShowRight(p) => { s.right = true; s.right_pane = p }
+        .Show(m) => show(mut s, m)
+        .Query(q) => { s.query = move q; s.pick = 0; if s.modal == .Spotlight { s.found = s.look_up(s.query) } }
+        .Pick { down } => {
+            let n = if s.modal == .None { s.suggest().len() } else if s.modal == .Spotlight { s.found.len() } else { s.choices().len() }
+            if n > 0 { s.pick = if s.pick >= n { if down { 0 } else { n - 1 } } else if down { (s.pick + 1) % n } else { (s.pick + n - 1) % n } }
+        }
+        .Accept => accept(mut s)
+        .Choose(at) => { s.pick = at; accept(mut s) }
+        .Dismiss => s.modal = .None
+        .Search(q) => { s.search = move q; look_for(mut s) }
+        .SearchTag(tag) => {
+            s.left = true
+            s.left_pane = .Search
+            s.search = "tag:$tag"
+            look_for(mut s)
+        }
+        .Graph => {
+            for i in 0..s.tabs.len() { if s.tabs[i].graph { s.active = i; return } }
+            if !s.tabs[s.active].path.is_empty() { let at = push_tab(mut s); s.active = at }
+            s.tabs[s.active].graph = true
+            s.graph.build(s.index)
+            s.graph_seen = s.index.version
+        }
+        .Daily => { s.flush_all(); s.jobs.push(.Daily { day: .None }) }
+        .DailyOn(n) => { s.flush_all(); s.jobs.push(.Daily { day: .Some(n) }) }
+        .Month(by) => s.month = if by == 0 { 0 } else { s.month + by }
+        .Poll => {}
+        .Suggest(n) => suggest_pick(mut s, n)
+        .Settings(what) => on_settings(mut s, move what)
+        .Inset(what) => on_inset(mut s, move what)
+        .Versions(path) => ask_versions(mut s, path)
+        .Version(at) => s.pick = at
+        .Restore(at) => restore(mut s, at)
+        .Hello(what) => on_hello(mut s, move what)
+        // An empty one asks for a folder.
+        .OpenVault(path) => if path.is_empty() || path != s.vault { s.jobs.push(.Vault { path: move path }) }
+        .Bookmark(path) => turn_mark(mut s, path)
+        .OpenMark(at) => { let all = s.marks(); if at < all.len() { open_mark(mut s, all[at]) } }
+        .DropMark(at) => { let all = s.marks(); if at < all.len() { drop_mark(mut s, all[at]) } }
+        .PropKind { key, kind } => pick_kind(mut s, key, kind)
+        .PasteProp => { s.pasting = true; s.jobs.push(.Paste) }
+        .LooseOn => s.loose_on = !s.loose_on
+        .LinkLoose(at) => link_loose(mut s, at)
+        .Sort(by) => s.prefs.sort = move by
+        .CollapseAll => s.open_folders = Set.new()
+        .Run(at) => { if at < COMMANDS.len() { let name = COMMANDS[at].0.clone(); run_command(mut s, name) } }
+        .Fold(start) => toggle_fold(mut s, start)
+        .FoldAll(on) => fold_all(mut s, on)
+        .FoldHere => fold_here(mut s)
+        .Peek(what) => s.peek = move what
+        .Media(what) => on_media_msg(mut s, move what)
+        .Hush => s.hush = s.tabs[s.active].buf.asking().map() { move a => asked_from(a) } ?? std.u64.MAX
+        .SaveNow => s.flush_all()
+        .Theme => { let to = !s.aims_dark(); turn_to(mut s, to) }
+        .Tick => tick(mut s)
+        .Pasted(text) => {
+            if std.mem.take(mut s.pasting) { paste_props(mut s, text); return }
+            if s.area is .Some(_) { on_prop(mut s, .Type(.Insert(move text))); return }
+            if s.on_canvas() {
+                if s.desk.edit.is_empty() { let (x, y) = (s.desk.cam.x, s.desk.cam.y); add_card(mut s, .Text, text, x, y) } else { on_desk(mut s, Cam {}, .Act(.Insert(move text))) }
+                return
+            }
+            if s.on_base() || s.on_media() { return }
+            let y = s.tabs[s.active].scroll; edit(mut s, .Insert(move text), y) }
+        .Notice(text) => say(mut s, text)
+        .In { local, what } => in_graph(mut s, local, move what)
+        .Pinch(k) => pinch_text(mut s, k)
+        .DragEnd => { s.dragging = false; s.map_hold = .None }
+        .Find(what) => find(mut s, move what)
+        .Menu { x, y, of } => open_menu(mut s, x, y, move of)
+        .MenuMove { down } => move_pick(mut s, down)
+        .MenuPick(at) => {
+            let .Some(m) = std.mem.replace(mut s.menu, .None) else { return }
+            let .Some(i) = (if at is .Some(_) { at } else { m.pick }) else { return }
+            let all = s.menu_items(m.of)
+            if i < all.len() && !all[i].label.is_empty() { update(mut s, all[i].msg.clone()) }
+        }
+        .MenuClose => s.menu = .None
+        .Ask { modal, path } => ask(mut s, modal, path)
+        .NewNoteIn(folder) => {
+            let path = fresh_path(s, folder, "Untitled")
+            s.name_next = path.clone()
+            s.jobs.push(.Create { path: move path, text: "" })
+        }
+        .Duplicate(path) => { s.flush_all(); s.jobs.push(.Duplicate { path: move path }) }
+        .Reveal(path) => s.jobs.push(.Reveal { path: move path })
+        .CopyText(text) => s.jobs.push(.Copy { text: move text })
+        .CloseOthers(at) => {
+            s.flush_all()
+            if at < s.tabs.len() {
+                let kept = std.mem.replace(mut s.tabs[at], Tab.empty())
+                let pane = kept.pane
+                let all = std.mem.take(mut s.tabs)
+                for t in move all { if t.pane != pane { s.tabs.push(move t) } }
+                s.tabs.push(move kept)
+                s.active = s.tabs.len() - 1
+            }
+        }
+        .Drag { path, to, x, y } => s.drag = .Some(Drag { path: move path, to: move to, x, y })
+        .Drop { path, to } => {
+            s.drag = .None
+            if to is .Some(folder) { move_into(mut s, path, folder) }
+        }
+        .DragStop => s.drag = .None
+        .Desk { cam, what } => on_desk(mut s, cam, move what)
+        .Sheet(what) => on_sheet(mut s, move what)
+        .Prop(what) => on_prop(mut s, move what)
+        .NewBoard { folder, base } => {
+            let path = fresh_path(s, folder, "Untitled", if base { "base" } else { "canvas" })
+            s.jobs.push(.Create { path: move path, text: if base { "views:\n  - type: table\n    name: Table\n" } else { "{\n\t\"nodes\":[],\n\t\"edges\":[]\n}" } })
+        }
+    }
+}
+
+priv fn open_menu(mut s: State, x: f32, y: f32, move of: MenuOf) {
+    if of is .Text { at, scroll, .. } {
+        let t = s.active
+        let (a, z) = s.tabs[t].buf.range()
+        // A right-click inside the selection acts on it; anywhere else moves the caret there.
+        if at < a || at > z || a == z { s.tabs[t].buf.place(at, false) }
+        s.tabs[t].scroll = scroll
+        s.tabs[t].follow = false
+    }
+    if of is .Tab(at) { if at < s.tabs.len() { s.active = at } }
+    if of is .Desk { x: dx, y: dy, id } {
+        s.desk.spot = (dx, dy)
+        if !id.is_empty() && !s.desk.picked.contains(id) { s.desk.picked = Set.new(); let _ = s.desk.picked.insert(id.clone()) }
+    }
+    s.menu = .Some(Menu { x, y, of: move of, pick: .None })
+}
+
+priv fn move_pick(mut s: State, down: bool) {
+    let .Some(m) = std.mem.replace(mut s.menu, .None) else { return }
+    let all = s.menu_items(m.of)
+    let n = all.len()
+    let at = match m.pick { .Some(i) => i, .None => if down { n - 1 } else { 0 } }
+    for _k in 0..n {
+        at = if down { (at + 1) % n } else { (at + n - 1) % n }
+        if !all[at].label.is_empty() { break }
+    }
+    m.pick = .Some(at)
+    s.menu = .Some(move m)
+}
+
+priv fn line() -> Choice { Choice { label: "", msg: .MenuClose } }
+
+/// The types a property can have, with the present one ticked.
+priv fn kind_lines(s: State, mut out: Vec<Choice>, key: str) {
+    // Obsidian gives these three a type of their own.
+    if key == "tags" || key == "aliases" || key == "cssclasses" { return }
+    let now = s.prop_kind(key)
+    for k in KINDS { out.push(Choice { label: if k.0 == now { "✓ ${k.1}" } else { "    ${k.1}" }, msg: .PropKind { key: key.clone(), kind: k.0.clone() } }) }
+    out.push(line())
+}
+
+priv fn file_lines(s: State, mut out: Vec<Choice>, path: str, kind: str) {
+    out.push(Choice { label: "Rename…", msg: .Ask { modal: .Rename, path: path.clone() } })
+    out.push(Choice { label: "Move $kind to…", msg: .Ask { modal: .Move, path: path.clone() } })
+    if kind == "file" {
+        out.push(Choice { label: "Make a copy", msg: .Duplicate(path.clone()) })
+        out.push(Choice { label: "Open version history", msg: .Versions(path.clone()) })
+        if bloodmark.core.is_note_path(path) { out.push(Choice { label: "Export to PDF…", msg: .Ask { modal: .Paper, path: path.clone() } }) }
+    }
+    out.push(Choice { label: if s.is_marked(path) { "Remove bookmark" } else { "Bookmark" }, msg: .Bookmark(path.clone()) })
+    out.push(line())
+    out.push(Choice { label: "Copy path", msg: .CopyText(path.clone()) })
+    out.push(Choice { label: "Reveal in Finder", msg: .Reveal(path.clone()) })
+    out.push(line())
+    out.push(Choice { label: "Delete", msg: .Ask { modal: .Delete, path: path.clone() } })
+}
+
+pub fn State.menu_items(s: State, of: MenuOf) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    match of {
+        .Desk { id, .. } => out = s.desk_menu(id)
+        .DeskSettings => out = s.desk_settings()
+        .DeskHelp => out = desk_help()
+        .Views(key) => if s.insets.get_view(key) is .Some(b) {
+            for i in 0..b.base.views.len() { out.push(Choice { label: if i == b.view { "✓ ${b.base.views[i].name}" } else { "    ${b.base.views[i].name}" }, msg: .Inset(.View { key: key.clone(), at: i }) }) }
+        }
+        .Vaults => {
+            for path in s.vaults { out.push(Choice { label: if path == s.vault { "✓ ${bloodmark.core.base_name(path)}" } else { "    ${bloodmark.core.base_name(path)}" }, msg: .OpenVault(path.clone()) }) }
+            if !out.is_empty() { out.push(line()) }
+            for path in s.others { out.push(Choice { label: "    ${bloodmark.core.base_name(path)} (Obsidian)", msg: .OpenVault(path.clone()) }) }
+            if !s.others.is_empty() { out.push(line()) }
+            out.push(Choice { label: "New vault…", msg: .Hello(.Make) })
+            out.push(Choice { label: "Open folder as vault…", msg: .OpenVault("") })
+        }
+        .Sort => for o in ORDERS { out.push(Choice { label: if o.0 == s.prefs.sort { "✓ ${o.1}" } else { "    ${o.1}" }, msg: .Sort(o.0.clone()) }) }
+        .PropOn { card, key } => {
+            out.push(desk_choice("Rename", .PropDo { card: card.clone(), key: key.clone(), what: .Rename }))
+            out.push(line())
+            kind_lines(s, mut out, key)
+            out.push(desk_choice("Cut", .PropDo { card: card.clone(), key: key.clone(), what: .Cut }))
+            if s.desk.board.find(card) is .Some(i) { out.push(Choice { label: "Copy", msg: .CopyText(bloodmark.core.prop_source(s.text_at(s.desk.board.cards[i].body), key)) }) }
+            out.push(line())
+            out.push(desk_choice("Remove", .PropDo { card: card.clone(), key: key.clone(), what: .Remove }))
+        }
+        .Prop(key) => {
+            out.push(Choice { label: "Rename", msg: .Prop(.Rename(key.clone())) })
+            out.push(line())
+            kind_lines(s, mut out, key)
+            out.push(Choice { label: "Cut", msg: .Prop(.Remove { key: key.clone(), copy: true }) })
+            out.push(Choice { label: "Copy", msg: .CopyText(bloodmark.core.prop_source(s.tabs[s.active].buf.text, key)) })
+            out.push(Choice { label: "Paste", msg: .PasteProp })
+            out.push(line())
+            out.push(Choice { label: "Remove", msg: .Prop(.Remove { key: key.clone(), copy: false }) })
+        }
+        .File(path) => {
+            if bloodmark.core.is_text_path(path) {
+                out.push(Choice { label: "Open in new tab", msg: .Open { path: path.clone(), tab: true } })
+                out.push(Choice { label: "Open to the right", msg: .OpenSide(path.clone()) })
+                out.push(line())
+            }
+            file_lines(s, mut out, path, "file")
+        }
+        .Folder(path) => {
+            out.push(Choice { label: "New note", msg: .NewNoteIn(path.clone()) })
+            out.push(Choice { label: "New canvas", msg: .NewBoard { folder: path.clone(), base: false } })
+            out.push(Choice { label: "New base", msg: .NewBoard { folder: path.clone(), base: true } })
+            out.push(Choice { label: "New folder", msg: .Ask { modal: .NewFolder, path: path.clone() } })
+            if !path.is_empty() {
+                out.push(line())
+                file_lines(s, mut out, path, "folder")
+            }
+        }
+        .Tab(at) => {
+            out.push(Choice { label: "Close", msg: .CloseTab(at) })
+            if at < s.tabs.len() && s.tabs_in(s.tabs[at].pane).len() > 1 { out.push(Choice { label: "Close others", msg: .CloseOthers(at) }) }
+            if at == s.active {
+                out.push(line())
+                out.push(Choice { label: "Split right", msg: .Split(.Right) })
+                out.push(Choice { label: "Split down", msg: .Split(.Down) })
+            }
+            if at < s.tabs.len() && !s.tabs[at].path.is_empty() {
+                out.push(line())
+                file_lines(s, mut out, s.tabs[at].path, "file")
+            }
+        }
+        .Text { link, sub, scroll, .. } => {
+            if !link.is_empty() {
+                out.push(Choice { label: "Open link", msg: .Follow { target: link.clone(), sub: sub.clone(), tab: false } })
+                out.push(Choice { label: "Open link in new tab", msg: .Follow { target: link.clone(), sub: sub.clone(), tab: true } })
+                out.push(Choice { label: "Open to the right", msg: .FollowSide { target: link.clone(), sub: sub.clone() } })
+                out.push(line())
+            }
+            let t = s.tabs[s.active]
+            let writes = t.mode != .Reading
+            let some = !t.buf.selected().is_empty()
+            if some && writes { out.push(Choice { label: "Cut", msg: .Edit { act: .Cut, scroll } }) }
+            if some { out.push(Choice { label: "Copy", msg: .Edit { act: .Copy, scroll } }) }
+            if writes { out.push(Choice { label: "Paste", msg: .Edit { act: .Paste, scroll } }) }
+            if some && writes {
+                out.push(line())
+                out.push(Choice { label: "Bold", msg: .Edit { act: .Wrap("**"), scroll } })
+                out.push(Choice { label: "Italic", msg: .Edit { act: .Wrap("*"), scroll } })
+            }
+            if !out.is_empty() { out.push(line()) }
+            out.push(Choice { label: "Select all", msg: .Edit { act: .All, scroll } })
+        }
+    }
+    out
+}
+
+/// Where the find bar's words are in what the open note shows.
+pub fn State.find_hits(s: State) -> Vec<u64> {
+    let t = s.tabs[s.active]
+    let floor = s.floor(t)
+    [h for h in bloodmark.core.matches(t.buf.text, s.find.query) if h >= floor]
+}
+
+/// Selects a match: the one at the selection or after it when `stay`, else the next or previous.
+priv fn go_match(mut s: State, back: bool, stay: bool) {
+    let t = s.active
+    let hits = s.find_hits()
+    if hits.is_empty() { return }
+    let (a, z) = s.tabs[t].buf.range()
+    let to = if back { hits[hits.len() - 1] } else { hits[0] }
+    if back {
+        for h in hits { if h < a { to = h } }
+    } else {
+        for h in hits { if h >= (if stay { a } else { z }) { to = h; break } }
+    }
+    s.tabs[t].buf.place(to, false)
+    s.tabs[t].buf.place(to + s.find.query.len(), true)
+    s.tabs[t].follow = true
+}
+
+priv fn find(mut s: State, move what: FindMsg) {
+    let t = s.active
+    if s.tabs[t].path.is_empty() || s.on_canvas() || s.on_base() || s.on_media() {
+        if what is .Open { .. } { say(mut s, "Open a note first") }
+        s.find.on = false
+        return
+    }
+    let writes = s.tabs[t].mode != .Reading
+    match move what {
+        .Open { swap } => {
+            s.find.on = true
+            s.find.swap = swap
+            let picked = s.tabs[t].buf.selected()
+            if !picked.is_empty() && !picked.contains("\n") { s.find.query = move picked }
+            go_match(mut s, false, true)
+        }
+        .Query(q) => { s.find.query = move q; go_match(mut s, false, true) }
+        .With(w) => s.find.with = move w
+        .Step { back } => go_match(mut s, back, false)
+        .Swap => {
+            if !writes || s.find.query.is_empty() { return }
+            let same = std.text.ascii_lower_str(s.tabs[t].buf.selected()) == std.text.ascii_lower_str(s.find.query)
+            if same {
+                let with = s.find.with.clone()
+                let (a, z) = s.tabs[t].buf.range()
+                s.tabs[t].buf.replace(a, z, with)
+                s.tabs[t].idle = 0
+            }
+            go_match(mut s, false, false)
+        }
+        .SwapAll => {
+            if !writes { return }
+            let (query, with) = (s.find.query.clone(), s.find.with.clone())
+            let floor = s.floor(s.tabs[t])
+            let n = s.tabs[t].buf.replace_all(query, with, floor)
+            s.tabs[t].idle = 0
+            say(mut s, if n == 1 { "Replaced 1 match" } else { "Replaced $n matches" })
+        }
+        .Close => s.find.on = false
+    }
+}
+
+/// Lays out the open note's diagrams that aren't laid out yet.
+pub fn State.sync_charts(mut s: State) {
+    let texts: Vec<str> = [o.0.clone() for o in s.on_screen()]
+    let all = std.text.join(texts, "\n")
+    if s.charts_seen.0 == all && s.charts_seen.1 == s.dark { return }
+    s.sync_sums(texts)
+    for text in texts {
+        if !text.contains("mermaid") { continue }
+        // Every edit of a diagram adds one, so start over now and then.
+        if s.charts.len() > 200 { s.charts = Map.new() }
+        for src in charts_in(text) {
+            let key = chart_key(s.dark, src, s.blood())
+            if !s.charts.contains(key) { s.charts.insert(move key, make_chart(src, s.dark, s.blood())) }
+        }
+    }
+    s.charts_seen = (move all, s.dark)
+}
+
+priv fn step_history(mut s: State, back: bool) {
+    let at = s.active
+    let here = s.tabs[at].path.clone()
+    let got = if back { try s.tabs[at].back.pop() } else { try s.tabs[at].forward.pop() }
+    let .Ok(to) = got else { return }
+    if load(mut s, at, to) && !here.is_empty() {
+        if back { s.tabs[at].forward.push(move here) } else { s.tabs[at].back.push(move here) }
+    }
+}
+
+/// Takes the disk's version of a file. An open tab follows it unless it has unsaved edits,
+/// which the next save then keeps as a separate copy.
+pub fn State.arrived(mut s: State, path: str, move text: str, modified: i64, created: i64 = 0) {
+    if !bloodmark.core.is_text_path(path) { s.stale.push(path.clone()) }
+    for t in mut s.tabs {
+        if t.path == path && !t.dirty() && t.buf.text != text {
+            let caret = t.buf.caret
+            t.buf = bloodmark.core.Buffer.new(text.clone())
+            t.buf.place(caret, false)
+            t.base = text.clone()
+        }
+    }
+    let _ = s.index.put(path, move text, modified, created)
+}

@@ -1,0 +1,1024 @@
+/// The window around the note: the vault's column, the margin and its rail, tabs, the dock and dialogs.
+namespace bloodmark.app
+
+const LEFT_W: f32 = 264.0
+const RIGHT_W: f32 = 272.0
+/// The strip at the window's right edge that picks what the margin shows.
+const RAIL_W: f32 = 44.0
+const TAB_H: f32 = 40.0
+/// Where a pane's first tab starts.
+const TAB_X: f32 = 12.0
+/// The corner that the window's own buttons take, in the window's points.
+const LIGHTS_W: f32 = 78.0
+const LIGHTS_H: f32 = 30.0
+const HEAD_H: f32 = 36.0
+/// The dock along the bottom of the window.
+const DOCK_H: f32 = 42.0
+/// The vault's name, and the words under it that pick what the left column shows.
+const VAULT_H: f32 = 48.0
+const WORDS_H: f32 = 34.0
+const TITLE_H: f32 = 44.0
+
+/// The open pane, inside which its page is.
+pub fn pane_id(s: State) -> ui.Id { ui.key("window").child("root").child("main").child("panes").child("pane").index(s.pane()).child("in").child("box") }
+
+pub fn note_id(s: State) -> ui.Id { pane_id(s).child("note").child("page") }
+
+/// What takes the keys in the active tab.
+pub fn page_id(s: State) -> ui.Id { if s.on_canvas() { desk_id(s) } else if s.on_base() { sheet_id(s) } else if s.on_media() { media_id(s) } else { note_id(s) } }
+
+/// A dialog without a text field takes the keyboard itself, so nothing is typed into the note behind.
+pub fn hold_id() -> ui.Id { ui.key("window").child("modal").child("card") }
+
+/// What takes the keyboard in the open dialog.
+priv fn State.dialog_id(s: State) -> ui.Id {
+    if s.modal == .Spotlight { return spot_id() }
+    let field = match s.modal { .Delete | .Plugins | .History => false, .Settings => s.settings == .Hotkeys, _ => true }
+    if s.modal == .Settings && s.settings == .Notes { return place_id(PLACES[0].0) }
+    if s.modal == .Settings && s.listening is .Some(_) { listen_id() } else if field { query_id() } else { hold_id() }
+}
+
+pub fn query_id() -> ui.Id { ui.key("window").child("modal").child("card").child("query") }
+
+fn label(mut v: ui.View<Msg>, key: str, text: str, pt: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+/// Cuts `text` to `width` with an ellipsis, so long names never push a row wider.
+fn fit(mut v: ui.View<Msg>, text: str, pt: f32, face: u8, width: f32) -> str {
+    let font = ui.Font.sized(pt, face)
+    // Only as much as could fit is looked at: the thinnest letters are about a fifth as wide as tall.
+    let most = (std.num.max<f32>(width, 0.0) / pt * 5.0).to_u64() + 2
+    let ends: Vec<u64> = [0]
+    while ends.len() <= most && ends[ends.len() - 1] < text.len() { ends.push(std.text.next_grapheme(text, ends[ends.len() - 1])) }
+    if ends[ends.len() - 1] == text.len() && v.measure_text(text, font) <= width { return text.clone() }
+    // The longest start that fits lies between `low` and `high`.
+    let low: u64 = 0
+    let high = ends.len() - 1
+    while low < high {
+        let mid = (low + high + 1) / 2
+        if v.measure_text("${bloodmark.core.cut(text, 0, ends[mid])}…", font) <= width { low = mid } else { high = mid - 1 }
+    }
+    "${bloodmark.core.cut(text, 0, ends[low])}…"
+}
+
+fn icon_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, name: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        if on { underline(mut v, look, 6.0, 25.0, 16.0, true) }
+        glyph(mut v, "i", symbol, 16.0, if on { look.accent } else { look.muted })
+    }
+    v.describe_click_label(name)
+}
+
+/// A button that opens a menu under itself.
+fn menu_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, name: str, side: f32, pt: f32, ink: ui.Color, of: MenuOf) {
+    let st = v.style(ui.Style { hover_bg: .Some(look.hover), radius: 2.0 })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
+        glyph(mut v, "i", symbol, pt, ink)
+    }
+    v.describe_label(name)
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { .. } { .Send(.Menu { x: e.rect.x - 228.0 + side, y: e.rect.y + side + 2.0, of: of.clone() }) } else { .Pass }
+    }
+}
+
+/// A word that picks what a column shows, inked under while it does.
+fn word_tab(mut v: ui.View<Msg>, look: Look, key: str, words: str, on: bool, move msg: Msg) {
+    let wide = v.measure_text(caps(words), ui.Font.sized(13.0, FACE_LABEL)) + 14.0
+    let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(WORDS_H - 6.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        underline(mut v, look, 7.0, WORDS_H - 9.0, wide - 14.0, on)
+        label(mut v, "t", caps(words), 13.0, FACE_LABEL, if on { look.text } else { look.faint })
+    }
+    v.describe_click_label(words)
+}
+
+/// A full-width clickable line in a list. The words of the one picked are stamped.
+priv fn item(mut v: ui.View<Msg>, look: Look, ix: u64, text: str, tail: str, indent: f32, on: bool, width: f32, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 2.0, bg: if on { .Some(look.hover) } else { .None }, hover_bg: .Some(look.hover) })
+    v.row_ix(ix, ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left: 8.0 + indent, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(move msg)
+        let tail_w: f32 = if tail.is_empty() { 0.0 } else { 40.0 }
+        let face = if on { FACE_STRONG } else { FACE_TEXT }
+        let shown = fit(mut v, text, 12.5, face, width - indent - 40.0 - tail_w)
+        if on { let wide = v.measure_text(shown, ui.Font.sized(12.5, face)); stamp(mut v, 3.0 + indent, 3.0, wide + 10.0, 20.0, look.fill) }
+        label(mut v, "t", shown, 12.5, face, if on { look.on_fill } else { look.muted })
+        if !tail.is_empty() {
+            v.space()
+            label(mut v, "n", tail, 11.0, FACE_TEXT, look.faint)
+        }
+    }
+}
+
+/// Words where a list would be, or about it, in line with its rows.
+priv fn aside(mut v: ui.View<Msg>, look: Look, key: str, text: str) {
+    v.row(key, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => label(mut v, "t", soft(text), 12.0, FACE_TEXT, look.faint) }
+}
+
+/// The note that the lines under it are from.
+priv fn source(mut v: ui.View<Msg>, look: Look, ix: u64, name: str, tail: str, width: f32, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+    v.row_ix(ix, ui.Box { h: .Fixed(30.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        let shown = fit(mut v, name, 13.0, FACE_STRONG, width - 72.0)
+        label(mut v, "t", shown, 13.0, FACE_STRONG, look.text)
+        if !tail.is_empty() {
+            v.space()
+            label(mut v, "n", tail, 11.0, FACE_TEXT, look.faint)
+        }
+    }
+}
+
+/// A row and the gap under it in the file list.
+const ROW_STEP: f32 = 27.0
+
+/// The folder a drag that began on row `at` is over, if it is over the file list.
+priv fn drop_on(s: State, rows: Vec<TreeRow>, at: u64, e: ui.DragEvent) -> Option<str> {
+    if e.x < 0.0 || e.x > LEFT_W || e.y < s.lights().h + VAULT_H + WORDS_H { return .None }
+    let to = at.to_i64() + std.f32.floor((e.y - e.rect.y) / ROW_STEP).to_i64()
+    if to < 0 { return .None }
+    if to >= rows.len().to_i64() { return .Some("") }
+    let r = rows[to.to_u64()]
+    .Some(if r.folder { r.path.clone() } else { bloodmark.core.folder_of(r.path) })
+}
+
+priv fn files_pane(s: State, mut v: ui.View<Msg>, look: Look) {
+    let rows = tree(s)
+    v.row("bar", ui.Box { h: .Fixed(38.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+        v.row("note", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.on_click(.NewNote)
+            glyph(mut v, "i", "plus", 15.0, look.accent)
+            label(mut v, "t", "new note", 13.0, FACE_TEXT, look.text)
+        }
+        v.describe_click_label("New note")
+        v.space()
+        icon_button(mut v, look, "folder", "folder-plus", "New folder", false, .Ask { modal: .NewFolder, path: bloodmark.core.folder_of(s.tabs[s.active].path) })
+        menu_button(mut v, look, "sort", "sort", "Change sort order", 28.0, 16.0, look.muted, .Sort)
+        icon_button(mut v, look, "shut", "collapse", "Collapse all", false, .CollapseAll)
+    }
+    v.col("filebox", ui.Box { h: .Fill }) { mut v => file_rows(s, rows, mut v, look) }
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { button: .Right, .. } { .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Folder("") }) } else { .Pass }
+    }
+}
+
+priv fn file_rows(s: State, rows: Vec<TreeRow>, mut v: ui.View<Msg>, look: Look) {
+    v.scroll("files", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        for i in 0..rows.len() {
+            let r = rows[i]
+            file_row(s, r, i, mut v, look)
+            // A row that can be dragged gets no click from the mouse, so a press that hardly moves
+            // answers as one here.
+            v.on_drag { e =>
+                let far = e.dx.abs() + e.dy.abs() > 6.0
+                match e.kind {
+                    .Start => .None
+                    .Move => if far { .Some(.Drag { path: r.path.clone(), to: drop_on(s, rows, i, e), x: e.x, y: e.y }) } else { .None }
+                    .End => if far { .Some(.Drop { path: r.path.clone(), to: drop_on(s, rows, i, e) }) } else if r.folder { .Some(.Folder(r.path.clone())) } else { .Some(.Open { path: r.path.clone(), tab: false }) }
+                    .Cancel => .Some(.DragStop)
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                if e.kind is .Down { button: .Right, .. } {
+                    .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: if r.folder { .Folder(r.path.clone()) } else { .File(r.path.clone()) } })
+                } else { .Pass }
+            }
+        }
+        if rows.is_empty() { aside(mut v, look, "none", if s.ready { "This folder has no notes yet." } else { "Reading your vault…" }) }
+    }
+}
+
+/// How far each level of folders is set in.
+const STEP_IN: f32 = 16.0
+
+/// A folder or a file, with a line down from each folder it is in. The open note is stamped.
+priv fn file_row(s: State, r: TreeRow, ix: u64, mut v: ui.View<Msg>, look: Look) {
+    let on = !r.folder && s.tabs[s.active].path == r.path
+    let left = 6.0 + r.depth.to_f32() * STEP_IN
+    let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+    v.row_ix(ix, ui.Box { h: .Fixed(ROW_STEP - 1.0), align: .Center, gap: 5.0, style: st, pad: ui.Insets { left, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(if r.folder { .Folder(r.path.clone()) } else { .Open { path: r.path.clone(), tab: false } })
+        for d in 0..r.depth { paint_box(mut v, 11.5 + d.to_f32() * STEP_IN, -1.0, 1.0, ROW_STEP + 1.0, look.line, 0.0) }
+        let tail = if r.folder { "" } else { extension_tag(r.path) }
+        let face = if on { FACE_STRONG } else if r.folder { FACE_MED } else { FACE_TEXT }
+        let shown = fit(mut v, if r.folder || bloodmark.core.is_note_path(r.path) { r.name.clone() } else { bare_name(r.path) }, 13.0, face, LEFT_W - left - 45.0 - (if tail.is_empty() { 0.0 } else { 52.0 }))
+        // Behind the name, so it comes before it.
+        if on { let wide = v.measure_text(shown, ui.Font.sized(13.0, face)); stamp(mut v, left + 13.0, 3.0, wide + 9.0, 20.0, look.fill) }
+        v.row("mark", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), align: .Center, justify: .Center }) { mut v =>
+            if r.folder { glyph(mut v, "i", if s.open_folders.contains(r.path) { "chevron-down" } else { "chevron-right" }, 12.0, look.faint) }
+        }
+        label(mut v, "t", shown, 13.0, face, if on { look.on_fill } else if r.folder { look.text } else { look.muted })
+        if !tail.is_empty() {
+            v.space()
+            label(mut v, "n", tail, 11.0, FACE_LABEL, look.faint)
+        }
+    }
+}
+
+/// What kind of file a row is, for anything but a note: `CANVAS`, `BASE`, `PNG`.
+priv fn extension_tag(path: str) -> str {
+    if bloodmark.core.is_note_path(path) { return "" }
+    let leaf = bloodmark.core.base_name(path)
+    let bare = bare_name(path).len()
+    if bare >= leaf.len() { return "" }
+    std.text.ascii_upper_str(bloodmark.core.cut(leaf, bare + 1, leaf.len()))
+}
+
+pub struct TreeRow {
+    pub path: str
+    pub name: str
+    pub folder: bool
+    pub depth: u64
+}
+
+/// The visible file list: folders first, then files, each sorted by name.
+pub fn tree(s: State) -> Vec<TreeRow> {
+    let out: Vec<TreeRow> = []
+    grow(s, "", 0, mut out)
+    out
+}
+
+priv fn grow(s: State, dir: str, depth: u64, mut out: Vec<TreeRow>) {
+    let under = if dir.is_empty() { "" } else { "$dir/" }
+    let folders: Vec<str> = []
+    let files: Vec<(str, u64)> = []
+    for i in 0..s.index.files.len() {
+        let f = s.index.files[i]
+        if f.folder == dir { files.push((std.text.ascii_lower_str(f.name), i)); continue }
+        if !f.folder.starts_with(under) { continue }
+        let rest = bloodmark.core.cut(f.folder, under.len(), f.folder.len())
+        let end = bloodmark.core.find_at(rest, "/", 0) ?? rest.len()
+        let name = bloodmark.core.cut(rest, 0, end)
+        if !folders.contains(name) { folders.push(move name) }
+    }
+    // Folders with nothing in them have no file to give them away.
+    for d in s.folders {
+        if bloodmark.core.folder_of(d) != dir { continue }
+        let name = bloodmark.core.base_name(d)
+        if !folders.contains(name) { folders.push(move name) }
+    }
+    folders.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    s.sort_files(mut files)
+    if s.prefs.sort == "alphabeticalReverse" { folders.reverse() }
+    for name in folders {
+        let path = "$under$name"
+        let open = s.open_folders.contains(path)
+        out.push(TreeRow { path: path.clone(), name: name.clone(), folder: true, depth })
+        if open { grow(s, path, depth + 1, mut out) }
+    }
+    for f in files {
+        let file = s.index.files[f.1]
+        out.push(TreeRow { path: file.path.clone(), name: file.name.clone(), folder: false, depth })
+    }
+}
+
+/// A box to type in. The hint in an empty one is fainter than what is typed.
+fn field_style(mut v: ui.View<Msg>, look: Look, empty: bool) -> ui.FieldSpec {
+    let st = v.style(ui.Style { bg: .Some(look.bg), border_w: 1.0, border: .Some(look.line), radius: 2.0, color: .Some(if empty { look.faint } else { look.text }), caret_ink: .Some(look.accent), pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(13.0, FACE_TEXT) })
+    ui.FieldSpec { style: st, h: .Fixed(32.0) }
+}
+
+priv fn search_pane(s: State, mut v: ui.View<Msg>, look: Look) {
+    v.col("searchbox", ui.Box { pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+        let spec = field_style(mut v, look, s.search.is_empty())
+        v.field("q", "search, tag: file: OR /…/", s.search, spec) { move q => .Search(move q) }
+    }
+    v.scroll("hits", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        if !s.search.trim().is_empty() {
+            let n = s.hits.len()
+            aside(mut v, look, "count", if !s.search_trouble.is_empty() { s.search_trouble.clone() } else if n == 0 { "No notes match." } else if n == 1 { "1 note" } else { "$n notes" })
+        }
+        let row: u64 = 0
+        for h in s.hits {
+            if h.file >= s.index.files.len() { continue }
+            let path = s.index.files[h.file].path
+            source(mut v, look, row, s.index.files[h.file].name, "${h.lines.len()}", LEFT_W, .Open { path: path.clone(), tab: false })
+            row += 1
+            for k in 0..std.num.min(h.lines.len(), 5) {
+                item(mut v, look, row, s.index.line_text(h.file, h.lines[k]).trim(), "", 12.0, false, LEFT_W, .GoLine { path: path.clone(), line: h.lines[k] })
+                row += 1
+            }
+            if row > 300 { break }
+        }
+    }
+}
+
+priv fn tags_pane(s: State, mut v: ui.View<Msg>, look: Look) {
+    let tags = s.index.tags()
+    v.scroll("tags", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        for i in 0..tags.len() { item(mut v, look, i, "#${tags[i].0}", "${tags[i].1}", 0.0, false, LEFT_W, .SearchTag(tags[i].0.clone())) }
+        if tags.is_empty() { aside(mut v, look, "none", "No tags in this vault.") }
+    }
+}
+
+priv fn marks_pane(s: State, mut v: ui.View<Msg>, look: Look) {
+    let all = s.marks()
+    v.scroll("marks", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        for i in 0..all.len() {
+            let m = all[i]
+            let left = 8.0 + m.depth.to_f32() * 14.0
+            let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+            v.row_ix(i, ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0, style: st, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                if m.kind != "group" { v.on_click(.OpenMark(i)) }
+                glyph(mut v, "i", m.icon(), 14.0, look.faint)
+                let shown = fit(mut v, m.name(), 13.0, FACE_TEXT, LEFT_W - left - 70.0)
+                label(mut v, "t", shown, 13.0, if m.kind == "group" { FACE_STRONG } else { FACE_TEXT }, look.muted)
+                v.space()
+                if m.kind != "group" { icon_button(mut v, look, "off", "x", "Remove bookmark", false, .DropMark(i)) }
+            }
+        }
+        if all.is_empty() { aside(mut v, look, "none", "Right-click a file to bookmark it.") }
+    }
+}
+
+/// Under the backlinks: words in other notes that name this one, each with a button to link it.
+priv fn loose_rows(s: State, mut v: ui.View<Msg>, look: Look) {
+    v.spacer("loose_gap", .Fixed(1.0), .Fixed(10.0))
+    item(mut v, look, 9_999, "${if s.loose_on { "▾" } else { "▸" }} unlinked mentions", if s.loose_on { "${s.loose.len()}" } else { "" }, 0.0, false, RIGHT_W, .LooseOn)
+    if !s.loose_on { return }
+    if s.loose.is_empty() { aside(mut v, look, "loose_none", "No other note names this one.") }
+    for i in 0..s.loose.len() {
+        let m = s.loose[i]
+        if m.file >= s.index.files.len() { continue }
+        let path = s.index.files[m.file].path.clone()
+        if i == 0 || s.loose[i - 1].file != m.file { source(mut v, look, 10_000 + i * 2, s.index.files[m.file].name, "", RIGHT_W, .Open { path: path.clone(), tab: false }) }
+        let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+        v.row_ix(10_001 + i * 2, ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left: 20.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            v.on_click(.GoLine { path: path.clone(), line: m.line })
+            let shown = fit(mut v, s.index.line_text(m.file, m.line).trim(), 13.0, FACE_TEXT, RIGHT_W - 100.0)
+            label(mut v, "t", shown, 13.0, FACE_TEXT, look.muted)
+            v.space()
+            icon_button(mut v, look, "link", "link", "Link", false, .LinkLoose(i))
+        }
+    }
+}
+
+priv fn side_title(mut v: ui.View<Msg>, look: Look, text: str) {
+    v.row("title", ui.Box { h: .Fixed(TITLE_H), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => label(mut v, "t", caps(text), 15.0, FACE_LABEL, look.text) }
+}
+
+priv fn right_pane(s: State, mut v: ui.View<Msg>, look: Look) {
+    let t = s.tabs[s.active]
+    let file = if t.path.is_empty() { Option<u64>.None } else { s.index.find_path(t.path) }
+    let title = match s.right_pane { .Backlinks => "Linked mentions", .Outline => "Outline", .Properties => "Properties", .Calendar => "Calendar", .Local => "Local graph", .Outgoing => "Links in this note" }
+    side_title(mut v, look, title)
+    if s.right_pane == .Local {
+        draw_graph(s, true, mut v, look, RIGHT_W, std.num.max<f32>(v.vp().h - DOCK_H - TITLE_H, 100.0))
+        return
+    }
+    if s.right_pane == .Calendar {
+        calendar(s, mut v, look)
+        return
+    }
+    let .Some(at) = file else {
+        v.row("empty", ui.Box { pad: ui.Insets.xy(16.0, 4.0) }) { mut v => label(mut v, "t", "open a note to see this.", 12.0, FACE_TEXT, look.faint) }
+        return
+    }
+    v.scroll("info", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        let row: u64 = 0
+        match s.right_pane {
+            .Calendar | .Local => {}
+            .Outgoing => {
+                let (there, none) = s.outgoing()
+                for f in there { item(mut v, look, row, bloodmark.core.strip_md(s.index.files[f].path), extension_tag(s.index.files[f].path), 0.0, false, RIGHT_W, .Open { path: s.index.files[f].path.clone(), tab: false }); row += 1 }
+                if !none.is_empty() { item(mut v, look, row, "not made yet", "", 0.0, false, RIGHT_W, .Tick); row += 1 }
+                for n in none { item(mut v, look, row, n, "", 12.0, false, RIGHT_W, .Follow { target: n.clone(), sub: "", tab: false }); row += 1 }
+                if row == 0 { aside(mut v, look, "none", "This note links to nothing.") }
+            }
+            .Backlinks => {
+                // Edges come grouped by source, in line order.
+                let last: (u64, u64) = (std.u64.MAX, 0)
+                for e in s.index.backlinks(at) {
+                    let path = s.index.files[e.source].path
+                    if e.source != last.0 {
+                        source(mut v, look, row, s.index.files[e.source].name, "", RIGHT_W, .Open { path: path.clone(), tab: false })
+                        row += 1
+                    } else if e.line == last.1 { continue }
+                    item(mut v, look, row, s.index.line_text(e.source, e.line).trim(), "", 12.0, false, RIGHT_W, .GoLine { path: path.clone(), line: e.line })
+                    row += 1
+                    last = (e.source, e.line)
+                }
+                if row == 0 { aside(mut v, look, "none", "No notes link here.") }
+                loose_rows(s, mut v, look)
+            }
+            .Outline => {
+                for h in bloodmark.core.parse_note(t.buf.text).headings {
+                    item(mut v, look, row, h.text, "", (h.level - 1).to_f32() * 12.0, false, RIGHT_W, .GoLine { path: t.path.clone(), line: h.line })
+                    row += 1
+                }
+                if row == 0 { aside(mut v, look, "none", "This note has no headings.") }
+            }
+            .Properties => {
+                for p in bloodmark.core.parse_note(t.buf.text).props {
+                    v.col_ix(row, ui.Box { gap: 2.0, pad: ui.Insets.xy(8.0, 5.0) }) { mut v =>
+                        label(mut v, "k", p.key, 12.0, FACE_TEXT, look.faint)
+                        let shown = fit(mut v, std.text.join(p.values, ", "), 13.0, FACE_TEXT, RIGHT_W - 40.0)
+                        label(mut v, "v", shown, 13.0, FACE_TEXT, look.text)
+                    }
+                    row += 1
+                }
+                if row == 0 { aside(mut v, look, "none", "This note has no properties.") }
+            }
+        }
+    }
+}
+
+/// A month of daily notes: a dot marks a day that has one, and a click opens or makes it.
+priv fn calendar(s: State, mut v: ui.View<Msg>, look: Look) {
+    let now = std.time.civil_from_days(s.today)
+    let months = now.year.to_i64() * 12 + now.month.to_i64() - 1 + s.month
+    let year = months / 12
+    let first = std.time.days_from_civil(std.time.civil_from_days(month_start(year, months % 12 + 1)))
+    let next = month_start(if months % 12 == 11 { year + 1 } else { year }, (months + 1) % 12 + 1)
+    let at = std.time.DateTime { date: std.time.civil_from_days(first), time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }
+    v.col("cal", ui.Box { gap: 2.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(30.0), align: .Center, gap: 2.0 }) { mut v =>
+            label(mut v, "m", std.text.ascii_lower_str(std.time.format_civil(at, "%B %Y")), 13.0, FACE_TEXT, look.text)
+            v.space()
+            icon_button(mut v, look, "prev", "chevron-left", "Previous month", false, .Month(-1))
+            icon_button(mut v, look, "now", "circle", "This month", false, .Month(0))
+            icon_button(mut v, look, "next", "chevron-right", "Next month", false, .Month(1))
+        }
+        v.row("days", ui.Box { h: .Fixed(20.0) }) { mut v =>
+            for d in 0..7 {
+                v.row_ix(d, ui.Box { w: .Fixed(34.0), justify: .Center }) { mut v => label(mut v, "d", ["M", "T", "W", "T", "F", "S", "S"][d], 11.0, FACE_TEXT, look.faint) }
+            }
+        }
+        // Day 0 was a Thursday, so this counts from Monday.
+        let lead = (first + 3) % 7
+        for week in 0..6 {
+            let from = first - lead + week.to_i64() * 7
+            if from >= next { break }
+            v.row_ix(week + 10, ui.Box { h: .Fixed(34.0) }) { mut v =>
+                for d in 0..7 {
+                    let day = from + d.to_i64()
+                    let inside = day >= first && day < next
+                    let st = v.style(ui.Style { radius: 2.0, hover_bg: if inside { .Some(look.hover) } else { .None } })
+                    v.col_ix(d, ui.Box { w: .Fixed(34.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                        if inside {
+                            v.on_click(.DailyOn(day))
+                            if day == s.today { stamp(mut v, 3.0, 4.0, 28.0, 24.0, look.fill) }
+                            let date = std.time.DateTime { date: std.time.civil_from_days(day), time: at.time }
+                            let has = s.index.find_path(daily_path(s.config, date)) is .Some(_)
+                            label(mut v, "n", "${day - first + 1}", 12.0, if day == s.today { FACE_STRONG } else { FACE_TEXT }, if day == s.today { look.on_fill } else { look.text })
+                            if has { paint_box(mut v, 13.0, 25.0, 8.0, 2.0, if day == s.today { look.on_fill } else { look.fill }, 0.0) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The day number of the first of `month` (1 to 12).
+priv fn month_start(year: i64, month: i64) -> i64 {
+    // Counting years from March puts the leap day last, so month lengths repeat evenly.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 - 719468
+}
+
+pub fn suggest_box(s: State, mut v: ui.View<Msg>, look: Look, ideas: Vec<(str, str)>, x: f32, y: f32) {
+    let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.3 })
+    v.col("ideas", ui.Box { pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(320.0), gap: 1.0, style: card, pad: ui.Insets.all(5.0) }) { mut v =>
+            for i in 0..ideas.len() { item(mut v, look, i, ideas[i].0, "", 0.0, i == s.pick, 310.0, .Suggest(i)) }
+        }
+    }
+}
+
+priv fn plugin_list(s: State, mut v: ui.View<Msg>, look: Look) {
+    label(mut v, "a", "bloodmark plugins", 13.0, FACE_STRONG, look.text)
+    if s.config.ours.is_empty() { label(mut v, "b", "Put Lua files in .bloodmark/plugins in your vault, then reopen bloodmark.", 13.0, FACE_TEXT, look.muted) }
+    for i in 0..s.config.ours.len() {
+        let p = s.config.ours[i]
+        let n = p.commands.len()
+        pair(mut v, look, i, p.name, if !p.error.is_empty() { p.error.clone() } else if n == 1 { "1 command" } else { "$n commands" }, !p.error.is_empty())
+    }
+    v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+    label(mut v, "c", "Enabled in Obsidian", 13.0, FACE_STRONG, look.text)
+    if s.config.theirs.is_empty() { label(mut v, "d", "None", 13.0, FACE_TEXT, look.muted) }
+    for i in 0..s.config.theirs.len() { pair(mut v, look, 1000 + i, s.config.theirs[i].1, plugin_status(s.config.theirs[i].0), false) }
+}
+
+priv fn pair(mut v: ui.View<Msg>, look: Look, ix: u64, name: str, note: str, bad: bool) {
+    v.row_ix(ix, ui.Box { h: .Fixed(24.0), align: .Center, gap: 12.0 }) { mut v =>
+        label(mut v, "n", name, 13.0, FACE_TEXT, look.text)
+        v.space()
+        let shown = fit(mut v, note, 12.0, FACE_TEXT, 300.0)
+        label(mut v, "s", shown, 12.0, FACE_TEXT, if bad { look.bad } else { look.faint })
+    }
+}
+
+priv fn tab_bar(s: State, pane: u64, tab: u64, size: ui.Size, mut v: ui.View<Msg>, look: Look, w: f32) {
+    let bar = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
+    v.row("tabs", ui.Box { h: .Fixed(TAB_H), align: .Center, gap: 4.0, style: bar, pad: ui.Insets { left: tabs_x(s, pane), top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        let each = tab_width(s, pane, w)
+        for i in s.tabs_in(pane) {
+            let on = i == tab
+            let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+            v.row_ix(i, ui.Box { w: .Fixed(each), h: .Fixed(30.0), align: .Center, gap: 4.0, style: st, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.Tab(i))
+                // The tab in front is inked under where the keys go.
+                if !on || tab != s.active { paint_box(mut v, 10.0, 28.0, each - 20.0, 1.0, if on { look.text } else { look.line }, 0.0) } else { underline(mut v, look, 10.0, 28.0, each - 20.0, true) }
+                let unsaved = s.tabs[i].dirty()
+                if unsaved { wet(mut v, 6.0, look.accent) }
+                let face = if on { FACE_MED } else { FACE_TEXT }
+                let name = fit(mut v, if s.tabs[i].path.is_empty() { soft(s.title(i)) } else { s.title(i) }, 13.0, face, each - 44.0 - (if unsaved { 10.0 } else { 0.0 }))
+                label(mut v, "t", name, 13.0, face, if on && tab == s.active { look.text } else { look.muted })
+                v.space()
+                let x = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+                v.row("x", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: x }) { mut v =>
+                    v.on_click(.CloseTab(i))
+                    glyph(mut v, "i", "x", 14.0, look.faint)
+                }
+                v.describe_click_label("Close tab")
+            }
+            // As for files, a press that hardly moves opens the tab.
+            v.on_drag { e => match e.kind {
+                .Start => .None
+                .Move => if (e.x - e.start_x).abs() + (e.y - e.start_y).abs() < 8.0 && s.tab_drag is .None { .None } else { .Some(.TabDrag { tab: i, x: e.x, y: e.y, to: drop_place(s, i, e.x, e.y, size) }) }
+                .End => if s.tab_drag is .None { .Some(.Tab(i)) } else { .Some(.TabDrop { tab: i, to: drop_place(s, i, e.x, e.y, size) }) }
+                .Cancel => if s.tab_drag is .None { .None } else { .Some(.TabStay) }
+            } }
+            v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+                if e.kind is .Down { button: .Right, .. } { .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Tab(i) }) } else { .Pass }
+            }
+        }
+        icon_button(mut v, look, "new", "plus", "New tab", false, .NewTab)
+    }
+}
+
+priv fn header(s: State, tab: u64, mut v: ui.View<Msg>, look: Look) {
+    let t = s.tabs[tab]
+    // Minimal keeps the path out of sight until the pointer comes near.
+    let quiet = v.style(ui.Style { opacity: if s.minimal() { 0.0 } else { 1.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, gap: 4.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        v.row("path", ui.Box { w: .Hug, style: quiet }) { mut v => label(mut v, "crumb", if t.path.is_empty() { soft(s.title(tab)) } else { (if bloodmark.core.folder_of(t.path).is_empty() { bare_name(t.path) } else { "${bloodmark.core.folder_of(t.path)}/${bare_name(t.path)}" }).replace("/", " / ") }, 12.0, FACE_TEXT, look.faint) }
+        v.space()
+        icon_button(mut v, look, "back", "arrow-left", "Go back", false, .Back)
+        icon_button(mut v, look, "fwd", "arrow-right", "Go forward", false, .Forward)
+        if !t.path.is_empty() && !s.canvas_tab(tab) && !s.base_tab(tab) && !s.media_tab(tab) {
+            let reading = t.mode == .Reading
+            icon_button(mut v, look, "mode", if reading { "pen-line" } else { "book-open" }, if reading { "Edit this note" } else { "Reading view" }, false, .ToggleMode)
+        }
+        if !t.path.is_empty() { menu_button(mut v, look, "more", "ellipsis", "More options", 28.0, 16.0, look.muted, .File(t.path.clone())) }
+    }
+}
+
+/// Where the panes start in a window of `size`, and the room they have.
+priv fn panes_box(s: State, size: ui.Size) -> ui.Rect {
+    let left = if s.left { LEFT_W } else { 0.0 }
+    ui.Rect.new(left, 0.0, std.num.max<f32>(size.w - left - (if s.right { RIGHT_W } else { 0.0 }) - RAIL_W, 200.0), std.num.max<f32>(size.h - DOCK_H, 100.0))
+}
+
+priv fn drop_place(s: State, tab: u64, x: f32, y: f32, size: ui.Size) -> Option<Landing> {
+    let b = panes_box(s, size)
+    s.landing(tab, x - b.x, y - b.y, b.w, b.h)
+}
+
+/// One pane: its tabs, the path of the one it shows, and the page itself.
+priv fn draw_pane(s: State, pane: u64, tab: u64, size: ui.Size, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    paint_box(mut v, 0.0, TAB_H, w, std.num.max<f32>(h - TAB_H, 0.0), look.bg, 0.0)
+    tab_bar(s, pane, tab, size, mut v, look, w)
+    header(s, tab, mut v, look)
+    let page_h = std.num.max<f32>(h - TAB_H - HEAD_H, 40.0)
+    if s.tabs[tab].graph {
+        draw_graph(s, false, mut v, look, w, page_h)
+    } else if s.canvas_tab(tab) {
+        if s.desk_of(tab) is .Some(d) { draw_desk(s, tab, d, mut v, look, w, page_h) }
+    } else if s.base_tab(tab) {
+        if s.sheet_of(tab) is .Some(b) { draw_sheet(s, b, mut v, look, w, page_h) }
+    } else if s.media_tab(tab) {
+        draw_media(s, tab, mut v, look, w, page_h)
+    } else if s.tabs[tab].path.is_empty() {
+        start_page(s, mut v, look, w, page_h)
+    } else {
+        let bar = if tab == s.active { find_height(s) } else { 0.0 }
+        if bar > 0.0 { draw_find(s, mut v, look, w) }
+        draw_note(s, tab, mut v, look, w, page_h - bar)
+    }
+}
+
+/// Every pane in its place, the lines between them, and where a dragged tab would land.
+priv fn draw_panes(s: State, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let size = v.vp()
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.side) })
+    let all = s.rects(w, h)
+    v.stack("panes", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for r in all {
+            let (id, at) = r
+            let .Some(tab) = s.shown(id) else { continue }
+            v.col_at("pane", id, ui.Box { w: .Fixed(at.x + at.w), h: .Fixed(at.y + at.h), pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.scope("in", { move m: Msg => .For { pane: id, msg: move m } }) { mut v =>
+                    v.col("box", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: clip }) { mut v => draw_pane(s, id, tab, size, mut v, look, at.w, at.h) }
+                }
+            }
+        }
+        let n: u64 = 0
+        for i in 0..s.cols.len() {
+            for j in 0..s.cols[i].panes.len() {
+                let at = all[n].1
+                n += 1
+                if j + 1 < s.cols[i].panes.len() { divider(mut v, look, n * 2, at.x, at.y + at.h, at.w, false, h, i, .Some(j)) }
+                if j == 0 && i + 1 < s.cols.len() { divider(mut v, look, n * 2 + 1, at.x + at.w, 0.0, h, true, w, i, .None) }
+            }
+        }
+        if s.tab_drag is .Some(d) { if d.to is .Some(to) { landing_mark(s, to, all, mut v, look, w, h) } }
+    }
+}
+
+/// A line between two panes, with a wider strip around it to drag.
+priv fn divider(mut v: ui.View<Msg>, look: Look, key: u64, x: f32, y: f32, long: f32, upright: bool, whole: f32, col: u64, row: Option<u64>) {
+    let (w, h): (f32, f32) = if upright { (1.0, long) } else { (long, 1.0) }
+    v.stack_at("edge", key, ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v => paint_box(mut v, x, y, w, h, look.line, 0.0) }
+    let grip = v.style(ui.Style { hover_bg: .Some(ui.Color.with_alpha(look.accent, 0.5)) })
+    let (gx, gy, gw, gh): (f32, f32, f32, f32) = if upright { (x - 3.0, y, 6.0, h) } else { (x, y - 3.0, w, 6.0) }
+    v.stack_at("grip_place", key, ui.Box { w: .Fixed(gx + gw), h: .Fixed(gy + gh), pad: ui.Insets { left: gx, top: gy, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("grip", ui.Box { w: .Fixed(gw), h: .Fixed(gh), style: grip })
+        v.on_drag { e => if e.kind == .Move {
+            // Where the strip was when the drag began, moved by as much as the pointer since.
+            let to = if upright { x + e.x - e.start_x } else { y + e.y - e.start_y }
+            .Some(.Divide { col, row, to: to / whole })
+        } else { .None } }
+    }
+}
+
+priv fn landing_mark(s: State, to: Landing, all: Vec<(u64, ui.Rect)>, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    for r in all {
+        let at = r.1
+        let show: ui.Rect = match to {
+            .Into { pane, before } => {
+                if pane != r.0 { continue }
+                let slot: u64 = 0
+                for i in s.tabs_in(pane) { if i < before { slot += 1 } }
+                if before == s.tabs.len() && s.pane() != pane { ui.Rect.new(at.x, at.y + TAB_H, at.w, at.h - TAB_H) } else { ui.Rect.new(at.x + tabs_x(s, pane) - 4.0 + slot.to_f32() * (tab_width(s, pane, at.w) + 4.0), at.y + 5.0, 3.0, TAB_H - 10.0) }
+            }
+            .Beside { pane, side } => {
+                if pane != r.0 { continue }
+                match side {
+                    .Left => ui.Rect.new(at.x, at.y, at.w / 2.0, at.h)
+                    .Right => ui.Rect.new(at.x + at.w / 2.0, at.y, at.w / 2.0, at.h)
+                    .Up => ui.Rect.new(at.x, at.y, at.w, at.h / 2.0)
+                    .Down => ui.Rect.new(at.x, at.y + at.h / 2.0, at.w, at.h / 2.0)
+                }
+            }
+        }
+        v.stack("landing", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => paint_box(mut v, show.x, show.y, show.w, show.h, ui.Color.with_alpha(look.accent, if show.w < 4.0 { 1.0 } else { 0.2 }), 2.0) }
+        return
+    }
+}
+
+/// The files changed last, newest first.
+fn recent(s: State, most: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.index.files.len() {
+        if !bloodmark.core.is_text_path(s.index.files[i].path) { continue }
+        let at = out.len()
+        while at > 0 && s.index.files[out[at - 1]].modified < s.index.files[i].modified { at -= 1 }
+        if at >= most { continue }
+        let _ = try out.insert(at, i)
+        if out.len() > most { let _ = try out.pop() }
+    }
+    out
+}
+
+/// An empty tab: the vault's name as a poster, what is in it, ways to go on, and what changed last.
+priv fn start_page(s: State, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let wide = std.num.min<f32>(560.0, std.num.max<f32>(w - 64.0, 120.0))
+    let rows = std.num.clamp<f32>((h - 340.0) / 30.0, 0.0, 8.0).to_u64()
+    v.col("start", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 32.0, top: std.num.max<f32>(h * 0.08, 12.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed(wide), gap: 0.0 }) { mut v =>
+            v.row("lockup", ui.Box { h: .Fixed(76.0), align: .Center, gap: 8.0 }) { mut v =>
+                logo(mut v, "logo", 50.0, look.fill)
+                let name = fit(mut v, caps(bloodmark.core.base_name(s.vault)), 56.0, FACE_POSTER, wide - 60.0)
+                label(mut v, "name", name, 56.0, FACE_POSTER, look.fill)
+            }
+            v.spacer("gap1", .Fixed(1.0), .Fixed(14.0))
+            let notes: u64 = 0
+            for f in s.index.files { if f.note { notes += 1 } }
+            v.row("about", ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0 }) { mut v =>
+                if !s.ready { label(mut v, "wait", "reading your vault…", 14.0, FACE_TEXT, look.faint); return }
+                label(mut v, "a", "a vault of", 14.0, FACE_TEXT, look.text)
+                stamped(mut v, look, "notes", if notes == 1 { "1 NOTE" } else { "$notes NOTES" }, 14.0)
+                let tags = s.index.tags().len()
+                if tags > 0 {
+                    label(mut v, "b", "and", 14.0, FACE_TEXT, look.text)
+                    stamped(mut v, look, "tags", if tags == 1 { "1 TAG" } else { "$tags TAGS" }, 14.0)
+                }
+            }
+            v.spacer("gap2", .Fixed(1.0), .Fixed(24.0))
+            v.row("do", ui.Box { h: .Fixed(38.0), align: .Center, gap: 10.0 }) { mut v =>
+                start_button(mut v, look, "new", "new note", s.key_note("file-explorer:new-file"), .NewNote)
+                start_button(mut v, look, "go", "go to note", s.key_note("switcher:open"), .Show(.Switcher))
+                start_button(mut v, look, "day", "today", "", .Daily)
+            }
+            let last = recent(s, rows)
+            if last.is_empty() { return }
+            v.spacer("gap3", .Fixed(1.0), .Fixed(36.0))
+            label(mut v, "head", "CHANGED LAST", 16.0, FACE_LABEL, look.text)
+            v.spacer("gap4", .Fixed(1.0), .Fixed(8.0))
+            for i in 0..last.len() {
+                let f = s.index.files[last[i]]
+                let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+                v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center, gap: 12.0, style: st }) { mut v =>
+                    v.on_click(.Open { path: f.path.clone(), tab: false })
+                    let shown = fit(mut v, bare_name(f.path), 14.0, FACE_TEXT, wide * 0.45)
+                    label(mut v, "t", shown, 14.0, FACE_TEXT, look.accent)
+                    let place = fit(mut v, f.folder, 12.0, FACE_TEXT, wide * 0.22)
+                    label(mut v, "in", place, 12.0, FACE_TEXT, look.faint)
+                    v.space()
+                    label(mut v, "at", bloodmark.core.moment_text(f.modified / 1_000_000 + s.shift, false), 12.0, FACE_TEXT, look.faint)
+                }
+                v.describe_click_label("Open ${bare_name(f.path)}")
+            }
+        }
+    }
+}
+
+/// A button on an empty tab, with the keys that do the same.
+fn start_button(mut v: ui.View<Msg>, look: Look, key: str, words: str, keys: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(look.code_bg), hover_bg: .Some(ui.Color.over_srgb(look.hover, look.text, 0.06)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(38.0), align: .Center, gap: 14.0, style: st, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        label(mut v, "t", words, 13.0, FACE_TEXT, look.text)
+        if !keys.is_empty() { label(mut v, "k", keys, 12.0, FACE_TEXT, look.faint) }
+    }
+    v.describe_click_label(words)
+}
+
+/// Narrower than this the dock has icons for words, and only what matters most about the note.
+const DOCK_WIDE: f32 = 1080.0
+
+/// One thing to do from the dock: its name and keys, or an icon where there is no room.
+priv fn dock_item(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, words: str, name: str, keys: str, wide: bool, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 2.0, hover_bg: .Some(look.hover) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 7.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        if on { underline(mut v, look, 8.0, 25.0, if wide { v.measure_text(words, ui.Font.sized(12.5, FACE_TEXT)) } else { 15.0 }, true) }
+        if !wide { glyph(mut v, "i", symbol, 15.0, if on { look.accent } else { look.muted }); return }
+        label(mut v, "t", words, 12.5, FACE_TEXT, if on { look.text } else { look.muted })
+        if !keys.is_empty() { label(mut v, "k", keys, 11.0, FACE_TEXT, look.faint) }
+    }
+    v.describe_click_label(name)
+}
+
+/// Along the bottom of the window: where to go on the left, how the open note is on the right.
+priv fn dock(s: State, mut v: ui.View<Msg>, look: Look, w: f32) {
+    let t = s.tabs[s.active]
+    let wide = w >= DOCK_WIDE
+    let bar = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
+    v.row("dock", ui.Box { w: .Fixed(w), h: .Fixed(DOCK_H), align: .Center, gap: 2.0, style: bar, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        paint_box(mut v, 0.0, 0.0, w, 1.0, look.line, 0.0)
+        icon_button(mut v, look, "left", "panel-left", "Toggle left sidebar", false, .Left)
+        dock_item(mut v, look, "open", "search", "go to note", "Open quick switcher", s.key_note("switcher:open"), wide, false, .Show(.Switcher))
+        dock_item(mut v, look, "cmd", "square-terminal", "commands", "Open command palette", s.key_note("command-palette:open"), wide, false, .Show(.Palette))
+        dock_item(mut v, look, "daily", "calendar-days", "today", "Open today's daily note", "", wide, false, .Daily)
+        dock_item(mut v, look, "graph", "git-fork", "graph", "Open graph view", "", wide, t.graph, .Graph)
+        dock_item(mut v, look, "tmpl", "files", "template", "Insert template", "", wide, false, .Show(.Templates))
+        v.space()
+        v.row("status", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => status(s, mut v, look, wide, std.num.max<f32>(w - (if wide { 760.0 } else { 390.0 }), 80.0)) }
+        icon_button(mut v, look, "theme", if s.dark { "sun" } else { "moon" }, "Toggle light and dark", false, .Theme)
+        icon_button(mut v, look, "settings", "settings", "Open settings", false, .Show(.Settings))
+    }
+}
+
+/// What just happened, or else what there is to know about the open note.
+priv fn status(s: State, mut v: ui.View<Msg>, look: Look, wide: bool, room: f32) {
+    let t = s.tabs[s.active]
+    if !s.notice.is_empty() {
+        let shown = fit(mut v, s.notice, 12.0, FACE_MED, room)
+        label(mut v, "notice", shown, 12.0, FACE_MED, look.text)
+        v.describe_live_polite()
+    } else if s.on_canvas() || s.on_base() {
+        let (n, one, many) = if s.on_canvas() { (s.desk.board.cards.len(), "card", "cards") } else { (s.sheet.sheet.rows.len(), "result", "results") }
+        label(mut v, "count", "$n ${if n == 1 { one } else { many }}", 12.0, FACE_TEXT, look.faint)
+    } else if !t.path.is_empty() && !s.on_media() {
+        let words = bloodmark.core.parse_note(t.buf.text).words
+        if wide { label(mut v, "mode", match t.mode { .Live => "live preview", .Source => "source", .Reading => "reading" }, 12.0, FACE_TEXT, look.faint) }
+        label(mut v, "words", if words == 1 { "1 word" } else { "$words words" }, 12.0, FACE_TEXT, look.faint)
+    }
+    if t.path.is_empty() || s.on_media() { return }
+    v.row("saved", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, gap: 5.0 }) { mut v =>
+        if t.dirty() { wet(mut v, 6.0, look.accent) }
+        label(mut v, "t", if t.dirty() { "editing" } else { "saved" }, 12.0, FACE_TEXT, if t.dirty() { look.text } else { look.faint })
+    }
+}
+
+/// The strip that picks what the margin shows. The one showing puts the margin away.
+priv fn rail(s: State, mut v: ui.View<Msg>, look: Look) {
+    let all: [(str, str, str, RightPane); 6] = [
+        ("b", "link", "Backlinks", .Backlinks), ("u", "arrow-up-right", "Outgoing links", .Outgoing), ("o", "list", "Outline", .Outline)
+        ("p", "info", "Properties", .Properties), ("c", "calendar-days", "Calendar", .Calendar), ("l", "git-fork", "Local graph", .Local)
+    ]
+    let side = v.style(ui.Style { bg: .Some(look.side) })
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, align: .Center, gap: 6.0, style: side, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for i in 0..all.len() {
+            let on = s.right && s.right_pane == all[i].3
+            icon_button(mut v, look, all[i].0, all[i].1, all[i].2, on, if on { .Right } else { .ShowRight(all[i].3) })
+        }
+    }
+}
+
+priv fn modal(s: State, mut v: ui.View<Msg>, look: Look) {
+    let size = v.vp()
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, if s.dark { 0.66 } else { 0.35 })) })
+    let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
+    v.col("modal", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, style: shade, pad: ui.Insets { left: 0.0, top: 90.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("card", ui.Box { w: .Fixed(560.0), gap: 8.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+            if s.modal == .Settings {
+                settings_card(s, mut v, look, std.num.clamp<f32>(size.h - 330.0, 160.0, 480.0))
+                return
+            }
+            if s.modal == .History {
+                if s.versions.is_empty() { label(mut v, "none", "There are no earlier versions of ${bare_name(s.subject)} yet.", 14.0, FACE_TEXT, look.text) } else { history_card(s, mut v, look, std.num.clamp<f32>(v.vp().h - 260.0, 160.0, 440.0)) }
+                return
+            }
+            if s.modal == .Plugins {
+                plugin_list(s, mut v, look)
+                return
+            }
+            if s.modal == .Delete {
+                let name = bloodmark.core.strip_md(bloodmark.core.base_name(s.subject))
+                label(mut v, "ask", if s.is_folder(s.subject) { "Move the folder \"$name\" and everything in it to the vault's .trash folder?" } else { "Move \"$name\" to the vault's .trash folder?" }, 14.0, FACE_TEXT, look.text)
+                v.row("acts", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                    let quiet = v.style(ui.Style { bg: .Some(look.card), hover_bg: .Some(look.hover), color: .Some(look.text), radius: 2.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(13.0, FACE_TEXT) })
+                    v.button_styled("no", "cancel", quiet, .Dismiss)
+                    let danger = v.style(ui.Style { bg: .Some(look.bad), color: .Some(look.bg), radius: 2.0, pad: ui.Insets.xy(14.0, 6.0) })
+                    v.button_styled("yes", "move to trash", danger, .Accept)
+                }
+                return
+            }
+            let hint = match s.modal {
+                .Switcher => "Find or create a note"
+                .Palette => "Run a command"
+                .Templates => "Insert a template"
+                .Move => "Type a folder"
+                .NewFolder => "Folder name"
+                .AddFile => "Find a note"
+                .AddMedia => "Find a picture, sound, video or PDF"
+                .Label => "Label"
+                .Themes => "Pick a theme"
+                .Paper => "Pick a paper size for the PDF"
+                .Extract => "Name of the note to move it to"
+                _ => "New name"
+            }
+            // No box around it: the dialog is the field, and what it finds is under the line.
+            let ask = v.style(ui.Style { bg: .Some(look.card), color: .Some(if s.query.is_empty() { look.faint } else { look.text }), caret_ink: .Some(look.accent), pad: ui.Insets.xy(8.0, 6.0), font: ui.Font.sized(17.0, FACE_TEXT) })
+            v.field("query", soft(hint), s.query, ui.FieldSpec { style: ask, h: .Fixed(38.0) }) { move q => .Query(move q) }
+            v.on_key(.Down, ui.Mods {}, .Pick { down: true })
+            v.on_key(.Up, ui.Mods {}, .Pick { down: false })
+            v.on_key(.Enter, ui.Mods {}, .Accept)
+            v.on_key(.Escape, ui.Mods {}, .Dismiss)
+            if s.modal == .Rename || s.modal == .NewFolder || s.modal == .Label || s.modal == .Extract { return }
+            v.stack("under", ui.Box { h: .Fixed(1.0) }) { mut v => paint_box(mut v, 0.0, 0.0, 536.0, 1.0, look.line, 0.0) }
+            let all = s.choices()
+            // Keep the picked row on screen: a page of ten that moves with it.
+            let first = if s.pick >= 10 { s.pick - 9 } else { 0 }
+            for i in first..std.num.min(all.len(), first + 10) { item(mut v, look, i, if s.modal == .Palette { soft(all[i].0) } else { all[i].0.clone() }, if s.modal == .Palette { all[i].1.clone() } else { "" }, 0.0, i == s.pick, 536.0, .Choose(i)) }
+            if all.is_empty() {
+                let none = if s.modal == .Switcher && valid_name(s.query) { "press return to create \"${s.query.trim()}\"." } else if s.modal == .Templates { "no templates in ${s.config.template_folder}." } else { "nothing matches." }
+                label(mut v, "none", none, 13.0, FACE_TEXT, look.faint)
+            }
+        }
+        if s.dialog_id() == hold_id() {
+            let (past, at, count) = (s.modal == .History, s.pick, s.versions.len())
+            v.on_input { move e =>
+                match e.kind {
+                    .Key { key, .. } => {
+                        if key == .Escape { return .Send(.Dismiss) }
+                        if past && key == .Up && at > 0 { return .Send(.Version(at - 1)) }
+                        if past && key == .Down && at + 1 < count { return .Send(.Version(at + 1)) }
+                        if key == .Tab || e.mods.cmd { .Pass } else { .Take }
+                    }
+                    .Text { .. } | .Composing { .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    // Without a vault there is nothing else to show, nor for the keys to do.
+    if s.vault.is_empty() {
+        v.stack("window", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => draw_hello(s, mut v) }
+        // It has no tabs to close.
+        v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab(0))
+        return
+    }
+    // A dialog is a sibling drawn over the whole window, so both sit in one stack.
+    v.stack("window", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => draw_window(s, mut v) }
+    keys(s, mut v)
+}
+
+/// The vault's name, which opens the others, and under it the vault itself.
+priv fn left_side(s: State, mut v: ui.View<Msg>, look: Look) {
+    v.spacer("lights", .Fixed(1.0), .Fixed(s.lights().h))
+    let st = v.style(ui.Style { hover_bg: .Some(look.hover) })
+    v.row("vault", ui.Box { w: .Fixed(LEFT_W), h: .Fixed(VAULT_H), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left: 16.0, top: 4.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        logo(mut v, "logo", 22.0, look.fill)
+        let name = fit(mut v, caps(bloodmark.core.base_name(s.vault)), 23.0, FACE_POSTER, LEFT_W - 84.0)
+        label(mut v, "t", name, 23.0, FACE_POSTER, look.fill)
+        glyph(mut v, "i", "chevron-down", 14.0, look.faint)
+    }
+    v.describe_label("Switch vault")
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        if e.kind is .Down { .. } { .Send(.Menu { x: e.rect.x + 10.0, y: e.rect.y + VAULT_H, of: .Vaults }) } else { .Pass }
+    }
+    v.row("panes", ui.Box { h: .Fixed(WORDS_H), gap: 2.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+        word_tab(mut v, look, "f", "Files", s.left_pane == .Files, .ShowLeft(.Files))
+        word_tab(mut v, look, "s", "Search", s.left_pane == .Search, .ShowLeft(.Search))
+        word_tab(mut v, look, "t", "Tags", s.left_pane == .Tags, .ShowLeft(.Tags))
+        word_tab(mut v, look, "m", "Bookmarks", s.left_pane == .Marks, .ShowLeft(.Marks))
+    }
+    let still = s.rev * 2 + (if s.dark { 1 } else { 0 })
+    match s.left_pane {
+        // Thousands of rows are too many to lay out again for every graph frame.
+        .Files => {
+            if v.begin_memo("files_memo", still) is .Some(g) {
+                files_pane(s, mut v, look)
+                v.end_memo(move g)
+            }
+        }
+        .Search => search_pane(s, mut v, look)
+        .Tags => tags_pane(s, mut v, look)
+        .Marks => marks_pane(s, mut v, look)
+    }
+}
+
+priv fn draw_window(s: State, mut v: ui.View<Msg>) {
+    let look = s.look()
+    let size = v.vp()
+    let room = panes_box(s, size)
+    let back = v.style(ui.Style { bg: .Some(look.side) })
+    let side = v.style(ui.Style { bg: .Some(look.side), clip_children: true })
+    v.row("root", ui.Box { w: .Fixed(size.w), h: .Fixed(room.h), style: back }) { mut v =>
+        if s.left { v.col("side", ui.Box { w: .Fixed(LEFT_W), h: .Fill, style: side }) { mut v => left_side(s, mut v, look) } }
+        v.col("main", ui.Box { w: .Fixed(room.w), h: .Fill }) { mut v => draw_panes(s, mut v, look, room.w, room.h) }
+        if s.right { v.col("info", ui.Box { w: .Fixed(RIGHT_W), h: .Fill, style: side }) { mut v => right_pane(s, mut v, look) } }
+        rail(s, mut v, look)
+    }
+    v.col("foot", ui.Box { w: .Fixed(size.w), h: .Fixed(room.h + DOCK_H), pad: ui.Insets { left: 0.0, top: room.h, right: 0.0, bottom: 0.0 } }) { mut v => dock(s, mut v, look, size.w) }
+    if s.modal == .Spotlight { draw_spot(s, mut v, look) } else if s.modal != .None { modal(s, mut v, look) }
+    if s.menu is .Some(m) { draw_menu(s, m, mut v, look) }
+    if s.drag is .Some(d) { draw_drag(d, mut v, look) }
+    if s.tab_drag is .Some(d) { if d.tab < s.tabs.len() { draw_drag(Drag { path: s.title(d.tab), to: .None, x: d.x, y: d.y }, mut v, look) } }
+    if s.pour is .Some(p) { draw_pour(p, mut v) }
+}
+
+priv fn keys(s: State, mut v: ui.View<Msg>) {
+    if s.modal != .None {
+        if s.listening is .None { v.key(.Escape, ui.Mods {}, .Dismiss) }
+        return
+    }
+    if s.menu is .Some(_) {
+        v.key(.Escape, ui.Mods {}, .MenuClose)
+        return
+    }
+    if s.find.on { v.key(.Escape, ui.Mods {}, .Find(.Close)) }
+    for b in s.bindings() { if chord_keys(b.0) is .Some(k) { v.key(k.0, k.1, .Run(b.1)) } }
+}
+
+/// Updates the state, then puts keyboard focus where the user will type next.
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.vault.is_empty() && msg is .CloseTab(_) { cmds.quit(); return }
+    let was = s.modal
+    let tab = s.active
+    let path = s.tabs[tab].path.clone()
+    let pane = s.pane()
+    let from: Option<u64> = .None
+    if msg is .For { .. } {
+        if move msg is .For { pane: p, msg: inner } { from = .Some(p); msg = move inner } else { return }
+    }
+    let picked = msg is .Suggest(_) || msg is .Find(.Close) || msg is .MenuClose || msg is .MenuPick(_)
+    // Search is opened by its keys, from the palette or from a menu.
+    let finding = msg is .Find(.Open { .. }) || (if msg is .Run(at) { COMMANDS[at].0.starts_with("Search current") || COMMANDS[at].0.starts_with("Search and") } else { false })
+    // Typing in the settings leaves the keys where they are.
+    let tuned = msg is .Settings(_) && !(msg is .Settings(.Place { to: .Some(_), .. }))
+    let had_find = s.find.on
+    let had_menu = s.menu is .Some(_)
+    let had_cell = s.sheet.cell
+    let had_prop = s.prop_tag()
+    let had_inset = s.inset_tag()
+    let own_inset = msg is .Inset(_) || msg is .Edit { .. }
+    let own_prop = msg is .Prop(_) || msg is .Desk { .. } || msg is .Edit { .. }
+    if from is .Some(p) { act_in(mut s, p, move msg) } else { update(mut s, move msg) }
+    s.sync()
+    if picked && !s.tabs[s.active].path.is_empty() { cmds.focus(page_id(s)) }
+    if s.sheet.cell != had_cell && s.sheet.cell is .Some(_) { cmds.focus(cell_id(s)) }
+    if s.prop_tag() != had_prop { if s.prop is .Some(_) { cmds.focus(prop_id(s)) } else if own_prop && s.modal == .None && !s.tabs[s.active].path.is_empty() { cmds.focus(page_id(s)) } }
+    if s.inset_tag() != had_inset { if s.inset_cell is .Some(_) { cmds.focus(inset_id(s)) } else if own_inset && s.modal == .None { cmds.focus(page_id(s)) } }
+    if finding && s.find.on { cmds.focus(find_id(s)) }
+    if !had_menu && s.menu is .Some(_) { cmds.focus(menu_id()) }
+    if s.modal != .None && (s.modal != was || tuned) { cmds.focus(s.dialog_id()) }
+    let moved = s.active != tab || s.pane() != pane || s.tabs[s.active].path != path
+    if s.modal == .None && (moved || was != .None) && !s.tabs[s.active].path.is_empty() { cmds.focus(if s.find.on && !had_find { find_id(s) } else { page_id(s) }) }
+}

@@ -1,0 +1,311 @@
+/// A note's structure: one `Line` per source line, plus the headings, links, tags and
+/// properties the index and the side panels read.
+namespace bloodmark.core
+
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Blank
+    Para
+    Heading { level: u64 }
+    Bullet
+    Ordered
+    Task { done: bool }
+    Quote
+    /// First line of `> [!type] Title`.
+    Callout
+    Fence
+    Code
+    Rule
+    Table
+    /// The `---` lines and everything between them at the top of a note.
+    Front
+    Math
+}
+
+/// `text` is where the content starts, after any `#`, `- [ ]` or `>` marker.
+@derive(Copy, Eq, Show)
+pub struct Line {
+    pub start: u64
+    pub end: u64
+    pub text: u64
+    pub kind: LineKind
+    pub indent: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Heading {
+    pub level: u64
+    pub text: str
+    pub line: u64
+}
+
+/// One frontmatter property. A scalar is a list of one.
+@derive(Eq, Show)
+pub struct Prop {
+    pub key: str
+    pub values: Vec<str>
+    pub list: bool
+    /// What it holds when that is more than words and lists of words, such as properties of its
+    /// own; else empty. bloodmark shows these but never writes them.
+    pub odd: str = ""
+}
+
+/// Where a note's properties stand: their first byte, their closing line, and the text after it.
+@derive(Copy, Eq, Show)
+pub struct Front {
+    pub open: u64
+    pub close: u64
+    pub end: u64
+}
+
+/// A link with the line it stands on.
+@derive(Eq, Show)
+pub struct Ref {
+    pub link: Link
+    pub line: u64
+}
+
+pub struct Note {
+    pub lines: Vec<Line>
+    pub headings: Vec<Heading>
+    pub refs: Vec<Ref>
+    pub tags: Vec<str>
+    pub aliases: Vec<str>
+    pub props: Vec<Prop>
+    /// There is something between the `---` lines, but not properties.
+    pub broken: bool
+    pub words: u64
+}
+
+/// Finds the properties by Obsidian's rule: `---` alone on the first line, up to the next `---`.
+pub fn front_of(text: str) -> Option<Front> {
+    let open: u64 = if at_text(text, 0, "---\n") { 4 } else if at_text(text, 0, "---\r\n") { 5 } else { return .None }
+    let at = open
+    loop {
+        let nl = find_at(text, "\n", at) ?? text.len()
+        let end = if nl < text.len() { nl + 1 } else { nl }
+        if at_text(text, at, "---") && cut(text, at + 3, nl).trim().is_empty() { return .Some(Front { open, close: at, end }) }
+        if end == nl { return .None }
+        at = end
+    }
+}
+
+/// Whether the YAML between the `---` lines says something that isn't properties.
+pub fn is_broken(yaml_text: str) -> bool { !yaml_text.trim().is_empty() && parse_props(yaml_text).is_empty() }
+
+priv fn indent_of(text: str, start: u64, end: u64) -> (u64, u64) {
+    let i = start
+    let cols: u64 = 0
+    while i < end {
+        let c = text.byte(i)
+        if c == '\t' { cols += 4 } else if c == ' ' { cols += 1 } else { break }
+        i += 1
+    }
+    (i, cols)
+}
+
+priv fn repeats(text: str, start: u64, end: u64, c: u8) -> u64 {
+    let i = start
+    while i < end && text.byte(i) == c { i += 1 }
+    i - start
+}
+
+priv fn is_rule(text: str, start: u64, end: u64) -> bool {
+    let c = text.byte(start)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let count: u64 = 0
+    for i in start..end {
+        let b = text.byte(i)
+        if b == c { count += 1 } else if !is_space(b) { return false }
+    }
+    count >= 3
+}
+
+/// The byte after a list marker and its space, or `.None` when there is no marker at `i`.
+priv fn list_marker(text: str, i: u64, end: u64) -> Option<(u64, bool)> {
+    let c = text.byte(i)
+    if (c == '-' || c == '*' || c == '+') && i + 1 < end && is_space(text.byte(i + 1)) { return .Some((i + 2, false)) }
+    let j = i
+    while j < end && text.byte(j) >= '0' && text.byte(j) <= '9' { j += 1 }
+    if j > i && j - i <= 9 && j + 1 < end && (text.byte(j) == '.' || text.byte(j) == ')') && is_space(text.byte(j + 1)) {
+        return .Some((j + 2, true))
+    }
+    .None
+}
+
+priv fn classify(text: str, start: u64, end: u64) -> Line {
+    let (i, indent) = indent_of(text, start, end)
+    if i >= end { return Line { start, end, text: end, kind: .Blank, indent } }
+    let c = text.byte(i)
+    if c == '#' {
+        let level = repeats(text, i, end, '#')
+        let after = i + level
+        if level <= 6 && (after == end || is_space(text.byte(after))) {
+            let body = if after < end { after + 1 } else { end }
+            return Line { start, end, text: body, kind: .Heading(level), indent }
+        }
+    }
+    if c == '>' {
+        let body = if i + 1 < end && is_space(text.byte(i + 1)) { i + 2 } else { i + 1 }
+        let kind: LineKind = if body + 1 < end && text.byte(body) == '[' && text.byte(body + 1) == '!' { .Callout } else { .Quote }
+        return Line { start, end, text: body, kind, indent }
+    }
+    if is_rule(text, i, end) { return Line { start, end, text: i, kind: .Rule, indent } }
+    if list_marker(text, i, end) is .Some((body, ordered)) {
+        if body + 2 < end && text.byte(body) == '[' && text.byte(body + 2) == ']' {
+            let after = body + 3
+            if after == end || is_space(text.byte(after)) {
+                let done = text.byte(body + 1) != ' '
+                return Line { start, end, text: if after < end { after + 1 } else { end }, kind: .Task(done), indent }
+            }
+        }
+        return Line { start, end, text: body, kind: if ordered { .Ordered } else { .Bullet }, indent }
+    }
+    if c == '|' { return Line { start, end, text: i, kind: .Table, indent } }
+    Line { start, end, text: i, kind: .Para, indent }
+}
+
+/// Splits `text` into classified lines. A text ending in a newline has a last empty line, as
+/// an editor shows it.
+pub fn scan_lines(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = text.len()
+    let start: u64 = 0
+    let front = front_of(text)
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let math = false
+    loop {
+        let nl = find_at(text, "\n", start) ?? n
+        let end = if nl > start && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let (i, indent) = indent_of(text, start, end)
+        let above = if front is .Some(f) { start <= f.close } else { false }
+        if above {
+            out.push(Line { start, end, text: start, kind: .Front })
+        } else if fence != 0 {
+            let run = if i < end { repeats(text, i, end, fence) } else { 0 }
+            if run >= fence_len && i + run == end {
+                fence = 0
+                out.push(Line { start, end, text: end, kind: .Fence, indent })
+            } else {
+                out.push(Line { start, end, text: start, kind: .Code })
+            }
+        } else if math {
+            out.push(Line { start, end, text: start, kind: .Math })
+            if at_text(text, i, "$$$$") { math = false }
+        } else if i < end && (at_text(text, i, "```") || at_text(text, i, "~~~")) {
+            fence = text.byte(i)
+            fence_len = repeats(text, i, end, fence)
+            out.push(Line { start, end, text: i + fence_len, kind: .Fence, indent })
+        } else if i < end && at_text(text, i, "$$$$") {
+            math = find_at(cut(text, i, end), "$$$$", 2) is .None
+            out.push(Line { start, end, text: start, kind: .Math })
+        } else {
+            out.push(classify(text, start, end))
+        }
+        if nl >= n { break }
+        start = nl + 1
+    }
+    out
+}
+
+priv fn add_unique(mut into: Vec<str>, move s: str) {
+    if s.is_empty() { return }
+    for have in into { if have == s { return } }
+    into.push(move s)
+}
+
+priv fn strip_hash(s: str) -> str { if s.starts_with("#") { cut(s, 1, s.len()) } else { s.clone() } }
+
+/// Reads the YAML between the `---` lines. YAML Obsidian would also refuse gives no properties.
+pub fn parse_props(yaml_text: str) -> Vec<Prop> {
+    let out: Vec<Prop> = []
+    let doc = yaml.parse(yaml_text) catch { yaml.Error { .. } => return out }
+    let .Some(root) = doc.root_id() else { return out }
+    let key = doc.first_child(root)
+    while key is .Some(k) {
+        let .Some(v) = doc.next_sibling(k) else { break }
+        let values: Vec<str> = []
+        let list = doc.kind(v) is .Seq
+        let plain = true
+        if list {
+            let item = doc.first_child(v)
+            while item is .Some(it) {
+                if doc.as_str(it) is .Some(s) { values.push(s) } else { plain = false }
+                item = doc.next_child(v, it)
+            }
+        } else if doc.as_str(v) is .Some(s) {
+            if !doc.is_null(v) { values.push(s) }
+        } else { plain = false }
+        if doc.as_str(k) is .Some(name) { out.push(Prop { key: name, values: move values, list, odd: if plain { "" } else { nested(doc, v) } }) }
+        key = doc.next_child(root, v)
+    }
+    out
+}
+
+/// A nested value on one line, the way Obsidian shows it.
+priv fn nested(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let map = doc.kind(id) is .Map
+    if !map && !(doc.kind(id) is .Seq) { return if doc.as_str(id) is .Some(s) { "\"$s\"" } else { "…" } }
+    let parts: Vec<str> = []
+    let at = doc.first_child(id)
+    while at is .Some(k) {
+        let last = k
+        if map {
+            let .Some(v) = doc.next_sibling(k) else { break }
+            parts.push("${nested(doc, k)}: ${nested(doc, v)}")
+            last = v
+        } else { parts.push(nested(doc, k)) }
+        at = doc.next_child(id, last)
+    }
+    let inside = std.text.join(parts, ", ")
+    if map { "{$inside}" } else { "[$inside]" }
+}
+
+priv fn count_words(s: str) -> u64 {
+    let n: u64 = 0
+    let inside = false
+    for i in 0..s.len() {
+        let w = is_word(s.byte(i))
+        if w && !inside { n += 1 }
+        inside = w || (inside && (s.byte(i) == '\'' || s.byte(i) == '-'))
+    }
+    n
+}
+
+pub fn parse_note(text: str) -> Note {
+    let note = Note { lines: scan_lines(text), headings: [], refs: [], tags: [], aliases: [], props: [], broken: false, words: 0 }
+    for ix in 0..note.lines.len() {
+        let ln = note.lines[ix]
+        if ln.kind is .Front {
+            for l in parse_inline(cut(text, ln.start, ln.end)).links {
+                if l.wiki { note.refs.push(Ref { link: l.clone(), line: ix }) }
+            }
+            continue
+        }
+        if ln.kind is .Code || ln.kind is .Fence || ln.kind is .Math || ln.kind is .Blank { continue }
+        let body = cut(text, ln.text, ln.end)
+        note.words += count_words(body)
+        let p = parse_inline(body)
+        for r in p.runs {
+            if (r.flags & TAG) != 0 { add_unique(mut note.tags, cut(body, r.start + 1, r.end)) }
+        }
+        // A footnote leads nowhere but within its own note.
+        for l in p.links { if !l.sub.starts_with("[^") { note.refs.push(Ref { link: l.clone(), line: ix }) } }
+        if ln.kind is .Heading(level) { note.headings.push(Heading { level, text: body.trim(), line: ix }) }
+    }
+    if front_of(text) is .Some(f) {
+        let inside = cut(text, f.open, f.close)
+        note.props = parse_props(inside)
+        note.broken = is_broken(inside)
+    }
+    for p in note.props {
+        let name = std.text.ascii_lower_str(p.key)
+        if name == "tags" || name == "tag" {
+            for v in p.values { for part in v.replace(",", " ").split(" ") { add_unique(mut note.tags, strip_hash(part)) } }
+        } else if name == "aliases" || name == "alias" {
+            for v in p.values { add_unique(mut note.aliases, v.clone()) }
+        }
+    }
+    note
+}

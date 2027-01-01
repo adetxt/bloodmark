@@ -1,0 +1,1318 @@
+/// The note view. Text is measured, wrapped and painted here rather than in a text field, so
+/// one surface serves Live Preview, source mode and reading view.
+namespace bloodmark.app
+
+/// A stretch of one row in one style. `start..end` are source bytes.
+@derive(Copy)
+struct Piece {
+    x: f32
+    w: f32
+    start: u64
+    end: u64
+    flags: u32
+    link: u64
+    /// Down from the top of its row, for wrapped table cells.
+    dy: f32 = 0.0
+    /// A formula from `Laid.sums` plus one, drawn in place of the words.
+    sum: u64 = 0
+}
+
+@derive(Copy)
+struct Row {
+    y: f32
+    h: f32
+    line: u64
+    first: u64
+    last: u64
+    start: u64
+    end: u64
+    font: ui.Font
+    left: f32
+    /// Which callout this row belongs to, as an index into `CALLOUTS` plus one.
+    tone: u64 = 0
+    /// Column edges in `Laid.cols`, for a table row.
+    col: u64 = 0
+    cols: u64 = 0
+    /// An image from `Laid.shots` plus one.
+    shot: u64 = 0
+    /// A diagram from `Laid.charts` plus one.
+    chart: u64 = 0
+    /// A line to show in place of text, from `Laid.troubles` plus one.
+    trouble: u64 = 0
+    /// Room above and below the words, made by a tall formula.
+    rise: f32 = 0.0
+    sink: f32 = 0.0
+    /// A formula on a line of its own, from `Laid.sums` plus one.
+    sum: u64 = 0
+    /// Part of another note, from `Laid.embeds` plus one.
+    embed: u64 = 0
+    /// A base, from `Laid.insets` plus one.
+    inset: u64 = 0
+    /// Whether something folds away under this line: 1 when it is open, 2 when it is folded.
+    fold: u64 = 0
+    /// The end of a folded line, which shows dots.
+    cut: bool = false
+}
+
+/// A picture placed in the page.
+struct Shot {
+    path: str
+    kind: MediaKind
+    /// The page of a PDF, from zero.
+    page: u64
+    w: f32
+    h: f32
+}
+
+/// Obsidian's callout types with their colours; the first is the fallback.
+const CALLOUTS: [(str, u32); 14] = [
+    ("note", 0x027aff), ("info", 0x027aff), ("todo", 0x027aff), ("abstract", 0x53dfdd), ("tip", 0x53dfdd),
+    ("success", 0x44cf6e), ("question", 0xe9973f), ("warning", 0xe9973f), ("failure", 0xfb464c), ("danger", 0xfb464c),
+    ("bug", 0xfb464c), ("example", 0xa882ff), ("quote", 0x9e9e9e), ("important", 0x53dfdd),
+]
+
+struct Laid {
+    rows: Vec<Row>
+    cols: Vec<f32>
+    shots: Vec<Shot>
+    /// Keys into `State.charts`, with the scale to draw each at.
+    charts: Vec<(str, f32)>
+    troubles: Vec<str>
+    /// Keys into `State.sums`.
+    sums: Vec<str>
+    embeds: Vec<Embed>
+    insets: Vec<Inset>
+    pieces: Vec<Piece>
+    links: Vec<bloodmark.core.Link>
+    height: f32
+}
+
+const BODY_PT: f32 = 16.0
+const PAGE_W: f32 = 700.0
+
+/// How much larger than usual the text of notes is set to be.
+pub fn State.text_k(s: State) -> f32 { s.prefs.text.to_f32() / BODY_PT }
+
+const INDENT_W: f32 = 26.0
+/// Obsidian's readable line length keeps this much air above the first line.
+const TOP: f32 = 24.0
+
+/// Registered by `main`.
+pub const FACE_ITALIC: u8 = 16
+pub const FACE_BOLD_ITALIC: u8 = 17
+
+priv fn face_of(flags: u32, strong: bool) -> u8 {
+    if (flags & bloodmark.core.ITALIC) != 0 && (flags & (bloodmark.core.CODE | bloodmark.core.MATH)) == 0 {
+        return if strong || (flags & bloodmark.core.BOLD) != 0 { FACE_BOLD_ITALIC } else { FACE_ITALIC }
+    }
+    if (flags & (bloodmark.core.CODE | bloodmark.core.MATH)) != 0 { FACE_CODE } else if strong || (flags & bloodmark.core.BOLD) != 0 { FACE_STRONG } else { FACE_TEXT }
+}
+
+/// A heading's font. Minimal keeps headings close to the size of the text.
+fn heading_font(level: u64, minimal: bool, z: f32 = 1.0) -> ui.Font {
+    if !minimal { return ui.Font.sized(heading_pt(level) * z, if level == 1 { FACE_POSTER } else { FACE_STRONG }) }
+    match level {
+        1 => ui.Font.sized(18.0 * z, FACE_STRONG)
+        2 => ui.Font.sized(16.8 * z, FACE_STRONG)
+        3 => ui.Font.sized(16.0 * z, FACE_MED)
+        4 => ui.Font.sized(14.4 * z, FACE_MED)
+        5 => ui.Font.sized(13.6 * z, FACE_MED)
+        _ => ui.Font.sized(13.6 * z, FACE_TEXT)
+    }
+}
+
+priv fn heading_pt(level: u64) -> f32 {
+    match level { 1 => 34.0, 2 => 22.0, 3 => 19.0, 4 => 17.0, 5 => 16.0, _ => 15.0 }
+}
+
+priv fn font_for(base: ui.Font, flags: u32) -> ui.Font {
+    // The poster face is as bold as it gets.
+    if base.face == FACE_POSTER && (flags & (bloodmark.core.ITALIC | bloodmark.core.CODE | bloodmark.core.MATH | bloodmark.core.FOOT)) == 0 { return base }
+    // Minimal's headings are neither regular nor bold.
+    if (flags & (bloodmark.core.ITALIC | bloodmark.core.BOLD | bloodmark.core.CODE | bloodmark.core.MATH | bloodmark.core.FOOT)) == 0 { return base }
+    let small: f32 = if (flags & bloodmark.core.FOOT) != 0 { 0.75 } else if (flags & bloodmark.core.CODE) != 0 { 0.875 } else { 1.0 }
+    // A footnote in a heading of Minimal's keeps that heading's face.
+    let plain = (flags & (bloodmark.core.ITALIC | bloodmark.core.BOLD | bloodmark.core.CODE | bloodmark.core.MATH)) == 0
+    ui.Font.sized(base.size_pt * small, if plain { base.face } else { face_of(flags, base.face == FACE_STRONG || base.face == FACE_POSTER) })
+}
+
+/// The byte after `[!type]` and an optional fold sign, and the type's place in `CALLOUTS`.
+priv fn callout(text: str, ln: bloodmark.core.Line) -> (u64, u64) {
+    let close = bloodmark.core.find_at(text, "]", ln.text) ?? ln.end
+    if close >= ln.end { return (ln.text, 1) }
+    let kind = std.text.ascii_lower_str(bloodmark.core.cut(text, ln.text + 2, close))
+    let after = close + 1
+    if after < ln.end && (text.byte(after) == '-' || text.byte(after) == '+') { after += 1 }
+    while after < ln.end && text.byte(after) == ' ' { after += 1 }
+    for i in 0..CALLOUTS.len() { if CALLOUTS[i].0 == kind { return (after, i + 1) } }
+    (after, 1)
+}
+
+/// Widens a caret line range over the code block, table or properties it touches, because
+/// Live Preview opens those whole.
+priv fn whole_blocks(note: bloodmark.core.Note, live: (u64, u64)) -> (u64, u64) {
+    let (a, z) = live
+    while a > 0 && same_block(note.lines[a - 1].kind, note.lines[a].kind) { a -= 1 }
+    while z + 1 < note.lines.len() && same_block(note.lines[z].kind, note.lines[z + 1].kind) { z += 1 }
+    (a, z)
+}
+
+priv fn same_block(a: bloodmark.core.LineKind, b: bloodmark.core.LineKind) -> bool {
+    match a {
+        .Fence | .Code => b is .Code || b is .Fence
+        .Table => b is .Table
+        .Front => b is .Front
+        .Math => b is .Math
+        .Quote | .Callout => b is .Quote
+        _ => false
+    }
+}
+
+/// Whether Obsidian counts a file as media rather than something to read.
+fn is_media(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    for end in [".pdf", ".mp3", ".wav", ".m4a", ".ogg", ".3gp", ".flac", ".mp4", ".webm", ".ogv", ".mov", ".mkv", ".avif"] { if name.ends_with(end) { return true } }
+    is_picture(path)
+}
+
+fn is_picture(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] { if low.ends_with(ext) { return true } }
+    false
+}
+
+/// Vault paths of the pictures a note embeds.
+pub fn pictures(ix: bloodmark.core.Index, note: bloodmark.core.Note, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in note.refs {
+        if !r.link.embed || !is_picture(r.link.target) { continue }
+        if ix.resolve(r.link.target, path) is .Some(f) { out.push(ix.files[f].path.clone()) }
+    }
+    out
+}
+
+priv fn table_cells(line: str) -> Vec<md.Span> {
+    let out: Vec<md.Span> = []
+    md.split_table_row(std.bytes.of_str(line), mut out)
+    out
+}
+
+/// Lays out the table whose lines are `a..last`, sharing the width between its columns.
+priv fn lay_table(mut out: Laid, text: str, note: bloodmark.core.Note, a: u64, last: u64, width: f32, top: f32, z: f32, ruler: (str, ui.Font) -> f32) -> f32 {
+    let font = ui.Font.sized(BODY_PT * z, FACE_TEXT)
+    let wide: Vec<f32> = []
+    for ix in a..last {
+        if ix == a + 1 { continue }
+        let line = bloodmark.core.cut(text, note.lines[ix].text, note.lines[ix].end)
+        let cells = table_cells(line)
+        for c in 0..cells.len() {
+            let w: f32 = 0.0
+            let cell = bloodmark.core.cut(line, cells[c].start, cells[c].end)
+            for r in bloodmark.core.parse_inline(cell).runs {
+                if (r.flags & bloodmark.core.MARKER) == 0 { w += ruler(bloodmark.core.cut(cell, r.start, r.end), font_for(ui.Font.sized(BODY_PT * z, if ix == a { FACE_STRONG } else { FACE_TEXT }), r.flags)) }
+            }
+            if c >= wide.len() { wide.push(0.0) }
+            wide[c] = std.num.max<f32>(wide[c], w + 24.0)
+        }
+    }
+    let sum: f32 = 0.0
+    for w in wide { sum += w }
+    if sum > width { squeeze(mut wide, width) }
+    let col = out.cols.len()
+    let edge: f32 = 0.0
+    for w in wide { out.cols.push(edge); edge += w }
+    out.cols.push(edge)
+    let y = top
+    let step = font.size_pt * 1.5
+    for ix in a..last {
+        let ln = note.lines[ix]
+        let base = ui.Font.sized(BODY_PT * z, if ix == a { FACE_STRONG } else { FACE_TEXT })
+        let first = out.pieces.len()
+        let tall: f32 = if ix == a + 1 { 0.0 } else { step + 10.0 }
+        if ix != a + 1 {
+            let line = bloodmark.core.cut(text, ln.text, ln.end)
+            let cells = table_cells(line)
+            for c in 0..std.num.min(cells.len(), wide.len()) {
+                let cell = bloodmark.core.cut(line, cells[c].start, cells[c].end)
+                let from = ln.text + cells[c].start
+                let left = out.cols[col + c] + 12.0
+                let right = out.cols[col + c + 1] - 10.0
+                let x = left
+                let dy: f32 = 5.0
+                let inline = bloodmark.core.parse_inline(cell)
+                let links_at = out.links.len()
+                let held = out.pieces.len()
+                for l in inline.links { out.links.push(l.clone()) }
+                for r in inline.runs {
+                    if (r.flags & bloodmark.core.MARKER) != 0 { continue }
+                    let at = r.start
+                    while at < r.end {
+                        let stop = word_stop(cell, at, r.end)
+                        let w = ruler(bloodmark.core.cut(cell, at, stop), font_for(base, r.flags))
+                        if x + w > right + 6.0 && x > left && !blank(text, from + at, from + stop) {
+                            // Only this cell's pieces on this line of it.
+                            let head = out.pieces.len()
+                            while head > held && out.pieces[head - 1].dy == dy { head -= 1 }
+                            let g = joined(out, text, head, left + w, right + 6.0)
+                            x = left
+                            dy += step
+                            for i in g..out.pieces.len() { out.pieces[i].x = x; out.pieces[i].dy = dy; x += out.pieces[i].w }
+                        }
+                        out.pieces.push(Piece { x, w, start: from + at, end: from + stop, flags: r.flags, link: if r.link > 0 { links_at + r.link } else { 0 }, dy })
+                        x += w
+                        at = stop
+                    }
+                }
+                tall = std.num.max<f32>(tall, dy + step + 5.0)
+            }
+        }
+        out.rows.push(Row { y, h: tall, line: ix, first, last: out.pieces.len(), start: ln.start, end: ln.end, font: base, left: 12.0, col, cols: wide.len() + 1 })
+        y += tall
+    }
+    y
+}
+
+/// Fits columns into `width` by narrowing only those wider than an even share of what is left.
+priv fn squeeze(mut wide: Vec<f32>, width: f32) {
+    let order: Vec<u64> = [i for i in 0..wide.len()]
+    order.sort_by { a, b => if wide[a] < wide[b] { .Less } else if wide[a] > wide[b] { .Greater } else { a.cmp(b) } }
+    let rest = width
+    for k in 0..order.len() {
+        let share = rest / (order.len() - k).to_f32()
+        let at = order[k]
+        wide[at] = std.num.min<f32>(wide[at], share)
+        rest -= wide[at]
+    }
+}
+
+/// The end of the word at `at` and the spaces after it, so a row never starts with a space.
+priv fn word_stop(s: str, at: u64, end: u64) -> u64 {
+    let stop = at
+    while stop < end && s.byte(stop) != ' ' { stop += 1 }
+    while stop < end && s.byte(stop) == ' ' { stop += 1 }
+    stop
+}
+
+/// Whether there are only spaces from `start` to `end`. They may hang past the end of a row.
+priv fn blank(text: str, start: u64, end: u64) -> bool {
+    for i in start..end { if text.byte(i) != ' ' { return false } }
+    true
+}
+
+/// The first of the last pieces, from `head` on, that belong to one word with what comes next, such
+/// as a link and the full stop after it. With nothing to keep together, or no room for all of it
+/// up to `right` once what comes next ends at `need`, it is the number of pieces.
+priv fn joined(out: Laid, text: str, head: u64, need: f32, right: f32) -> u64 {
+    let g = out.pieces.len()
+    let wide = need
+    while g > head && text.byte(out.pieces[g - 1].end - 1) != ' ' {
+        g -= 1
+        wide += out.pieces[g].w
+    }
+    if g == head || wide > right { out.pieces.len() } else { g }
+}
+
+/// `row` with its pieces up to `last`, as tall as the formulas in it need.
+priv fn closed(out: Laid, row: Row, last: u64, end: u64, row_h: f32, s: State) -> Row {
+    let (rise, sink): (f32, f32) = (0.0, 0.0)
+    let ascent = row.font.size_pt * TEXT_ASCENT
+    for i in row.first..last {
+        if out.pieces[i].sum == 0 { continue }
+        let .Some(sum) = s.sums.get_view(out.sums[out.pieces[i].sum - 1]) else { continue }
+        rise = std.num.max<f32>(rise, sum.area.height - ascent)
+        sink = std.num.max<f32>(sink, sum.area.depth - (row_h - ascent))
+    }
+    Row { last, end, h: row_h + rise + sink, rise, sink, ..row }
+}
+
+/// Ends `row` before the word that goes on at `at` with a piece `w` wide. Returns the row under it,
+/// which starts with what there already was of that word, and where the piece goes in it.
+priv fn next_row(mut out: Laid, text: str, row: Row, at: u64, w: f32, width: f32, row_h: f32, s: State) -> (Row, f32) {
+    let g = joined(out, text, row.first, row.left + w, width)
+    let start = if g < out.pieces.len() { out.pieces[g].start } else { at }
+    let done = closed(out, row, g, start, row_h, s)
+    out.rows.push(done)
+    let x = row.left
+    for i in g..out.pieces.len() { out.pieces[i].x = x; x += out.pieces[i].w }
+    (Row { y: done.y + done.h, first: g, start, fold: 0, rise: 0.0, sink: 0.0, ..row }, x)
+}
+
+/// Lays out the note at `path` at `width`, measuring words with `ruler`, and stops once it is
+/// `most` tall. Lines from `live.0` to `live.1` show their syntax.
+fn lay(text: str, note: bloodmark.core.Note, mode: Mode, live: (u64, u64), width: f32, s: State, path: str, most: f32, ruler: (str, ui.Font) -> f32) -> Laid {
+    lay_in(text, note, mode, live, width, s, path, most, 0, ruler)
+}
+
+/// `lay` for a note that stands inside `deep` others.
+fn lay_in(text: str, note: bloodmark.core.Note, mode: Mode, live: (u64, u64), width: f32, s: State, path: str, most: f32, deep: u64, ruler: (str, ui.Font) -> f32) -> Laid {
+    let out = Laid { rows: [], cols: [], shots: [], charts: [], troubles: [], sums: [], embeds: [], insets: [], pieces: [], links: [], height: 0.0 }
+    let z = s.text_k()
+    let y: f32 = TOP
+    let tone: u64 = 0
+    let skip: u64 = 0
+    for ix in 0..note.lines.len() {
+        if y > most { break }
+        let ln = note.lines[ix]
+        let raw = mode == .Source || (mode == .Live && ix >= live.0 && ix <= live.1)
+        // The page lists the properties above the text. Ones that can't be read stay as text.
+        if ln.kind is .Front && !raw && mode != .Source && !note.broken && !(mode == .Live && s.config.props == "source") { continue }
+        if ix < skip { continue }
+        if ln.kind is .Table && !raw && ix + 1 < note.lines.len() && note.lines[ix + 1].kind is .Table {
+            let past = ix
+            while past < note.lines.len() && note.lines[past].kind is .Table { past += 1 }
+            y = lay_table(mut out, text, note, ix, past, width, y, z, ruler) + 6.0
+            skip = past
+            continue
+        }
+        if ln.kind is .Math && !raw {
+            if sum_at(text, note, ix) is .Some(m) {
+                let key = sum_key(true, m.0)
+                if s.sums.get_view(key) is .Some(sum) {
+                    let row = Row { y, h: 26.0, line: ix, first: out.pieces.len(), last: out.pieces.len(), start: ln.start, end: ln.end, font: ui.Font.sized(BODY_PT * z, FACE_TEXT), left: 0.0 }
+                    if sum.trouble.is_empty() {
+                        row.h = sum.area.height + sum.area.depth + 20.0
+                        row.end = note.lines[m.1 - 1].end
+                        out.sums.push(move key)
+                        row.sum = out.sums.len()
+                        out.rows.push(row)
+                        y += row.h
+                        skip = m.1
+                        continue
+                    }
+                    out.troubles.push(sum.trouble.clone())
+                    row.trouble = out.troubles.len()
+                    out.rows.push(row)
+                    y += row.h
+                }
+            }
+        }
+        if ln.kind is .Fence && !raw {
+            if base_at(text, note, ix) is .Some(c) {
+                let key = inset_key(path, "", c.0)
+                if s.insets.get_view(key) is .Some(board) {
+                    let made = lay_inset(s, board, key, "", width, ruler)
+                    let h = made.height + 8.0
+                    out.insets.push(move made)
+                    out.rows.push(Row { y, h, line: ix, first: out.pieces.len(), last: out.pieces.len(), start: ln.start, end: note.lines[c.1 - 1].end, font: ui.Font.sized(BODY_PT * z, FACE_TEXT), left: 0.0, inset: out.insets.len() })
+                    y += h + 8.0
+                    skip = c.1
+                    continue
+                }
+            }
+            if chart_at(text, note, ix) is .Some(c) {
+                let key = chart_key(s.dark, c.0, s.blood())
+                if s.charts.get_view(key) is .Some(chart) {
+                    let base = ui.Font.sized(14.0, FACE_TEXT)
+                    let row = Row { y, h: 26.0, line: ix, first: out.pieces.len(), last: out.pieces.len(), start: ln.start, end: ln.end, font: base, left: 0.0 }
+                    if chart.trouble.is_empty() {
+                        let k = std.num.min<f32>(1.0, width / std.num.max<f32>(chart.scene.width, 1.0))
+                        out.charts.push((move key, k))
+                        row.h = chart.scene.height * k
+                        row.end = note.lines[c.1 - 1].end
+                        row.chart = out.charts.len()
+                        out.rows.push(row)
+                        y += row.h + 8.0
+                        skip = c.1
+                        continue
+                    }
+                    // The code stays readable under the reason it isn't a picture.
+                    out.troubles.push(chart.trouble.clone())
+                    row.trouble = out.troubles.len()
+                    out.rows.push(row)
+                    y += row.h
+                }
+            }
+        }
+        if ln.kind is .Callout { tone = callout(text, ln).1 } else if !(ln.kind is .Quote) { tone = 0 }
+        let mono = ln.kind is .Code || ln.kind is .Fence || ln.kind is .Front || ln.kind is .Math
+        let base = match ln.kind {
+            .Heading(level) => heading_font(level, s.minimal(), z)
+            _ => if mono { ui.Font.sized(14.0 * z, FACE_CODE) } else { ui.Font.sized(BODY_PT * z, FACE_TEXT) }
+        }
+        // A rendered code block keeps only a thin edge where its fences were.
+        let edge = ln.kind is .Fence && !raw
+        let row_h = if edge { 8.0 } else { base.size_pt * 1.5 }
+        let listed = ln.kind is .Bullet || ln.kind is .Ordered || ln.kind is .Task || ln.kind is .Quote || ln.kind is .Callout
+        let depth = (ln.indent / 2).to_f32() * INDENT_W * 0.5
+        let left: f32 = if raw || !listed { if mono { 12.0 } else { 0.0 } } else { depth + INDENT_W }
+        let from = if raw || mono { ln.start } else if ln.kind is .Callout { callout(text, ln).0 } else { ln.text }
+        if ln.kind is .Heading(_) && ix > 0 { y += 10.0 }
+        let row = Row { y, h: row_h, line: ix, first: out.pieces.len(), last: out.pieces.len(), start: from, end: from, font: if ln.kind is .Callout && !raw { ui.Font.sized(BODY_PT * z, FACE_STRONG) } else { base }, left, tone: if raw { 0 } else { tone } }
+        base = row.font
+        let end = fold_end(text, note, ix)
+        if end > ix + 1 && !(raw && ln.kind is .Callout) {
+            let shut = if ln.kind is .Callout { callout_sign(text, ln) ?? false } else { false }
+            row.fold = if s.is_folded(path, text, ln.start, shut) { 2 } else { 1 }
+            if row.fold == 2 { skip = end }
+        }
+        let folded = row.fold == 2
+        let x = left
+        let body = bloodmark.core.cut(text, from, ln.end)
+        let hide_all = (ln.kind is .Rule && !raw) || edge
+        let inline = if mono { bloodmark.core.Inline { runs: [bloodmark.core.Run { start: 0, end: body.len(), flags: bloodmark.core.CODE }], links: [] } } else { bloodmark.core.parse_inline(body) }
+        let links_at = out.links.len()
+        for l in inline.links { out.links.push(l.clone()) }
+        for r in inline.runs {
+            if hide_all || r.end <= r.start { continue }
+            if !raw && (r.flags & bloodmark.core.MARKER) != 0 { continue }
+            let font = if mono { base } else { font_for(base, r.flags) }
+            let at = r.start
+            if !raw && !mono && (r.flags & bloodmark.core.MATH) != 0 {
+                let key = sum_key(false, bloodmark.core.cut(body, r.start, r.end))
+                if s.sums.get_view(key) is .Some(sum) && sum.trouble.is_empty() {
+                    let w = sum.area.width + 2.0
+                    if x + w > width && x > left {
+                        let next = next_row(mut out, text, row, from + at, w, width, row_h, s)
+                        row = next.0
+                        x = next.1
+                        y = row.y
+                    }
+                    out.sums.push(move key)
+                    out.pieces.push(Piece { x, w, start: from + r.start, end: from + r.end, flags: r.flags, link: 0, sum: out.sums.len() })
+                    x += w
+                    continue
+                }
+            }
+            while at < r.end {
+                let stop = word_stop(body, at, r.end)
+                let w = ruler(bloodmark.core.cut(body, at, stop).replace("\t", "    "), font)
+                if x + w > width && x > left && !blank(text, from + at, from + stop) {
+                    let next = next_row(mut out, text, row, from + at, w, width, row_h, s)
+                    row = next.0
+                    x = next.1
+                    y = row.y
+                }
+                out.pieces.push(Piece { x, w, start: from + at, end: from + stop, flags: r.flags, link: if r.link > 0 { links_at + r.link } else { 0 } })
+                x += w
+                at = stop
+            }
+        }
+        row = closed(out, row, out.pieces.len(), ln.end, row_h, s)
+        // A callout says so with its arrow.
+        row.cut = folded && !(ln.kind is .Callout)
+        out.rows.push(row)
+        y += row.h + (if ln.kind is .Heading(_) { 4.0 } else { 0.0 })
+        for l in inline.links {
+            if deep < DEEPEST && mode != .Source && s.embedded(l, path) is .Some(f) {
+                let part = part_of(s.index.texts[f], l.sub).trim()
+                let inner = bloodmark.core.parse_note(part)
+                let from_path = s.index.files[f].path.clone()
+                let laid = lay_in(part, inner, .Reading, (1, 0), std.num.max<f32>(width - EMBED_PAD * 2.0, 60.0), s, from_path, std.f32.MAX, deep + 1, ruler)
+                let e = Embed { path: move from_path, sub: l.sub.clone(), title: if l.sub.is_empty() { s.index.files[f].name.clone() } else { "" }, text: move part, note: move inner, laid: move laid }
+                let h = e.top() + e.laid.inner() + 4.0
+                out.embeds.push(move e)
+                // As for a picture, the note stands in for its link except where that is edited.
+                if !raw && inline.runs.len() <= 3 && !out.rows.is_empty() {
+                    y = row.y
+                    out.rows[out.rows.len() - 1] = Row { h, last: row.first, embed: out.embeds.len(), ..row }
+                } else {
+                    out.rows.push(Row { y, h, first: out.pieces.len(), last: out.pieces.len(), start: ln.end, end: ln.end, embed: out.embeds.len(), ..row })
+                }
+                y += h + 8.0
+                continue
+            }
+            if mode != .Source && s.based(l, path) is .Some(f) {
+                let key = inset_key(path, l.sub, s.index.texts[f])
+                let .Some(board) = s.insets.get_view(key) else { continue }
+                let made = lay_inset(s, board, key, s.index.files[f].path, width, ruler)
+                let h = made.height + 8.0
+                out.insets.push(move made)
+                if !raw && inline.runs.len() <= 3 && !out.rows.is_empty() {
+                    y = row.y
+                    out.rows[out.rows.len() - 1] = Row { h, last: row.first, inset: out.insets.len(), ..row }
+                } else {
+                    out.rows.push(Row { y, h, first: out.pieces.len(), last: out.pieces.len(), start: ln.end, end: ln.end, inset: out.insets.len(), ..row })
+                }
+                y += h + 8.0
+                continue
+            }
+            if !l.embed { continue }
+            let .Some(kind) = media_kind(l.target) else { continue }
+            let .Some(file) = s.index.resolve(l.target, path) else { continue }
+            let name: view str = s.index.files[file].path
+            let page = page_in(l.sub)
+            let pic = s.pictures.lookup(if kind == .Picture { name.to_owned() } else { page_key(name, page) }) ?? Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 }
+            if kind == .Sound { pic.w = 460.0; pic.h = TUNE_H }
+            if pic.w <= 0.0 { continue }
+            // `![[pic.png|300]]` sets the width, as in Obsidian.
+            let asked = std.num.parse_f64(l.label.trim()) catch { std.Malformed { .. } => 0.0 }
+            let want = if asked > 0.0 { asked.to_f32() } else { pic.w }
+            let w = std.num.min<f32>(want, width)
+            let h = pic.h * w / pic.w
+            out.shots.push(Shot { path: name.to_owned(), kind, page, w, h })
+            // Outside the line being edited the picture stands in for its own link text.
+            if !raw && inline.runs.len() <= 3 && !out.rows.is_empty() {
+                y = row.y
+                out.rows[out.rows.len() - 1] = Row { h, last: row.first, shot: out.shots.len(), ..row }
+            } else {
+                out.rows.push(Row { y, h, first: out.pieces.len(), last: out.pieces.len(), start: ln.end, end: ln.end, shot: out.shots.len(), ..row })
+            }
+            y += h + 8.0
+        }
+    }
+    out.height = y + 200.0
+    out
+}
+
+/// The source offset nearest to a point in page coordinates.
+fn Laid.hit(l: Laid, text: str, x: f32, y: f32) -> u64 {
+    if l.rows.is_empty() { return 0 }
+    let at: u64 = l.rows.len() - 1
+    for i in 0..l.rows.len() { if y < l.rows[i].y + l.rows[i].h { at = i; break } }
+    let row = l.rows[at]
+    if row.first == row.last { return row.end }
+    if x <= l.pieces[row.first].x { return l.pieces[row.first].start }
+    for i in row.first..row.last {
+        let p = l.pieces[i]
+        if row.cols > 0 && y >= row.y + p.dy + row.font.size_pt * 1.5 + 2.0 { continue }
+        if x >= p.x + p.w { continue }
+        // Within a word, characters are close enough to even that a click lands on the right one.
+        let word = bloodmark.core.cut(text, p.start, p.end)
+        let n = std.text.grapheme_count(word)
+        let want = std.f32.round((x - p.x) / std.num.max<f32>(p.w, 1.0) * n.to_f32()).to_u64()
+        let to = p.start
+        for _k in 0..want { if to < p.end { to = std.text.next_grapheme(text, to) } }
+        return to
+    }
+    let last = l.pieces[row.last - 1].end
+    // The end of a wrapped row belongs to the next one, so step back inside this row.
+    if at + 1 < l.rows.len() && l.rows[at + 1].line == row.line && last > row.start { std.text.prev_grapheme(text, last) } else { last }
+}
+
+/// The link under a point, also inside an embedded note: its target and the part of it.
+fn Laid.link_to(l: Laid, s: State, x: f32, y: f32) -> Option<(str, str)> {
+    for r in l.rows {
+        if y < r.y || y >= r.y + r.h { continue }
+        if r.shot > 0 {
+            let shot = l.shots[r.shot - 1]
+            if shot.kind == .Picture || x < 0.0 || x >= shot.w { continue }
+            return .Some((shot.path.clone(), if shot.kind == .Paper { "page=${shot.page + 1}" } else { "" }))
+        }
+        if r.inset > 0 { return .Some((l.insets[r.inset - 1].link_at(x, y - r.y)?, "")) }
+        if r.embed == 0 { continue }
+        let e = l.embeds[r.embed - 1]
+        if y < r.y + e.top() { return if e.title.is_empty() { .None } else { .Some((e.path.clone(), e.sub.clone())) } }
+        let (target, sub) = e.laid.link_to(s, x - EMBED_PAD, y - r.y - e.top() + TOP)?
+        // A link in another note is read from where that note is.
+        if target.contains("://") { return .Some((move target, move sub)) }
+        if target.is_empty() { return .Some((e.path.clone(), move sub)) }
+        if s.index.resolve(target, e.path) is .Some(f) { return .Some((s.index.files[f].path.clone(), move sub)) }
+        return .Some((move target, move sub))
+    }
+    let at = l.link_at(x, y)
+    if at == 0 { .None } else { .Some((l.links[at - 1].target.clone(), l.links[at - 1].sub.clone())) }
+}
+
+fn Laid.link_at(l: Laid, x: f32, y: f32) -> u64 {
+    for r in l.rows {
+        if y < r.y || y >= r.y + r.h { continue }
+        for i in r.first..r.last {
+            let p = l.pieces[i]
+            if x >= p.x && x < p.x + p.w { return p.link }
+        }
+    }
+    0
+}
+
+/// Row and x position of the caret.
+fn caret_at(mut v: ui.View<Msg>, l: Laid, text: str, at: u64) -> (u64, f32) {
+    let row: u64 = 0
+    for i in 0..l.rows.len() { if l.rows[i].start <= at { row = i } }
+    if l.rows.is_empty() { return (0, 0.0) }
+    let r = l.rows[row]
+    let x = r.left
+    for i in r.first..r.last {
+        let p = l.pieces[i]
+        if at <= p.start { break }
+        if at >= p.end { x = p.x + p.w; continue }
+        let mono = r.font.face == FACE_CODE
+        let font = if mono { r.font } else { font_for(r.font, p.flags) }
+        x = p.x + v.measure_text(bloodmark.core.cut(text, p.start, at).replace("\t", "    "), font)
+        break
+    }
+    (row, x)
+}
+
+priv fn paint_words(mut v: ui.View<Msg>, words: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {
+    let _ = v.paint_text(words, ui.PaintText { at: ui.Rect.new(x, y, w + 4.0, h), color, font, pin_y: .Start })
+}
+
+/// The box for a column holding one thing `w` by `h` at (`x`, `y`). The toolkit takes padding below
+/// zero for none, so what starts above or left of the node is held by its far corner instead.
+fn placed(x: f32, y: f32, w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), align: .End, justify: .End } }
+
+/// Words halfway down a box `h` tall.
+fn paint_mid(mut v: ui.View<Msg>, words: str, x: f32, y: f32, w: f32, h: f32, font: ui.Font, color: ui.Color) {
+    paint_words(mut v, words, x, y + (h - font.size_pt * 1.2) / 2.0, w, font.size_pt * 1.2, font, color)
+}
+
+/// The colour of callout `tone`, an index into `CALLOUTS` plus one.
+priv fn tone_color(s: State, tone: u64, alpha: f32) -> ui.Color {
+    let ink = CALLOUTS[tone - 1].1
+    if !s.blood() { return ui.Color.from_rgb(ink, alpha) }
+    // Bone, sand, amber and red: the word beside it says which kind it is.
+    let (d, l): (u32, u32) = match ink { 0x44cf6e => (0xd8c58e, 0x75560e), 0xe9973f => (0xf0a94f, 0x9a4a00), 0xfb464c => (0xf4475f, 0xb8142c), _ => (0xc4c2bc, 0x494845) }
+    ui.Color.from_rgb(if s.dark { d } else { l }, alpha)
+}
+
+fn paint_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, fill: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill, radius })
+}
+
+/// Everything drawn left of a line's own text: bullets, checkboxes, quote bars, rules.
+priv fn paint_marker(mut v: ui.View<Msg>, look: Look, text: str, ln: bloodmark.core.Line, r: Row, at: Page, y: f32) {
+    let k = at.k
+    let edge = at.x + (r.left - INDENT_W) * k
+    let mid = y + r.h * k / 2.0
+    match ln.kind {
+        .Bullet => paint_box(mut v, edge + 10.0 * k, mid - 2.0 * k, 5.0 * k, 5.0 * k, look.faint, 0.0)
+        .Ordered => {
+            let mark = bloodmark.core.cut(text, ln.start, ln.text).trim()
+            paint_words(mut v, mark, edge + 2.0 * k, y, INDENT_W * k, r.h * k, zoomed(mut v, r.font, k), look.faint)
+        }
+        .Task(done) => {
+            if done {
+                stamp(mut v, edge + 3.0 * k, mid - 8.0 * k, 16.0 * k, 16.0 * k, look.fill, k)
+                paint_words(mut v, "✓", edge + 6.0 * k, mid - 8.0 * k, 14.0 * k, 16.0 * k, ui.Font.sized(12.0 * k, FACE_STRONG), look.on_fill)
+            } else {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(edge + 3.0 * k, mid - 8.0 * k, 16.0 * k, 16.0 * k), fill: ui.Color.clear(), radius: 2.0 * k, border_w: 1.5 * k, border_color: look.faint })
+            }
+        }
+        .Rule => {
+            // Dashes, as wide as a letter and as far apart.
+            let step = std.num.max<f32>(at.width / 80.0, 10.0)
+            for i in 0..(at.width / step).to_u64() { paint_box(mut v, at.x + i.to_f32() * step * k, mid, step * 0.55 * k, 1.0, look.faint, 0.0) }
+        }
+        _ => {}
+    }
+}
+
+/// The font to draw a zoomed note in. The system font spaces small letters wider, so the size is
+/// trimmed until words take the room they were laid out with.
+priv fn zoomed(mut v: ui.View<Msg>, f: ui.Font, k: f32) -> ui.Font {
+    if k == 1.0 { return f }
+    let near = ui.Font.sized(f.size_pt * k, f.face)
+    let sample = "The quick brown fox jumps over the lazy dog"
+    let (want, got) = (v.measure_text(sample, ui.Font.sized(f.size_pt, f.face)) * k, v.measure_text(sample, near))
+    if got <= 0.0 { near } else { ui.Font.sized(near.size_pt * want / got, f.face) }
+}
+
+/// Which key does what while the note has focus. `.None` leaves the key to the window.
+fn key_act(key: ui.KeyIn, m: ui.Mods) -> Option<Act> {
+    let word = m.opt
+    // The window owns Cmd Opt chords, such as Back and Forward.
+    if m.cmd && m.opt { return .None }
+    match key {
+        .Left => .Some(.Go { to: if m.cmd { .LineStart } else if word { .WordLeft } else { .Left }, extend: m.shift })
+        .Right => .Some(.Go { to: if m.cmd { .LineEnd } else if word { .WordRight } else { .Right }, extend: m.shift })
+        .Home => .Some(.Go { to: .LineStart, extend: m.shift })
+        .End => .Some(.Go { to: .LineEnd, extend: m.shift })
+        .Backspace => .Some(.Erase(if m.cmd { .LineStart } else if word { .WordLeft } else { .Left }))
+        .Delete => .Some(.Erase(if word { .WordRight } else { .Right }))
+        .Enter => if m.cmd { .None } else { .Some(.Newline) }
+        .Tab => if m.ctrl { .None } else { .Some(.Indent { out: m.shift }) }
+        .Space => if m.cmd || m.ctrl { .None } else { .Some(.Insert(" ")) }
+        .Char { ch } => {
+            if !m.cmd || m.opt || m.ctrl { return .None }
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            match c {
+                'a' => .Some(.All)
+                'c' => .Some(.Copy)
+                'x' => .Some(.Cut)
+                'v' => .Some(.Paste)
+                'z' => .Some(if m.shift { .Redo } else { .Undo })
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Syntax spans for every line inside a code fence, by line number.
+priv fn code_tones(text: str, note: bloodmark.core.Note) -> Map<u64, Vec<syntax.Span>> {
+    let out: Map<u64, Vec<syntax.Span>> = Map.new()
+    let lexer = syntax.start("")
+    let inside = false
+    for i in 0..note.lines.len() {
+        let ln = note.lines[i]
+        if ln.kind is .Fence {
+            inside = !inside
+            if inside { lexer = syntax.start(bloodmark.core.cut(text, ln.start, ln.end).replace("`", "").replace("~", "").trim()) }
+        } else if ln.kind is .Code {
+            let spans: Vec<syntax.Span> = []
+            syntax.lex_line(mut lexer, bloodmark.core.cut(text, ln.start, ln.end), mut spans)
+            out.insert(i, move spans)
+        } else { inside = false }
+    }
+    out
+}
+
+/// The colours of code: bloodmark's own, or Obsidian's default ones.
+priv fn tone_color_of(look: Look, dark: bool, blood: bool, tone: syntax.Tone) -> ui.Color {
+    if blood {
+        let (d, l): (u32, u32) = match tone {
+            .Keyword => (0xf4475f, 0xb8142c)
+            .StringLit | .Addition => (0xd8c58e, 0x75560e)
+            .Number | .Constant => (0xd8c58e, 0x75560e)
+            .Type | .Property | .Info => (0xb4b2ac, 0x494845)
+            .Function => (0xffffff, 0x000000)
+            .Operator | .Deletion => (0x8f8f8f, 0x66645f)
+            .Comment => return look.faint
+            _ => return look.text
+        }
+        return rgb(if dark { d } else { l })
+    }
+    let (d, l): (u32, u32) = match tone {
+        .Keyword => (0xfa99cd, 0xd53984)
+        .StringLit | .Addition => (0x44cf6e, 0x067a35)
+        .Number | .Constant => (0xa882ff, 0x7852ee)
+        .Type | .Property | .Info => (0x53dfdd, 0x007d7a)
+        .Function => (0xe0de71, 0x8a6a00)
+        .Operator | .Deletion => (0xfb464c, 0xc9222f)
+        .Comment => return look.faint
+        _ => return look.text
+    }
+    ui.Color.from_rgb(if dark { d } else { l }, 1.0)
+}
+
+/// The first and last line of the blocks the selection touches, which show their syntax.
+fn live_lines(b: bloodmark.core.Buffer, note: bloodmark.core.Note) -> (u64, u64) {
+    let (a, z) = b.range()
+    let live: (u64, u64) = (0, 0)
+    for i in 0..note.lines.len() {
+        if note.lines[i].start <= a { live.0 = i }
+        if note.lines[i].start <= z { live.1 = i }
+    }
+    whole_blocks(note, live)
+}
+
+/// Word widths in one font. The toolkit remembers only about a thousand, fewer than a long
+/// note has, and guesses the rest; a guess spaces words unevenly and puts clicks off target.
+pub struct Widths {
+    pub face: u8
+    pub size: f32
+    pub known: Map<str, f32>
+}
+
+pub fn State.width_of(s: State, word: str, font: ui.Font) -> Option<f32> {
+    for w in s.widths { if w.face == font.face && w.size == font.size_pt { return w.known.lookup(word) } }
+    .None
+}
+
+pub fn State.learn(mut s: State, word: str, font: ui.Font, width: f32) {
+    for w in mut s.widths {
+        if w.face == font.face && w.size == font.size_pt {
+            if w.known.len() > 50_000 { w.known = Map.new() }
+            w.known.insert(word.clone(), width)
+            return
+        }
+    }
+    let known: Map<str, f32> = Map.new()
+    known.insert(word.clone(), width)
+    s.widths.push(Widths { face: font.face, size: font.size_pt, known: move known })
+}
+
+/// Words on screen that `widths` lacks. Empty when nothing changed since the last call.
+pub fn State.unmeasured(mut s: State) -> Vec<(str, ui.Font)> {
+    let out: Vec<(str, ui.Font)> = []
+    let asked: Set<str> = Set.new()
+    let now: Vec<(str, Mode, (u64, u64), u64)> = []
+    for at in s.visible() {
+        let t = s.tabs[at]
+        if t.path.is_empty() || s.base_tab(at) { continue }
+        let front = at == s.active
+        if s.canvas_tab(at) {
+            let .Some(d) = s.desk_of(at) else { continue }
+            let writing = !d.edit.is_empty()
+            let picked: (u64, u64) = if writing { d.buf.range() } else { (0, 0) }
+            let seen = (if writing { d.buf.text.clone() } else { t.buf.text.clone() }, t.mode, picked, d.version)
+            if !s.widths_seen.contains(seen) {
+                for b in d.bodies { if !b.text.is_empty() { missing(s, b.text, b.note, .Reading, (0, 0), b.path, mut asked, mut out) } }
+                if writing {
+                    let note = bloodmark.core.parse_note(d.buf.text)
+                    missing(s, d.buf.text, note, .Live, live_lines(d.buf, note), d.path, mut asked, mut out)
+                }
+            }
+            now.push(move seen)
+            continue
+        }
+        let picked: (u64, u64) = if front { t.buf.range() } else { (1, 0) }
+        let still: u64 = 0
+        let seen = (t.buf.text.clone(), t.mode, picked, still)
+        if !s.widths_seen.contains(seen) {
+            let note = bloodmark.core.parse_note(t.buf.text)
+            missing(s, t.buf.text, note, t.mode, if front { live_lines(t.buf, note) } else { (1, 0) }, t.path, mut asked, mut out)
+        }
+        now.push(move seen)
+    }
+    s.widths_seen = move now
+    out
+}
+
+/// Adds the words of one note that have no width yet.
+priv fn missing(s: State, text: str, note: bloodmark.core.Note, mode: Mode, live: (u64, u64), path: str, mut asked: Set<str>, mut out: Vec<(str, ui.Font)>) {
+    let _ = lay(text, note, mode, live, PAGE_W, s, path, std.f32.MAX, { word, font =>
+        if s.width_of(word, font) is .None && asked.insert("${font.face} ${font.size_pt} $word") { out.push((word.clone(), font)) }
+        0.0
+    })
+}
+
+/// Where bytes `a..z` fall on row `r`: left and right edges, or `None` if none of them show.
+priv fn span(mut v: ui.View<Msg>, l: Laid, text: str, r: Row, a: u64, z: u64) -> Option<(f32, f32)> {
+    let out: Option<(f32, f32)> = .None
+    for k in r.first..r.last {
+        let p = l.pieces[k]
+        if p.end <= a || p.start >= z { continue }
+        let font = if r.font.face == FACE_CODE { r.font } else { font_for(r.font, p.flags) }
+        let left = if a > p.start { p.x + v.measure_text(bloodmark.core.cut(text, p.start, a), font) } else { p.x }
+        let right = if z < p.end { p.x + v.measure_text(bloodmark.core.cut(text, p.start, z), font) } else { p.x + p.w }
+        out = .Some((match out { .Some(was) => was.0, .None => left }, right))
+    }
+    out
+}
+
+/// Draws the note in a `w` by `h` box and routes its input.
+/// Which note is painted, where its top left corner goes, how much it is magnified, and how
+/// much of the view it may cover.
+struct Page {
+    path: str
+    mode: Mode
+    /// Lines that show their syntax, and the selected bytes.
+    live: (u64, u64)
+    sel: (u64, u64)
+    x: f32
+    y: f32
+    k: f32
+    /// The width the note was laid out at.
+    width: f32
+    w: f32
+    h: f32
+}
+
+/// Paints a laid-out note: its words, boxes, diagrams and pictures, but no caret.
+fn paint_note(mut v: ui.View<Msg>, s: State, look: Look, l: Laid, text: str, note: bloodmark.core.Note, at: Page, hits: Vec<u64>) {
+    let k = at.k
+    let px = at.x
+    let width = at.width * k
+    let (sel_a, sel_z) = at.sel
+    let tones = code_tones(text, note)
+    let slants: Vec<(f32, f32, f32, f32, f32)> = []
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = at.y + r.y * k
+        let row_h = r.h * k
+        if y + row_h < 0.0 || y > at.h { continue }
+        // Where the words stand, below any room a tall formula needs.
+        let (wy, word_h) = (y + r.rise * k, row_h - (r.rise + r.sink) * k)
+        if r.sum > 0 {
+            if s.sums.get_view(l.sums[r.sum - 1]) is .Some(m) { 
+                // One wider than the page is drawn smaller.
+                let fit = std.num.min<f32>(1.0, at.width / std.num.max<f32>(m.area.width, 1.0))
+                paint_sum(mut v, m.area, px + (at.width - m.area.width * fit) / 2.0 * k, y + (10.0 + m.area.height) * k, k * fit, look.text, mut slants)
+            }
+            continue
+        }
+        if r.inset > 0 { paint_inset(mut v, look, l.insets[r.inset - 1], px, y, k, at.h, !s.press.is_empty()); continue }
+        if r.embed > 0 {
+            let e = l.embeds[r.embed - 1]
+            paint_box(mut v, px, y, 2.0 * k, row_h, look.accent, 0.0)
+            if !e.title.is_empty() { paint_words(mut v, e.title, px + EMBED_PAD * k, y + 6.0 * k, width - EMBED_PAD * k, 26.0 * k, zoomed(mut v, ui.Font.sized(BODY_PT * s.text_k(), FACE_STRONG), k), look.text) }
+            continue
+        }
+        let ln = note.lines[r.line]
+        let raw = at.mode == .Source || (at.mode == .Live && r.line >= at.live.0 && r.line <= at.live.1)
+        if r.chart > 0 { continue }
+        if r.trouble > 0 {
+            paint_words(mut v, l.troubles[r.trouble - 1], px, y, width, row_h, ui.Font.sized(13.0 * k, FACE_TEXT), look.bad)
+            continue
+        }
+        if ln.kind is .Code || ln.kind is .Fence { paint_box(mut v, px, y, width, row_h + 1.0, look.code_bg, 0.0) }
+        if r.tone > 0 {
+            paint_box(mut v, px, y, width, row_h, tone_color(s, r.tone, if s.blood() { 0.015 } else { 0.05 }), 0.0)
+            paint_box(mut v, px, y, 3.0 * k, row_h, tone_color(s, r.tone, 1.0), 0.0)
+            if ln.kind is .Callout && r.first == r.last { paint_words(mut v, title_case(CALLOUTS[r.tone - 1].0), px + r.left * k, y, width, row_h, zoomed(mut v, r.font, k), tone_color(s, r.tone, 1.0)) }
+        }
+        if r.cols > 0 && r.h > 0.0 {
+            let right = l.cols[r.col + r.cols - 1] * k
+            if i == 0 || l.rows[i - 1].cols == 0 { paint_box(mut v, px, y, right, 1.0, look.line, 0.0) }
+            paint_box(mut v, px, y + row_h - 1.0, right, 1.0, look.line, 0.0)
+            for c in 0..r.cols { paint_box(mut v, px + l.cols[r.col + c] * k, y, 1.0, row_h, look.line, 0.0) }
+        }
+        if !raw && r.tone == 0 && (ln.kind is .Quote || ln.kind is .Callout) { paint_box(mut v, px + (r.left - INDENT_W + 6.0) * k, y, 2.0 * k, row_h + 0.5, look.accent, 0.0) }
+        if !raw && r.start <= std.num.max(ln.text, ln.start) { paint_marker(mut v, look, text, ln, Row { h: word_h / k, ..r }, at, wy) }
+        for hit in hits {
+            if hit >= r.end || hit + s.find.query.len() <= r.start { continue }
+            if span(mut v, l, text, r, hit, hit + s.find.query.len()) is .Some(b) { paint_box(mut v, px + b.0 * k, y + 1.0, (b.1 - b.0) * k, row_h - 2.0, look.mark, 2.0) }
+        }
+        if sel_a != sel_z && r.end >= sel_a && r.start < sel_z {
+            if span(mut v, l, text, r, sel_a, sel_z) is .Some(b) { paint_box(mut v, px + b.0 * k, y, (b.1 - b.0) * k, row_h, look.select, 2.0) }
+            else if r.first == r.last { paint_box(mut v, px + r.left * k, y, 6.0 * k, row_h, look.select, 2.0) }
+        }
+        for n in r.first..r.last {
+            let p = l.pieces[n]
+            let mono = r.font.face == FACE_CODE
+            let font = if mono { r.font } else { font_for(r.font, p.flags) }
+            let f = p.flags
+            let tall = if r.cols > 0 { r.font.size_pt * 1.5 * k } else { word_h }
+            let py = wy + p.dy * k
+            let x = px + p.x * k
+            let pw = p.w * k
+            let dead = p.link > 0 && (f & bloodmark.core.FOOT) == 0 && !l.links[p.link - 1].target.contains("://") && s.index.resolve(l.links[p.link - 1].target, at.path) is .None
+            let color = if (f & (bloodmark.core.MARKER | bloodmark.core.COMMENT)) != 0 { look.faint }
+                else if dead { ui.Color.over_srgb(look.bg, look.accent, 0.8) }
+                else if (f & bloodmark.core.TAG) != 0 { look.tag ?? look.accent }
+                else if (f & bloodmark.core.LINK) != 0 { look.accent }
+                else if (f & bloodmark.core.CODE) != 0 && !mono { look.code }
+                else if (f & bloodmark.core.STRIKE) != 0 || ln.kind == bloodmark.core.LineKind.Task(true) { look.faint }
+                else if ln.kind is .Front { look.muted }
+                else if r.tone > 0 && ln.kind is .Callout { tone_color(s, r.tone, 1.0) }
+                else if ln.kind is .Heading { level } { look.head(level) }
+                else { look.text }
+            if (f & bloodmark.core.MARK) != 0 { paint_box(mut v, x, py + 2.0 * k, pw, tall - 4.0 * k, look.mark, 0.0) }
+            if (f & bloodmark.core.TAG) != 0 { stamp(mut v, x - 3.0 * k, py + 2.0 * k, pw + 6.0 * k, tall - 4.0 * k, look.tag_bg, k) }
+            if (f & bloodmark.core.CODE) != 0 && !mono { paint_box(mut v, x - 2.0 * k, py + 2.0 * k, pw + 4.0 * k, tall - 4.0 * k, look.code_bg, 1.0 * k) }
+            if p.sum > 0 {
+                if s.sums.get_view(l.sums[p.sum - 1]) is .Some(m) { paint_sum(mut v, m.area, x + k, wy + r.font.size_pt * TEXT_ASCENT * k, k, look.text, mut slants) }
+                continue
+            }
+            let word = bloodmark.core.cut(text, p.start, p.end).replace("\t", "    ")
+            if ln.kind is .Code && tones.get_view(r.line) is .Some(spans) {
+                for t in spans {
+                    let a = std.num.max(ln.start + t.start, p.start)
+                    let z = std.num.min(ln.start + t.end, p.end)
+                    if a >= z || t.tone == .Space { continue }
+                    let skip = s.wide(mut v, bloodmark.core.cut(text, p.start, a).replace("\t", "    "), font)
+                    let part = bloodmark.core.cut(text, a, z).replace("\t", "    ")
+                    paint_words(mut v, part, x + skip * k, py, s.wide(mut v, part, font) * k, tall, zoomed(mut v, font, k), tone_color_of(look, s.dark, s.blood(), t.tone))
+                }
+                continue
+            }
+            // Letters on a stamp are bold. They are as wide as the others, so nothing moves.
+            let heavy = (f & bloodmark.core.TAG) != 0 && look.tag is .Some(_) && font.face == FACE_TEXT
+            paint_words(mut v, word, x, py, pw, tall, zoomed(mut v, if heavy { ui.Font.sized(font.size_pt, FACE_STRONG) } else { font }, k), color)
+            let under = (f & bloodmark.core.LINK) != 0 && (f & (bloodmark.core.MARKER | bloodmark.core.FOOT)) == 0
+            if under { paint_box(mut v, x, py + tall - 4.0 * k, pw, 1.0, ui.Color.with_alpha(look.accent, 0.45), 0.0) }
+            if (f & bloodmark.core.STRIKE) != 0 { paint_box(mut v, x, py + tall / 2.0 + 1.0, pw, 1.0, look.faint, 0.0) }
+        }
+        if r.cut {
+            let from = if r.last > r.first { l.pieces[r.last - 1].x + l.pieces[r.last - 1].w } else { r.left }
+            paint_words(mut v, "…", px + (from + 6.0) * k, wy, 20.0 * k, word_h, zoomed(mut v, r.font, k), look.faint)
+        }
+    }
+    if !slants.is_empty() {
+        v.stack("slants", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v =>
+            v.canvas_static("lines", ui.Size.new(at.w, at.h)) { mut g =>
+                for i in 0..std.num.min(slants.len(), 250) { let q = slants[i]; g.line(ui.canvas.Pt.new(q.0, q.1), ui.canvas.Pt.new(q.2, q.3), ui.canvas.StrokeStyle { width: q.4, ink: look.text }) }
+            }
+        }
+    }
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = at.y + r.y * k
+        if r.embed == 0 || y > at.h || y + r.h * k < 0.0 { continue }
+        let e = l.embeds[r.embed - 1]
+        v.stack_ix(200_000 + i, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v =>
+            paint_note(mut v, s, look, e.laid, e.text, e.note, Page { path: e.path.clone(), mode: .Reading, live: (1, 0), sel: (0, 0), x: px + EMBED_PAD * k, y: y + (e.top() - TOP) * k, k, width: std.num.max<f32>(at.width - EMBED_PAD * 2.0, 60.0), w: at.w, h: at.h }, [])
+        }
+    }
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = at.y + r.y * k
+        if r.inset == 0 || y > at.h || y + r.h * k < 0.0 { continue }
+        let base: view Inset = l.insets[r.inset - 1]
+        if base.map is .Some(_) { v.stack_ix(500_000 + i, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => draw_inset_map(s, mut v, look, base, px, y, k, at.w, at.h) } }
+        if !base.pics.is_empty() { v.stack_ix(400_000 + i, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => draw_inset_pics(s, mut v, base, px, y, k, at.w, at.h) } }
+    }
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = at.y + r.y * k
+        if r.chart == 0 || y > at.h || y + r.h * k < 0.0 { continue }
+        let (key, size) = l.charts[r.chart - 1]
+        if s.charts.get_view(key) is .Some(c) { draw_chart(s, mut v, i, c.scene, look, px + std.num.max<f32>((at.width - c.scene.width * size) / 2.0, 0.0) * k, y, size * k, at.w, at.h) }
+    }
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = at.y + r.y * k
+        if r.shot == 0 || y > at.h || y + r.h * k < 0.0 { continue }
+        let shot = l.shots[r.shot - 1]
+        if shot.kind == .Sound {
+            v.stack_ix(i, ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => paint_tune(mut v, s, look, shot.path, ui.Rect.new(px, y, shot.w * k, shot.h * k), k) }
+            continue
+        }
+        let .Some(pic) = s.pictures.lookup(if shot.kind == .Picture { shot.path.clone() } else { page_key(shot.path, shot.page) }) else { continue }
+        v.col_ix(i, placed(px, y, shot.w * k, shot.h * k)) { mut v =>
+            v.image("pic", ui.Size.new(shot.w * k, shot.h * k), pic.id)
+            v.describe_image(shot.path)
+        }
+        if shot.kind == .Film { v.stack_ix(i + l.rows.len(), ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => paint_play(mut v, px + shot.w * k / 2.0, y + shot.h * k / 2.0, k) } }
+    }
+}
+
+/// Paints the caret, and before it the letters an input method is still composing.
+fn paint_caret(mut v: ui.View<Msg>, s: State, look: Look, r: Row, caret_x: f32, at: Page) {
+    let k = at.k
+    let x = at.x + caret_x * k
+    let r = Row { y: r.y + r.rise, h: r.h - r.rise - r.sink, ..r }
+    let y = at.y + r.y * k
+    let tall = r.font.size_pt * 1.25 * k
+    if !s.compose.is_empty() {
+        let cw = v.measure_text(s.compose, r.font) * k
+        paint_box(mut v, x, y, cw + 2.0, r.h * k, look.bg, 0.0)
+        paint_words(mut v, s.compose, x, y, cw, r.h * k, zoomed(mut v, r.font, k), look.text)
+        paint_box(mut v, x, y + r.h * k - 3.0, cw, 1.5, look.accent, 0.0)
+        x += cw
+    }
+    paint_box(mut v, x, y + (r.h * k - tall) / 2.0, 2.0, tall, look.accent, 1.0)
+}
+
+pub fn draw_note(s: State, tab: u64, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let t = s.tabs[tab]
+    // Only the open pane has a caret, and shows the syntax around it.
+    let front = tab == s.active
+    let text: view str = t.buf.text
+    let note = bloodmark.core.parse_note(text)
+    let reading = t.mode == .Reading
+    let (sel_a, sel_z) = t.buf.range()
+    let live: (u64, u64) = if front { live_lines(t.buf, note) } else { (1, 0) }
+    let width = std.num.max<f32>(if s.prefs.narrow { std.num.min<f32>(PAGE_W, w - 64.0) } else { w - 64.0 }, 120.0)
+    let px = std.f32.round((w - width) / 2.0)
+    let own = bloodmark.core.is_note_path(t.path)
+    let show = PageHead { title: own && s.config.title, props: s.lists_props(t), folded: s.folded.contains(t.path), broken: note.broken && s.lists_props(t) }
+    let rows = if show.props { s.prop_rows(note.props) } else { Vec.new<PropRow>() }
+    let head = lay_head(mut v, s, look, if front { "" } else { "-" }, bare_name(t.path), rows, width + CARD_PAD * 2.0, .Some(show))
+    // The text is laid out from the top of a page of its own, which starts this far down.
+    let drop = head.height - TOP
+    // A caret below the properties of a note without text must not open them as source.
+    if front && s.floor(t) > 0 && note.lines[live.0].kind is .Front { live = (1, 0) }
+    let l = lay(text, note, t.mode, live, width, s, t.path, std.f32.MAX, { word, font => s.width_of(word, font) ?? v.measure_text(word, font) })
+    if l.rows.is_empty() {
+        let base = ui.Font.sized(BODY_PT * s.text_k(), FACE_TEXT)
+        l.rows.push(Row { y: TOP, h: base.size_pt * 1.5, line: note.lines.len() - 1, first: 0, last: 0, start: text.len(), end: text.len(), font: base, left: 0.0 })
+    }
+    let (caret_row, caret_x) = caret_at(mut v, l, text, t.buf.caret)
+    let most = std.num.max<f32>(l.height + drop - h, 0.0)
+    let scroll = std.num.clamp<f32>(t.scroll, 0.0, most)
+    // What is being written stays in view: a name or property, or the caret's row.
+    let spot: Option<(f32, f32)> = if !front { .None } else if s.prop is .Some(_) { if head.field is .Some(f) { .Some((f.y, f.h)) } else { .None } } else if caret_row < l.rows.len() { .Some((l.rows[caret_row].y + drop, l.rows[caret_row].h)) } else { .None }
+    if t.follow && spot is .Some(at) {
+        if at.0 < scroll + 8.0 { scroll = std.num.max<f32>(at.0 - 8.0, 0.0) }
+        if at.0 + at.1 > scroll + h - 24.0 { scroll = std.num.min<f32>(at.0 + at.1 - h + 24.0, most) }
+    }
+    let in_code = live.0 <= live.1 && live.0 < note.lines.len() && (note.lines[live.0].kind is .Code || note.lines[live.0].kind is .Fence)
+    let naming = front && s.prop is .Some(_)
+    let ideas = if !front || (in_code && !naming) { Vec.new<(str, str)>() } else { s.suggest() }
+    let hits = if front && s.find.on { s.find_hits() } else { Vec.new<u64>() }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.bg) })
+    v.stack("note", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+    v.stack("page", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        let at = Page { path: t.path.clone(), mode: t.mode, live, sel: if front { (sel_a, sel_z) } else { (0, 0) }, x: px, y: drop - scroll, k: 1.0, width, w, h }
+        paint_note(mut v, s, look, l, text, note, at, hits)
+        v.stack("head", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => paint_head(mut v, look, head, s.minimal(), px - CARD_PAD, scroll, w, h, 1.0) }
+        if front && !reading && !naming && caret_row < l.rows.len() { v.stack("caret", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v => paint_caret(mut v, s, look, l.rows[caret_row], caret_x, at) } }
+    }
+    v.describe_label("Note editor")
+    v.on_input { move e =>
+        let x = e.x - px
+        let y = e.y + scroll - drop
+        let (hx, hy) = (e.x - px + CARD_PAD, e.y + scroll)
+        match e.kind {
+            .Down { button, clicks } => {
+                if hy < head.height - 8.0 && (button == .Left || button == .Right) {
+                    // A press on a property's row that isn't one of its parts does nothing.
+                    let row = head.hit(hx, hy, clicks == 2)
+                    if head.spot(hx, hy) is .Some(place) {
+                        match place {
+                            .Icon(r) => return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Prop(rows[r].key.clone()) })
+                            _ if button == .Right => return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .File(t.path.clone()) })
+                            .Title => return .Send(.Prop(.Title { scroll }))
+                            .Fold => return .Send(.Prop(.Fold))
+                            .Add => return .Send(.Prop(.Add))
+                        }
+                    }
+                    if row is .Some(to) {
+                        if button == .Right { return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Prop(rows[to.0].key.clone()) }) }
+                        return .Send(.Prop(.Press { row: to.0, part: to.1, scroll }))
+                    }
+                }
+                if button == .Right {
+                    let (target, sub): (str, str) = l.link_to(s, x, y) ?? ("", "")
+                    return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Text { at: l.hit(text, x, y), link: move target, sub: move sub, scroll } })
+                }
+                if button != .Left { return .Pass }
+                let on = l.rows[row_of(l, y)]
+                if on.shot > 0 {
+                    let shot = l.shots[on.shot - 1]
+                    if shot.kind == .Sound { if s.tune_press(shot.path, ui.Rect.new(0.0, on.y, shot.w, shot.h), x, y) is .Some(m) { return .Send(.Media(m)) } }
+                }
+                let link = l.link_to(s, x, y)
+                let at = l.hit(text, x, y)
+                // Live Preview follows a link on click once it is rendered; source needs Cmd.
+                let row_line = line_ix(note, at)
+                let raw = t.mode == .Source || (t.mode == .Live && row_line >= live.0 && row_line <= live.1)
+                if link is .Some(to) && (e.mods.cmd || !raw || l.rows[row_of(l, y)].embed > 0 || l.rows[row_of(l, y)].inset > 0) {
+                    if e.mods.cmd && e.mods.opt { return .Send(.FollowSide { target: to.0.clone(), sub: to.1.clone() }) }
+                    return .Send(.Follow { target: to.0.clone(), sub: to.1.clone(), tab: e.mods.cmd })
+                }
+                let under = l.rows[row_of(l, y)]
+                if under.inset > 0 {
+                    let i: view Inset = l.insets[under.inset - 1]
+                    if i.spot_at(x, y - under.y) is .Some(place) {
+                        return .Send(match place {
+                            .Cell { row, col } => Msg.Inset(.Edit { key: i.key.clone(), row, col })
+                            .Head(col) => .Inset(.Sort { key: i.key.clone(), col })
+                            .Views => .Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Views(i.key.clone()) }
+                            .New => .Inset(.New(i.key.clone()))
+                            .Mark(row) => {
+                                let .Some(b) = s.insets.get_view(i.key) else { return .Take }
+                                .Open { path: s.index.files[b.sheet.rows[row].file].path.clone(), tab: e.mods.cmd }
+                            }
+                            .Nearer | .Further => {
+                                let (.Some(b), .Some(r)) = (s.insets.get_view(i.key), i.map) else { return .Take }
+                                let (low, high) = map_limits(b)
+                                .Inset(.Look { key: i.key.clone(), to: s.globe(b, r.w, r.h).zoomed(if place is .Nearer { 1.0 } else { -1.0 }, 0.0, 0.0, low, high) })
+                            }
+                        })
+                    }
+                    if i.map is .Some(r) {
+                        if r.contains(x, y - under.y) {
+                            let .Some(b) = s.insets.get_view(i.key) else { return .Take }
+                            return .Send(.Inset(.Hold(MapHold { key: i.key.clone(), x: e.x, y: e.y, at: s.globe(b, r.w, r.h) })))
+                        }
+                    }
+                }
+                if !raw && row_line < note.lines.len() && note.lines[row_line].kind is .Task(_) {
+                    let r = l.rows[row_of(l, y)]
+                    if x < r.left && x > r.left - INDENT_W { return .Send(.Edit { act: .Task { at: note.lines[row_line].start }, scroll }) }
+                }
+                let act: Act = if clicks == 2 { .Word { at } } else if clicks >= 3 { .Line { at } } else { .Place { at, extend: e.mods.shift } }
+                .Send(.Edit { act: move act, scroll })
+            }
+            // `Move` without a held button is only a hover; the caret marks a drag's start.
+            .Move => {
+                if s.map_hold is .Some(held) { return .Send(.Inset(.Look { key: held.key.clone(), to: held.at.moved(e.x - held.x, e.y - held.y) })) }
+                if s.dragging && front { return .Send(.Edit { act: .Place { at: l.hit(text, x, y), extend: true }, scroll }) }
+                if e.mods.cmd && l.link_to(s, x, y) is .Some(to) {
+                    if s.peek_for(to.0, to.1, t.path, e.x, e.y) is .Some(p) {
+                        let same = if s.peek is .Some(was) { was.path == p.path && was.sub == p.sub } else { false }
+                        return if same { .Pass } else { .Send(.Peek(.Some(p.clone()))) }
+                    }
+                }
+                // It stays while the pointer is on it or on the way there.
+                if s.peek is .Some(p) { if !peek_box(p, w, h).contains(e.x, e.y) && (e.x - p.x).abs() + (e.y - p.y).abs() > 40.0 { return .Send(.Peek(.None)) } }
+                .Pass
+            }
+            .Up { .. } | .Cancel => .Send(.DragEnd)
+            .Wheel { dy, .. } => {
+                if e.mods.ctrl {
+                    let under = l.rows[row_of(l, y)]
+                    if under.inset > 0 {
+                        let i: view Inset = l.insets[under.inset - 1]
+                        if i.map is .Some(r) {
+                            if r.contains(x, y - under.y) {
+                                let .Some(b) = s.insets.get_view(i.key) else { return .Take }
+                                let (low, high) = map_limits(b)
+                                let (dx, down) = (x - r.x - r.w / 2.0, y - under.y - r.y - r.h / 2.0)
+                                return .Send(.Inset(.Look { key: i.key.clone(), to: s.globe(b, r.w, r.h).zoomed(std.f32.log2(zoom_by(dy)).to_f64(), dx, down, low, high) }))
+                            }
+                        }
+                    }
+                    return if s.config.pinch { .Send(.Pinch(zoom_by(dy))) } else { .Take }
+                }
+                let to = std.num.clamp<f32>(scroll + dy, 0.0, most)
+                .Send(.Edit { act: .Scroll, scroll: to })
+            }
+            .Text { text: typed } => .Send(.Edit { act: .Insert(typed.clone()), scroll })
+            .Composing { text: part, .. } => .Send(.Edit { act: .Compose(part.clone()), scroll })
+            .Key { key, .. } => {
+                if !ideas.is_empty() && !naming && !e.mods.cmd {
+                    if key == .Up || key == .Down { return .Send(.Pick { down: key == .Down }) }
+                    if key == .Enter || key == .Tab { return .Send(.Suggest(s.pick)) }
+                    if key == .Escape { return .Send(.Hush) }
+                }
+                if (key == .Up || key == .Down) && !e.mods.cmd {
+                    let up = key == .Up
+                    let last = l.rows.len()
+                    let to = if up && caret_row == 0 { 0 } else if !up && caret_row + 1 >= last { text.len() } else {
+                        let r = l.rows[if up { caret_row - 1 } else { caret_row + 1 }]
+                        l.hit(text, caret_x, r.y + r.h / 2.0)
+                    }
+                    return .Send(.Edit { act: .Jump { at: to, extend: e.mods.shift }, scroll })
+                }
+                if key == .Up || key == .Down {
+                    return .Send(.Edit { act: .Go { to: if key == .Up { .DocStart } else { .DocEnd }, extend: e.mods.shift }, scroll })
+                }
+                if key == .PageDown || key == .PageUp {
+                    let to = scroll + (if key == .PageDown { h - 60.0 } else { 60.0 - h })
+                    return .Send(.Edit { act: .Scroll, scroll: std.num.clamp<f32>(to, 0.0, most) })
+                }
+                if key_act(key, e.mods) is .Some(act) { .Send(.Edit { act: act.clone(), scroll }) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+    if front { inset_field(s, mut v, look, l, px, drop - scroll, w, h) }
+    // The arrow that folds the properties away shows when the pointer is near, or when they are.
+    if head.fold is .Some(f) {
+        if f.y >= scroll && f.y + f.h <= scroll + h {
+            let quiet = v.style(ui.Style { opacity: if show.folded { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+            v.stack("fold", ui.Box { pad: ui.Insets { left: px - CARD_PAD + f.x, top: f.y - scroll, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("on", ui.Box { w: .Fixed(f.w), h: .Fixed(f.h), align: .Center }) { mut v =>
+                    v.on_click(.Prop(.Fold))
+                    v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(14.0), style: quiet }) { mut v => glyph(mut v, "i", if show.folded { "chevron-right" } else { "chevron-down" }, 14.0, look.faint) }
+                }
+                v.describe_click_label(if show.folded { "Show properties" } else { "Fold properties" })
+            }
+        }
+    }
+    // The arrows that fold a heading or list show when the pointer is near; those of a callout always do.
+    let page_h = h
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let y = r.y + r.rise + drop - scroll
+        if r.fold == 0 || y < 0.0 || y > page_h { continue }
+        let boxed = r.tone > 0
+        let tall = r.h - r.rise - r.sink
+        let left = if boxed { px + (if r.last > r.first { l.pieces[r.last - 1].x + l.pieces[r.last - 1].w } else { r.left + 60.0 }) + 4.0 } else { px + (if in_list(note.lines[r.line]) { std.num.max<f32>(r.left - INDENT_W, 0.0) } else { 0.0 }) - 22.0 }
+        let shy = v.style(ui.Style { opacity: if r.fold == 2 || boxed { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+        v.stack_ix(300_000 + r.line, ui.Box { pad: ui.Insets { left, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("fold_line", ui.Box { w: .Fixed(20.0), h: .Fixed(tall), align: .Center }) { mut v =>
+                v.on_click(.Fold(note.lines[r.line].start))
+                v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(14.0), style: shy }) { mut v => glyph(mut v, "i", if r.fold == 2 { "chevron-right" } else { "chevron-down" }, 14.0, look.faint) }
+            }
+            v.describe_click_label(if r.fold == 2 { "Unfold" } else { "Fold" })
+        }
+    }
+    if front && s.peek is .Some(p) { draw_peek(s, mut v, look, p, w, h) }
+    if head.field is .Some(f) {
+        // A row scrolled out of sight is written at the page's edge.
+        let top = std.num.clamp<f32>(f.y - scroll, 0.0, std.num.max<f32>(h - f.h, 0.0))
+        prop_field(s, mut v, look, f, px - CARD_PAD + f.x, top, 1.0, w, h)
+        if !ideas.is_empty() { suggest_box(s, mut v, look, ideas, px - CARD_PAD + f.x, if top + f.h + ideas.len().to_f32() * 27.0 + 16.0 > h { 0.0 } else { top + f.h + 4.0 }) }
+    }
+    // Drawn last: `on_input` belongs to the node closed just before it, which must be the page.
+    if !ideas.is_empty() && !naming && caret_row < l.rows.len() {
+        let r = l.rows[caret_row]
+        let tall = ideas.len().to_f32() * 27.0 + 12.0
+        let above = r.y + drop - scroll
+        let below = above + r.h + 4.0
+        let top = if below + tall > h { std.num.max<f32>(above - tall - 4.0, 0.0) } else { below }
+        suggest_box(s, mut v, look, ideas, std.num.min<f32>(px + caret_x, w - 340.0), top)
+    }
+    }
+}
+
+priv fn title_case(word: str) -> str {
+    if word.is_empty() { return "" }
+    "${std.text.ascii_upper_str(bloodmark.core.cut(word, 0, 1))}${bloodmark.core.cut(word, 1, word.len())}"
+}
+
+priv fn row_of(l: Laid, y: f32) -> u64 {
+    for i in 0..l.rows.len() { if y < l.rows[i].y + l.rows[i].h { return i } }
+    if l.rows.is_empty() { 0 } else { l.rows.len() - 1 }
+}
+
+priv fn line_ix(note: bloodmark.core.Note, at: u64) -> u64 {
+    let ix: u64 = 0
+    for i in 0..note.lines.len() { if note.lines[i].start <= at { ix = i } }
+    ix
+}

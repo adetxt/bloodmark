@@ -1,0 +1,670 @@
+/// The vault on disk. Nothing here overwrites a file that changed since it was read, and
+/// nothing deletes: removed notes move to `.trash`.
+namespace bloodmark.app
+
+/// One file seen by `look`. `text` is empty and `fresh` false when it hasn't changed.
+pub struct Seen {
+    pub path: str
+    pub modified: i64
+    pub text: str
+    pub fresh: bool
+    /// When the file was made, or zero if that isn't known.
+    pub created: i64 = 0
+}
+
+/// What the background reader is asked for.
+pub struct Ask {
+    pub vault: str
+    pub known: Map<str, i64>
+    pub epoch: u64
+    pub config: bool
+}
+
+/// What it saw. `epoch` echoes the question, so an answer older than a save is dropped.
+pub struct Sight {
+    pub epoch: u64
+    pub files: Vec<Seen>
+    pub folders: Vec<str>
+    /// A problem worth telling the user about, or empty.
+    pub trouble: str
+    /// The vault could not be read, so `files` says nothing.
+    pub failed: bool
+    pub config: Option<Config>
+}
+
+/// Settings read from Obsidian's own files. bloodmark never writes them.
+pub struct Config {
+    /// The vault uses the Minimal theme.
+    pub minimal: bool = false
+    /// The theme picked in Obsidian, or empty for its default, and those installed.
+    pub css: str = ""
+    pub themes: Vec<str> = []
+    /// Notes show their name above their text.
+    pub title: bool = true
+    /// Obsidian's "Properties in document": `visible`, `hidden` or `source`.
+    pub props: str = "visible"
+    /// Property names and the types Obsidian gives them.
+    pub types: Vec<(str, str)> = []
+    pub dark: bool = true
+    pub template_folder: str = "Templates"
+    pub daily_folder: str = ""
+    pub daily_format: str = "YYYY-MM-DD"
+    pub daily_template: str = ""
+    pub homepage: str = ""
+    /// `PLACES` as the vault itself has them, before what is set in bloodmark.
+    pub given: Vec<(str, str)> = []
+    /// Enabled Obsidian plugins: id and name.
+    pub theirs: Vec<(str, str)> = []
+    pub ours: Vec<Plugin> = []
+    pub graph: GraphOptions = GraphOptions {}
+    /// Keys from `hotkeys.json`.
+    pub keys: Vec<KeyChoice> = []
+    pub marks: Vec<Bookmark> = []
+    /// Obsidian's "Slash commands" is on.
+    pub slash: bool = false
+    /// A pinch changes the size of a note's text. Obsidian calls it "Quick font size adjustment".
+    pub pinch: bool = false
+}
+
+pub fn State.ask(s: State, config: bool) -> Ask {
+    let known: Map<str, i64> = Map.new()
+    for f in s.index.files { known.insert(f.path.clone(), f.modified) }
+    Ask { vault: s.vault.clone(), known: move known, epoch: s.epoch, config }
+}
+
+/// How many ticks may pass without a scan while changes are heard. Some are never told, such as
+/// another computer's on a network drive.
+const SWEEP: u64 = 60
+
+/// Whether to scan the vault now: every few ticks, or when something changed if that can be heard.
+pub fn State.scan_due(s: State) -> bool {
+    if s.reading || s.ticks < s.retry { return false }
+    !s.ready || !s.watched || s.stirred || s.ticks - s.retry >= SWEEP
+}
+
+priv fn walk(ask: Ask, mut out: Sight) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let todo: Vec<str> = [""]
+    while (try todo.pop()).ok() is .Some(dir) {
+        let full = "${ask.vault}/$dir"
+        // The vault itself has to be readable; one folder inside it that can't be is skipped.
+        let entries = if dir.is_empty() {
+            std.sys.Fs.list(full)?
+        } else {
+            std.sys.Fs.list(full) catch {
+                std.sys.IoError { path, .. } => {
+                    out.trouble = "Couldn't read $path"
+                    continue
+                }
+            }
+        }
+        for e in entries {
+            // Obsidian hides dot files too: `.obsidian`, `.trash`, `.git`.
+            if e.name.starts_with(".") { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind is .Dir { out.folders.push(path.clone()); todo.push(move path); continue }
+            if !(e.kind is .File) { continue }
+            let meta = std.sys.Fs.stat("${ask.vault}/$path") catch {
+                // Gone since its folder was listed, as a file being saved or synced can leave it.
+                std.sys.IoError { .. } => { out.trouble = "Couldn't read $path"; continue }
+            }
+            let at = meta.modified.ns
+            if ask.known.lookup(path) == .Some(at) {
+                out.files.push(Seen { path: move path, modified: at, text: "", fresh: false })
+                continue
+            }
+            let text = if bloodmark.core.is_text_path(path) {
+                std.sys.Fs.read_text("${ask.vault}/$path") catch {
+                    std.Malformed { .. } => {
+                        out.trouble = "$path is not UTF-8 text, so it was skipped"
+                        continue
+                    }
+                    std.sys.IoError { .. } => { out.trouble = "Couldn't read $path"; continue }
+                }
+            } else { "" }
+            out.files.push(Seen { path: move path, modified: at, text: move text, fresh: true })
+        }
+    }
+}
+
+/// Reads what changed in the vault. Touches no state, so it can run on another thread.
+pub fn look(ask: Ask) -> Sight needs { std.sys.Fs } {
+    let out = Sight { epoch: ask.epoch, files: [], folders: [], trouble: "", failed: false, config: .None }
+    walk(ask, mut out) catch {
+        std.sys.IoError { path, .. } => {
+            out.trouble = "Couldn't read $path"
+            out.failed = true
+        }
+    }
+    if ask.config && !out.failed { out.config = .Some(read_config(ask.vault)) }
+    out
+}
+
+/// Takes an answer from `look` into the index. Returns how many files changed.
+pub fn absorb(mut s: State, move seen: Sight) -> u64 {
+    let Sight { files, folders, trouble, failed, config, .. } = move seen
+    if !trouble.is_empty() { say(mut s, trouble) }
+    if failed { return 0 }
+    let found: Set<str> = Set.new()
+    let changed: u64 = 0
+    for f in move files {
+        if f.fresh {
+            s.arrived(f.path, move f.text, f.modified, f.created)
+            changed += 1
+        }
+        let _ = found.insert(move f.path)
+    }
+    let gone: u64 = 0
+    for f in s.index.files { if !found.contains(f.path) { gone += 1 } }
+    if gone > 0 {
+        let kept = bloodmark.core.Index.new()
+        for i in 0..s.index.files.len() {
+            let f = s.index.files[i]
+            if found.contains(f.path) { let _ = kept.put(f.path, s.index.texts[i].clone(), f.modified, f.created) }
+        }
+        kept.version = s.index.version
+        s.index = move kept
+        for t in mut s.tabs {
+            // A note with unsaved typing stays open, and its next save puts the file back.
+            if !t.path.is_empty() && !found.contains(t.path) && !t.dirty() {
+                t.path = ""
+                t.base = ""
+            }
+        }
+    }
+    if changed + gone > 0 {
+        s.index.link()
+        look_for(mut s)
+    }
+    if config is .Some(c) { s.config = c.clone(); apply_prefs(mut s) }
+    s.rev += 1
+    folders.sort()
+    if folders != s.folders {
+        s.folders = move folders
+        changed += 1
+    }
+    changed + gone
+}
+
+/// Reads the vault now, on this thread.
+pub fn scan(mut s: State) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen = Sight { epoch: s.epoch, files: [], folders: [], trouble: "", failed: false, config: .None }
+    walk(s.ask(false), mut seen)?
+    absorb(mut s, move seen)
+}
+
+fn json_file(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .Null, std.Malformed { .. } => return .Null }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+}
+
+fn member(doc: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(v) = doc.get_view(key) else { return fallback.clone() }
+    v.as_str() ?? fallback.clone()
+}
+
+pub fn read_config(vault: str) -> Config needs { std.sys.Fs } {
+    let home = "$vault/.obsidian"
+    let c = Config {}
+    c.dark = member(json_file("$home/appearance.json"), "theme", "obsidian") != "moonstone"
+    c.css = member(json_file("$home/appearance.json"), "cssTheme", "")
+    c.minimal = c.css == "Minimal"
+    if json_file("$home/appearance.json").get_view("baseFontSizeAction") is .Some(on) { if on is .Bool { value: true } { c.pinch = true } }
+    for e in std.sys.Fs.list("$home/themes") catch { std.sys.IoError { .. } => [] } { if !e.name.starts_with(".") { c.themes.push(e.name.clone()) } }
+    c.themes.sort()
+    let app = json_file("$home/app.json")
+    if app.get_view("showInlineTitle") is .Some(on) { if on is .Bool { value: false } { c.title = false } }
+    c.props = member(app, "propertiesInDocument", "visible")
+    c.template_folder = member(json_file("$home/templates.json"), "folder", "Templates")
+    read_marks(json_file("$home/bookmarks.json"), 0, mut c.marks)
+    if json_file("$home/core-plugins.json").get_view("slash-command") is .Some(on) { if on is .Bool { value: true } { c.slash = true } }
+    c.keys = read_hotkeys(json_file("$home/hotkeys.json"))
+    c.graph = GraphOptions.read(json_file("$home/graph.json"))
+    if json_file("$home/types.json").get_view("types") is .Some(all) {
+        if all is .Object { keys, values } { for i in 0..keys.len() { c.types.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    }
+    let daily = json_file("$home/daily-notes.json")
+    c.daily_folder = member(daily, "folder", "")
+    c.daily_format = member(daily, "format", "YYYY-MM-DD")
+    if c.daily_format.is_empty() { c.daily_format = "YYYY-MM-DD" }
+    c.daily_template = member(daily, "template", "")
+    if json_file("$home/community-plugins.json") is .List { items: ids } {
+        for i in 0..ids.len() {
+            let id = ids[i].as_str() ?? ""
+            if id.is_empty() { continue }
+            let name = member(json_file("$home/plugins/$id/manifest.json"), "name", id)
+            if id == "homepage" { c.homepage = homepage(json_file("$home/plugins/$id/data.json")) }
+            c.theirs.push((move id, move name))
+        }
+    }
+    for p in PLACES { c.given.push((p.0.clone(), c.place(p.0))) }
+    let mine = "$vault/.bloodmark/plugins"
+    let files = std.sys.Fs.list(mine) catch { std.sys.IoError { .. } => return c }
+    for e in files {
+        if !e.name.ends_with(".lua") { continue }
+        let name = bloodmark.core.cut(e.name, 0, e.name.len() - 4)
+        let source = std.sys.Fs.read_text("$mine/${e.name}") catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        c.ours.push(load_plugin(name, source))
+    }
+    c
+}
+
+/// Stands for Obsidian's own colours where a theme's name would be.
+/// Picks for `Prefs.css` that aren't the name of a theme. Empty is bloodmark's own.
+const DEFAULT_THEME: str = "/default"
+const VAULT_THEME: str = "/vault"
+
+/// Reads the stylesheet of the theme in use, the snippets switched on in Obsidian, and the accent
+/// colour picked there. They are only read.
+pub fn load_theme(mut s: State) needs { std.sys.Fs } {
+    s.charts_seen = ("", s.dark)
+    s.rev += 1
+    if s.blood() { s.looks = .None; return }
+    let home = "${s.vault}/.obsidian"
+    let name = if s.prefs.css == VAULT_THEME { s.config.css.clone() } else if s.prefs.css == DEFAULT_THEME { "" } else { s.prefs.css.clone() }
+    let set = json_file("$home/appearance.json")
+    let accent = member(set, "accentColor", "")
+    let sheets: Vec<str> = []
+    if !name.is_empty() && name != "Minimal" {
+        if read_sheet("$home/themes/$name/theme.css") is .Some(text) { sheets.push(move text) } else { say(mut s, "Couldn't read the theme $name") }
+    }
+    if set.get_view("enabledCssSnippets") is .Some(on) {
+        if on is .List { items } { for i in 0..items.len() { if items[i].as_str() is .Some(n) { if read_sheet("$home/snippets/$n.css") is .Some(text) { sheets.push(move text) } } } }
+    }
+    s.looks = if sheets.is_empty() && accent.is_empty() || name == "Minimal" { .None } else { .Some(read_looks(sheets, accent)) }
+}
+
+priv fn read_sheet(path: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None })
+}
+
+/// The note the Homepage plugin is set to open on startup, or empty.
+priv fn homepage(doc: std.json.Value) -> str {
+    let .Some(pages) = doc.get_view("homepages") else { return "" }
+    if pages is .Object { values, .. } {
+        for i in 0..values.len() {
+            let p: view std.json.Value = values[i]
+            let .Some(on) = p.get_view("openOnStartup") else { continue }
+            if on is .Bool { value: true } && member(p, "kind", "") == "File" { return member(p, "value", "") }
+        }
+    }
+    ""
+}
+
+priv fn refresh(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("${s.vault}/$path")?
+    s.arrived(path, move text, std.sys.Fs.stat("${s.vault}/$path")?.modified.ns)
+    s.index.link()
+}
+
+/// A path next to `path` that nothing uses yet.
+fn unused(vault: str, path: str, tag: str, folder: bool = false) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ext = if folder { "" } else { extension(path) }
+    let stem = bloodmark.core.cut(path, 0, path.len() - ext.len())
+    let n: u64 = 1
+    loop {
+        let to = if n == 1 { "$stem ($tag)$ext" } else { "$stem ($tag $n)$ext" }
+        if !std.sys.Fs.exists("$vault/$to")? { return to }
+        n += 1
+    }
+}
+
+/// The dot and what follows it in a file's name, or empty.
+priv fn extension(path: str) -> str {
+    let leaf = bloodmark.core.base_name(path)
+    let at: u64 = 0
+    for i in 1..std.num.max(leaf.len(), 1) { if leaf.byte(i) == '.' { at = i } }
+    if at == 0 { "" } else { bloodmark.core.cut(leaf, at, leaf.len()) }
+}
+
+/// Replaces a file's text in place. Swapping in a new file would be simpler, but the note
+/// would lose its creation date, which Obsidian sorts by.
+fn overwrite(full: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    let fd = std.sys.Fs.open(full, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, done, bytes[done..bytes.len()])? }
+    std.sys.Fs.truncate(fd, bytes.len())?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+/// Marks a note as unsaved again after a failed write, reopening it if its tab was closed.
+priv fn unsaved(mut s: State, path: str, text: str, base: str) {
+    for t in mut s.tabs {
+        if t.path == path {
+            t.base = base.clone()
+            t.idle = 0
+            return
+        }
+    }
+    let t = Tab.empty()
+    t.path = path.clone()
+    t.buf = bloodmark.core.Buffer.new(text.clone())
+    t.base = base.clone()
+    s.tabs.push(move t)
+}
+
+pub fn save(mut s: State, path: str, text: str, base: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    // Nothing here ever makes text for a picture or a PDF, so this would be a mistake.
+    if !bloodmark.core.is_text_path(path) { return }
+    s.epoch += 1
+    let _ = s.unsafe_paths.insert(path.clone())
+    errdefer unsaved(mut s, path, text, base)
+    let full = "${s.vault}/$path"
+    let earlier = kept(s, path)
+    // Until the file has been read, `base` is the best guess at what it holds.
+    let safe = keep(s, path, text, std.bytes.of_str(base))
+    let old = std.sys.Fs.exists(full)?
+    if old {
+        let disk = std.sys.Fs.read(full)?
+        let ours = disk == std.bytes.of_str(base) || disk == std.bytes.of_str(text)
+        // A save that failed partway leaves a mix of old and new, which is no one's edit.
+        if !ours && earlier is .Some(k) { ours = is_ours(disk, k) }
+        if !ours {
+            let now = disk.to_str()?
+            let copy = unused(s.vault, path, "bloodmark conflict")?
+            std.sys.Fs.write_atomic("${s.vault}/$copy", std.bytes.of_str(text))?
+            for t in mut s.tabs {
+                if t.path == path {
+                    t.buf = bloodmark.core.Buffer.new(now.clone())
+                    t.base = now.clone()
+                }
+            }
+            forget(mut s, path)
+            refresh(mut s, copy)?
+            refresh(mut s, path)?
+            say(mut s, "$path changed on disk. Your edits are in $copy")
+            return
+        }
+        if disk != std.bytes.of_str(text) { if (try disk.to_str()) is .Ok(was) { keep_version(mut s, path, was) } }
+        if safe && disk != std.bytes.of_str(base) { safe = keep(s, path, text, disk) }
+    }
+    std.sys.Fs.make_dir_all("${s.vault}/${bloodmark.core.folder_of(path)}")?
+    // With no safety copy, keeping the text whole matters more than the creation date.
+    if old && safe { overwrite(full, text)? } else { std.sys.Fs.write_atomic(full, std.bytes.of_str(text))? }
+    forget(mut s, path)
+    refresh(mut s, path)?
+}
+
+pub fn create(mut s: State, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists("${s.vault}/$path")? { save(mut s, path, text, "")? }
+    refresh(mut s, path)?
+    update(mut s, .Open { path: path.clone(), tab: true })
+    // A new note starts with its name, as in Obsidian.
+    let fresh = std.mem.take(mut s.name_next)
+    if fresh == path && s.config.title && s.tabs[s.active].path == path { update(mut s, .Prop(.Title { scroll: 0.0 })) }
+}
+
+/// Moves a file or a folder. Links that would stop leading to the same place are rewritten.
+pub fn rename(mut s: State, source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    s.epoch += 1
+    let (old_full, new_full) = ("${s.vault}/$source", "${s.vault}/$target")
+    // On a Mac, `plan.md` and `Plan.md` are the same file, and changing only the case is fine.
+    let recased = std.text.ascii_lower_str(source) == std.text.ascii_lower_str(target)
+    if !recased && std.sys.Fs.exists(new_full)? {
+        say(mut s, "$target already exists")
+        return
+    }
+    if target.starts_with("$source/") {
+        say(mut s, "A folder can't go inside itself")
+        return
+    }
+    let ties: Vec<Tie> = []
+    for e in s.index.edges {
+        let (a, b) = (s.index.files[e.source].path.clone(), s.index.files[e.target].path.clone())
+        if !bloodmark.core.inside(a, source) && !bloodmark.core.inside(b, source) { continue }
+        ties.push(Tie { source: moved(a, source, target), target: moved(b, source, target), renamed: b == source, line: e.line, start: e.start })
+    }
+    let born: Vec<(str, i64)> = []
+    for f in s.index.files { if bloodmark.core.inside(f.path, source) { born.push((moved(f.path, source, target), f.created)) } }
+
+    std.sys.Fs.make_dir_all("${s.vault}/${bloodmark.core.folder_of(target)}")?
+    std.sys.Fs.rename(old_full, new_full)?
+    let had: Vec<str> = [f.path.clone() for f in s.index.files if bloodmark.core.inside(f.path, source)]
+    for p in had { move_versions(s, p, moved(p, source, target)) catch { std.sys.IoError { .. } => say(mut s, "The earlier versions of ${bare_name(p)} couldn't follow it") } }
+    for t in mut s.tabs {
+        t.path = moved(t.path, source, target)
+        for i in 0..t.back.len() { t.back[i] = moved(t.back[i], source, target) }
+        for i in 0..t.forward.len() { t.forward[i] = moved(t.forward[i], source, target) }
+    }
+    if s.prop is .Some(p) { s.prop = .Some(PropEdit { path: moved(p.path, source, target), ..p.clone() }) }
+    let folded: Set<str> = Set.new()
+    for f in s.folded.items_view() { let _ = folded.insert(moved(f, source, target)) }
+    s.folded = move folded
+    let folds: Map<str, Folds> = Map.new()
+    s.folds.for_each { p, f => folds.insert(moved(p, source, target), Folds { text: f.text.clone(), at: f.at.clone() }) }
+    s.folds = move folds
+    for m in mut s.prefs.marks { m.to = moved(m.to, source, target) }
+    for m in mut s.config.marks { if m.kind == "file" || m.kind == "folder" { m.to = moved(m.to, source, target) } }
+    let open: Vec<str> = []
+    for d in s.open_folders.items_view() { if bloodmark.core.inside(d, source) { open.push(d.clone()) } }
+    for d in open {
+        let _ = s.open_folders.remove(d)
+        let _ = s.open_folders.insert(moved(d, source, target))
+    }
+    let _ = scan(mut s)?
+    for b in born { if s.index.find_path(b.0) is .Some(f) { s.index.files[f].created = b.1 } }
+
+    let new_name = bloodmark.core.base_name(source) != bloodmark.core.base_name(target)
+    let edits: Vec<(str, str, str)> = []
+    for f in 0..s.index.files.len() {
+        let path = s.index.files[f].path.clone()
+        let before = s.index.texts[f].clone()
+        let text = before.clone()
+        // Last link first, so the places of the ones before it stay right.
+        for i in 0..ties.len() {
+            let t = ties[ties.len() - 1 - i]
+            if t.source != path { continue }
+            let .Some(to) = s.index.find_path(t.target) else { continue }
+            for r in s.index.notes[f].refs {
+                if r.line != t.line || r.link.start != t.start { continue }
+                let still = s.index.resolve(r.link.target, path) == .Some(to)
+                if still && !(new_name && t.renamed) { continue }
+                let edge = bloodmark.core.Edge { source: f, target: to, line: r.line, start: r.link.start, end: r.link.end }
+                text = bloodmark.core.retarget(text, s.index.notes[f], [edge], s.index.link_text(to), s.index.files[to].note)
+            }
+        }
+        if text != before { edits.push((move path, move text, move before)) }
+    }
+    for f in 0..s.index.files.len() {
+        let path = s.index.files[f].path.clone()
+        if !bloodmark.core.is_canvas_path(path) { continue }
+        let before = s.index.texts[f].clone()
+        if bloodmark.core.repoint(before, source, target) is .Some(text) { edits.push((move path, text.clone(), move before)) }
+    }
+    let failed: u64 = 0
+    for e in edits {
+        // One file that won't save shouldn't leave the rest pointing at the old name.
+        save(mut s, e.0, e.1, e.2) catch {
+            std.sys.IoError { .. } => failed += 1
+            std.Malformed { .. } => failed += 1
+        }
+    }
+    let n = edits.len() - failed
+    if failed > 0 { say(mut s, "Couldn't update links in $failed ${if failed == 1 { "file" } else { "files" }}") }
+    else if n > 0 { say(mut s, "Updated links in $n ${if n == 1 { "file" } else { "files" }}") }
+}
+
+/// A link that touches what is being moved, by the paths its ends will have.
+priv struct Tie {
+    source: str
+    target: str
+    /// It leads to the very file being renamed.
+    renamed: bool
+    line: u64
+    start: u64
+}
+
+priv fn moved(path: str, source: str, target: str) -> str {
+    if !bloodmark.core.inside(path, source) { return path.clone() }
+    "$target${bloodmark.core.cut(path, source.len(), path.len())}"
+}
+
+pub fn new_folder(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.epoch += 1
+    if std.sys.Fs.exists("${s.vault}/$path")? {
+        say(mut s, "$path already exists")
+        return
+    }
+    std.sys.Fs.make_dir_all("${s.vault}/$path")?
+    let _ = scan(mut s)?
+    let _ = s.open_folders.insert(path.clone())
+    let above = bloodmark.core.folder_of(path)
+    while !above.is_empty() {
+        let _ = s.open_folders.insert(above.clone())
+        above = bloodmark.core.folder_of(above)
+    }
+}
+
+/// Copies a file beside itself as `Name 1`, as Obsidian does.
+pub fn duplicate(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.epoch += 1
+    let ext = extension(path)
+    let stem = bloodmark.core.cut(path, 0, path.len() - ext.len())
+    let n: u64 = 1
+    while std.sys.Fs.exists("${s.vault}/$stem $n$ext")? { n += 1 }
+    let _ = std.sys.Fs.copy_file("${s.vault}/$path", "${s.vault}/$stem $n$ext")?
+    let _ = scan(mut s)?
+    say(mut s, "Made $stem $n$ext")
+}
+
+pub fn trash(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    s.epoch += 1
+    for t in s.tabs {
+        // The save just before this failed, so the file on disk is missing the latest text.
+        if t.dirty() && bloodmark.core.inside(t.path, path) {
+            say(mut s, "${t.path} has changes that couldn't be saved, so nothing was deleted")
+            return
+        }
+    }
+    let folder = std.sys.Fs.stat("${s.vault}/$path")?.kind is .Dir
+    std.sys.Fs.make_dir_all("${s.vault}/.trash")?
+    let leaf = bloodmark.core.base_name(path)
+    let to = if std.sys.Fs.exists("${s.vault}/.trash/$leaf")? { unused(s.vault, ".trash/$leaf", "deleted", folder)? } else { ".trash/$leaf" }
+    std.sys.Fs.rename("${s.vault}/$path", "${s.vault}/$to")?
+    for i in 0..s.tabs.len() { if bloodmark.core.inside(s.tabs[i].path, path) { s.tabs[i] = Tab.empty() } }
+    let _ = scan(mut s)?
+    say(mut s, "Moved $leaf to .trash")
+}
+
+/// Fills `{{title}}`, `{{date}}`, `{{time}}` and their `:FORMAT` forms.
+pub fn fill_template(text: str, title: str, d: std.time.DateTime) -> str {
+    let out = ""
+    let at: u64 = 0
+    while bloodmark.core.find_at(text, "{{", at) is .Some(open) {
+        let .Some(close) = bloodmark.core.find_at(text, "}}", open) else { break }
+        let body = bloodmark.core.cut(text, open + 2, close).trim()
+        out.push(bloodmark.core.cut(text, at, open))
+        if body == "title" {
+            out.push(title)
+        } else if body == "date" {
+            out.push(bloodmark.core.format_date(d, "YYYY-MM-DD"))
+        } else if body == "time" {
+            out.push(bloodmark.core.format_date(d, "HH:mm"))
+        } else if body.starts_with("date:") || body.starts_with("time:") {
+            out.push(bloodmark.core.format_date(d, bloodmark.core.cut(body, 5, body.len())))
+        } else {
+            out.push(bloodmark.core.cut(text, open, close + 2))
+        }
+        at = close + 2
+    }
+    out.push(bloodmark.core.cut(text, at, text.len()))
+    out
+}
+
+priv fn local_now() -> std.time.DateTime needs { std.sys.Clock } fails { std.sys.IoError } {
+    std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })?
+}
+
+/// The wall clock in milliseconds since 1970, and how far it is ahead of UTC.
+pub fn clock() -> (i64, i64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    let here = std.time.local(now)?
+    let t = here.time
+    let ms = std.time.days_from_civil(here.date) * bloodmark.core.DAY_MS + (t.hour.to_i64() * 3600 + t.minute.to_i64() * 60 + t.second.to_i64()) * 1000
+    // Zones differ from UTC by whole minutes.
+    (ms, (ms - now.ns / 1_000_000 + 30_000) / 60_000 * 60_000)
+}
+
+/// Makes a note named after the minute, beside the open one.
+pub fn unique_note(mut s: State) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let (now, _) = clock()?
+    let path = fresh_path(s, bloodmark.core.folder_of(s.tabs[s.active].path), bloodmark.core.format_date(bloodmark.core.civil(now), "YYYYMMDDHHmm"))
+    create(mut s, path, "")?
+}
+
+/// The vault path of the daily note for `d`.
+pub fn daily_path(c: Config, d: std.time.DateTime) -> str {
+    let name = bloodmark.core.format_date(d, c.daily_format)
+    if c.daily_folder.is_empty() { "$name.md" } else { "${c.daily_folder}/$name.md" }
+}
+
+/// Opens the daily note for `day`, or for today, making it from the template if it is new.
+pub fn daily(mut s: State, day: Option<i64>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let now = local_now()?
+    if day is .Some(n) { now = std.time.DateTime { date: std.time.civil_from_days(n), time: now.time } }
+    let path = daily_path(s.config, now)
+    let text = ""
+    let from = s.config.daily_template.clone()
+    if !from.is_empty() {
+        if s.index.find_path("${bloodmark.core.strip_md(from)}.md") is .Some(t) {
+            text = fill_template(s.index.texts[t], bloodmark.core.strip_md(bloodmark.core.base_name(path)), now)
+        }
+    }
+    create(mut s, path, text)?
+}
+
+pub fn insert_template(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("${s.vault}/$path")?
+    let now = local_now()?
+    let made = fill_template(text, s.title(s.active), now)
+    let y = s.tabs[s.active].scroll
+    update(mut s, .Edit { act: .Insert(move made), scroll: y })
+}
+
+/// Test and screenshot steps: `open:PATH`, `mode:reading`, `pane:outline`, `show:palette`,
+/// `query:TEXT`, `search:TEXT`, `line:N`, `graph`, `light`.
+pub fn script(mut s: State, step: str) {
+    let at = bloodmark.core.find_at(step, ":", 0) ?? step.len()
+    let rest = if at < step.len() { bloodmark.core.cut(step, at + 1, step.len()) } else { "" }
+    match bloodmark.core.cut(step, 0, at) {
+        "open" => update(mut s, .Open { path: move rest, tab: true })
+        "mode" => { let t = s.active; s.tabs[t].mode = match rest { "reading" => .Reading, "source" => .Source, _ => .Live } }
+        "pane" => update(mut s, .ShowRight(match rest { "outline" => .Outline, "properties" => .Properties, "calendar" => .Calendar, "local" => .Local, _ => .Backlinks }))
+        "show" => update(mut s, .Show(match rest { "palette" => .Palette, "plugins" => .Plugins, "everything" => .Spotlight, _ => .Switcher }))
+        "query" => update(mut s, .Query(move rest))
+        "search" => { update(mut s, .ShowLeft(.Search)); update(mut s, .Search(move rest)) }
+        "line" => { let p = s.tabs[s.active].path.clone(); update(mut s, .GoLine { path: move p, line: std.num.parse_u64(rest) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }) }
+        "graph" => update(mut s, .Graph)
+        "panel" => update(mut s, .In { local: s.right_pane == .Local, what: .Panel })
+        "zoom" => { update(mut s, .In { local: false, what: .Wheel { x: 0.0, y: 0.0, k: std.num.parse_u64(rest).to_f32() catch { std.Malformed { .. } => 1.0, std.Overflow { .. } => 1.0 } } }) }
+        "hover" => { for i in 0..s.graph.names.len() { if s.graph.names[i] == rest { s.graph.hover = i } } }
+        "save" => update(mut s, .SaveNow)
+        "run" => run_command(mut s, rest)
+        "type" => update(mut s, .Edit { act: .Insert(move rest), scroll: 0.0 })
+        "film" => update(mut s, .In { local: false, what: .Film })
+        "depth" => { s.local.options.depth = std.num.parse_u64(rest) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }; s.local_seen = 0 }
+        "light" => s.dark = false
+        // The ink between dark and light, in thousandths of its way.
+        "pour" => { let at: u64 = std.num.parse_u64(rest) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }; hold_pour(mut s, at.to_f32() / 1000.0) }
+        "web" => s.prefs.web = true
+        // Prints the open note on A4 to a file, without asking.
+        "print" => { let path = s.tabs[s.active].path.clone(); s.jobs.push(.Print { path: move path, paper: "A4", to: move rest }) }
+        "find" => { update(mut s, .Find(.Open { swap: rest == "replace" })) }
+        "seek" => update(mut s, .Find(.Query(move rest)))
+        "menu" => update(mut s, .Menu { x: 150.0, y: 120.0, of: if rest.is_empty() || s.is_folder(rest) { .Folder(move rest) } else { .File(move rest) } })
+        // The middle of a canvas and its zoom in thousandths.
+        "cam" => {
+            let n: Vec<f32> = []
+            for part in rest.split(",") { n.push(std.num.parse_i64(part).to_f32() catch { std.Malformed { .. } => 0.0, std.Overflow { .. } => 0.0 }) }
+            if n.len() == 3 { let path = s.tabs[s.active].path.clone(); s.cams.insert(move path, Cam { x: n[0], y: n[1], k: n[2] / 1000.0 }); s.desk = Desk.empty() }
+        }
+        // Kept by path, as the base itself may not be open yet.
+        "view" => { let path = s.tabs[s.active].path.clone(); s.views.insert(move path, std.num.parse_u64(rest) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }); s.sheet = Board.empty() }
+        "scroll" => { let t = s.active; s.tabs[t].follow = false; s.tabs[t].scroll = std.num.parse_f64(rest).to_f32() catch { std.Malformed { .. } => 0.0 } }
+        _ => {}
+    }
+}

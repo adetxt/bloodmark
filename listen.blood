@@ -1,0 +1,71 @@
+/// The background reader. It reads the vault when the window asks, and in between it hears from the
+/// system (FSEvents on a Mac) whether something in the vault changed, so the window needn't keep asking.
+namespace bloodmark
+
+/// What the reader has heard, for the window to pick up.
+struct News {
+    /// Changes in the vault are being heard.
+    on: std.sync.Atomic<bool>
+    /// Something changed since the window last looked here.
+    stirred: std.sync.Atomic<bool>
+}
+
+fn News.new() -> News { News { on: std.sync.Atomic.new(false), stirred: std.sync.Atomic.new(false) } }
+
+/// How long the reader waits for a question before it listens again.
+priv const PAUSE_NS: u64 = 1_000_000_000
+
+/// When a file was made, in nanoseconds since 1970, or zero if the disk doesn't say.
+priv fn birth(path: str) -> i64 needs { std.os.Libc } {
+    let st = std.os.lstat(path) catch { std.os.Errno { .. } => return 0 }
+    match std.sys.stat_birth(st) { .Some(t) => t.sec * 1_000_000_000 + t.nsec, .None => 0 }
+}
+
+priv fn answer(ask: bloodmark.app.Ask, sights: std.sync.Channel<bloodmark.app.Sight>) needs { std.sys.Fs, std.os.Libc } {
+    let seen = bloodmark.app.look(ask)
+    for f in mut seen.files { if f.fresh { f.created = birth("${ask.vault}/${f.path}") } }
+    let _ = sights.send(move seen)
+}
+
+/// What to listen for. The scan skips names that start with a dot, and so does this: Obsidian
+/// writes in `.obsidian` all the time.
+fn hearing() -> watch.Config { watch.Config { ignore: [".*"], coalesce_ms: 0, gitignore: false } }
+
+/// Passes on whether anything in `vault` changed since the last call. Doesn't wait.
+fn listen(mut ears: watch.Watch, vault: str, news: News) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    // Nothing is attached at first, and again after the vault's own folder was moved or removed.
+    if ears.count() == 0 {
+        if ears.attach(vault) is .None { news.on.store(false, .Release); return }
+        // What happened before this wasn't heard.
+        news.stirred.store(true, .Release)
+    }
+    let events: Vec<watch.Event> = []
+    let lost: Vec<watch.Overflow> = []
+    let heard = ears.next_batch(mut events, 0) catch { std.sys.IoError { .. } => { news.on.store(false, .Release); return } }
+    if heard + ears.take_overflow(mut lost) > 0 { news.stirred.store(true, .Release) }
+    news.on.store(ears.count() > 0, .Release)
+}
+
+/// Answers every question on `asks` until it closes. Runs beside the window, because a vault
+/// in iCloud or Google Drive can take a minute to answer.
+fn keep_reading(vault: str, asks: std.sync.Channel<bloodmark.app.Ask>, sights: std.sync.Channel<bloodmark.app.Sight>, news: News)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let ears = watch.Watch.open(hearing()) catch {
+        std.sys.IoError { .. } => {
+            // `news.on` stays false, so the window asks every few seconds instead.
+            loop {
+                let ask = asks.recv() catch { std.sync.ChannelClosed { .. } => return }
+                answer(ask, sights)
+            }
+        }
+    }
+    defer watch.Watch.close(move ears)
+    loop {
+        listen(mut ears, vault, news)
+        match asks.recv_timeout(PAUSE_NS) {
+            .Ok(ask) => answer(ask, sights)
+            .Err(.Timeout) => {}
+            .Err(.Closed) => return
+        }
+    }
+}

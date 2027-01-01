@@ -1,0 +1,144 @@
+/// Find, menus, dragging and diagrams, through the real interface.
+namespace bloodmark.app
+
+priv fn list() -> ui.Id { ui.key("window").child("root").child("side").child("filebox").child("files") }
+
+/// The middle of row `at` in the file list.
+priv fn Rig.row(r: Rig, at: u64) -> (f32, f32) {
+    let f = r.w.rect_of(list()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    (f.x + 80.0, f.y + 4.0 + ROW_STEP * at.to_f32() + 13.0)
+}
+
+test "file rows still open and toggle once now that they can be dragged" {
+    let r = rig("hi")
+    let (x, y) = r.row(0)
+    r.click(x, y)
+    assert r.s.open_folders.contains("Works")
+    let b = r.row(1)
+    r.click(b.0, b.1)
+    assert r.s.tabs[0].path == "Works/B.md"
+    r.click(x, y)
+    assert !r.s.open_folders.contains("Works")
+}
+
+test "dragging a note onto a folder moves it, and off the list does nothing" {
+    let r = rig("hi")
+    let (x, y) = r.row(1)
+    let to = r.row(0)
+    r.send(.Down { x, y })
+    r.send(.Move { x, y: y - 8.0 })
+    r.send(.Move { x: to.0, y: to.1 })
+    assert r.s.drag is .Some(_)
+    r.send(.Up { x: to.0, y: to.1 })
+    assert r.s.drag is .None
+    assert r.s.jobs.contains(Job.Rename { source: "A.md", target: "Works/A.md" })
+    r.s.jobs = []
+    r.send(.Down { x, y })
+    r.send(.Move { x: 700.0, y: 400.0 })
+    r.send(.Up { x: 700.0, y: 400.0 })
+    assert r.s.jobs.is_empty() && r.s.drag is .None
+}
+
+test "a menu runs the line you click, and arrows skip dividers" {
+    let r = rig("hi")
+    update(mut r.s, .Menu { x: 300.0, y: 200.0, of: .File("A.md") })
+    r.show()
+    let card = r.w.rect_of(menu_id()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert card.x == 300.0 && card.y == 200.0
+    // Open in new tab and to the right, a divider, then Rename.
+    r.click(card.x + 60.0, card.y + 6.0 + 52.0 + 9.0 + 13.0)
+    assert r.s.menu is .None && r.s.modal == .Rename && r.s.subject == "A.md" && r.s.query == "A"
+    r.s.modal = .None
+    update(mut r.s, .Menu { x: 5000.0, y: 5000.0, of: .File("A.md") })
+    for _k in 0..3 { update(mut r.s, .MenuMove { down: true }) }
+    assert (r.s.menu_items(.File("A.md")))[3].label == "Rename…"
+    match r.s.menu { .Some(m) => { assert m.pick == .Some(3) }, .None => { assert false } }
+    r.show()
+    let near = r.w.rect_of(menu_id()) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert near.x + near.w <= 1280.0 && near.y + near.h <= 820.0
+    r.click(20.0, 500.0)
+    assert r.s.menu is .None
+}
+
+test "the note menu keeps a selection it is opened on" {
+    let r = rig("one two three")
+    r.s.tabs[0].buf.place(4, false)
+    r.s.tabs[0].buf.place(7, true)
+    update(mut r.s, .Menu { x: 1.0, y: 1.0, of: .Text { at: 5, link: "", sub: "", scroll: 0.0 } })
+    assert r.s.tabs[0].buf.selected() == "two"
+    update(mut r.s, .Menu { x: 1.0, y: 1.0, of: .Text { at: 0, link: "B", sub: "", scroll: 0.0 } })
+    assert r.s.tabs[0].buf.selected().is_empty()
+    assert r.s.menu_items(.Text { at: 0, link: "B", sub: "", scroll: 0.0 })[0].label == "Open link"
+}
+
+test "find moves through matches and replaces them" {
+    let r = rig("cat dog cat bird Cat")
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    r.key(.Char { ch: 'f' }, ui.Mods { cmd: true })
+    assert r.s.find.on && r.w.focused() == find_id(r.s)
+    r.send(.Commit { text: "cat" })
+    assert r.s.find.query == "cat" && r.s.tabs[0].buf.range() == (0, 3)
+    r.key(.Enter, ui.Mods {})
+    assert r.s.tabs[0].buf.range() == (8, 11)
+    r.key(.Enter, ui.Mods { shift: true })
+    r.key(.Enter, ui.Mods { shift: true })
+    assert r.s.tabs[0].buf.range() == (17, 20)
+    update(mut r.s, .Find(.With("fox")))
+    update(mut r.s, .Find(.Swap))
+    assert r.text() == "cat dog cat bird fox" && r.s.tabs[0].buf.range() == (0, 3)
+    update(mut r.s, .Find(.SwapAll))
+    assert r.text() == "fox dog fox bird fox"
+    r.key(.Escape, ui.Mods {})
+    assert !r.s.find.on && r.w.focused() == note_id(r.s)
+    assert r.page().h == p.h
+}
+
+test "reading view can find but not replace" {
+    let r = rig("cat cat")
+    r.s.tabs[0].mode = .Reading
+    update(mut r.s, .Find(.Open { swap: true }))
+    update(mut r.s, .Find(.Query("cat")))
+    update(mut r.s, .Find(.Swap))
+    update(mut r.s, .Find(.SwapAll))
+    assert r.text() == "cat cat" && find_height(r.s) == FIND_H
+}
+
+test "a flowchart is drawn as a picture until the caret is in it" {
+    let r = rig("before\n\n```mermaid\nflowchart LR\n  A[Start] --> B{Choice}\n  B -->|yes| C[Done]\n```\n\nafter")
+    r.s.sync_charts()
+    assert r.s.charts.len() == 1
+    let src = "flowchart LR\n  A[Start] --> B{Choice}\n  B -->|yes| C[Done]"
+    match r.s.charts.get_view(chart_key(true, src)) {
+        .Some(c) => {
+            assert c.trouble == "" && c.scene.nodes.len() == 3 && c.scene.width > 100.0
+        }
+        .None => { assert false }
+    }
+    r.show()
+    let p = r.page()
+    // Clicking the picture opens its source, as in Obsidian.
+    r.click(p.x + p.w / 2.0, p.y + LINE_1 - 12.0 + 48.0 + 20.0)
+    let at = r.s.tabs[0].buf.caret
+    assert at >= 8 && at <= r.text().len() - 7
+}
+
+test "a broken diagram says why" {
+    let c = make_chart("flowchart LR\n A[", true)
+    assert !c.trouble.is_empty()
+    assert make_chart("nonsense", true).trouble.contains("nonsense")
+}
+
+test "every word of a long note is measured once, in each font" {
+    let text = "# Title word0\n\n| a | b |\n|---|---|\n| cell | `code` |\n\n"
+    for i in 0..3000 { text.push("word$i ") }
+    let r = rig(text)
+    let words = r.s.unmeasured()
+    assert words.len() > 3000
+    for w in words { r.s.learn(w.0, w.1, w.0.len().to_f32() * 5.0) }
+    assert r.s.unmeasured().is_empty()
+    // Moving the caret shows other syntax, so only that can be new.
+    r.s.tabs[0].buf.place(text.len(), false)
+    assert r.s.unmeasured().len() < 40
+    assert r.s.width_of("word2999 ", ui.Font.sized(BODY_PT, FACE_TEXT)) == .Some(45.0)
+}

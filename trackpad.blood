@@ -1,0 +1,79 @@
+/// Pinches on the trackpad. The window toolkit has no message for them, so macOS's own pinch
+/// recognizer is put on the window and asked after every turn how far the fingers have moved.
+namespace bloodmark
+
+@derive(Copy)
+@repr(transparent) struct MacObject { priv raw: u64 }
+@derive(Copy)
+@repr(transparent) struct MacClass { priv raw: u64 }
+@derive(Copy)
+@repr(C) struct MacPoint { x: f64, y: f64 }
+
+extern service AppKit {
+    @objc_class("NSApplication")
+    fn app_class() -> MacClass
+    @objc_class("NSMagnificationGestureRecognizer")
+    fn pinch_class() -> MacClass
+    @objc("sharedApplication")
+    fn shared(c: MacClass) -> Option<MacObject>
+    @objc("mainWindow")
+    fn main_window(app: MacObject) -> Option<MacObject>
+    @objc("windows")
+    fn windows(app: MacObject) -> Option<MacObject>
+    @objc("firstObject")
+    fn first(list: MacObject) -> Option<MacObject>
+    @objc("lastObject")
+    fn last(list: MacObject) -> Option<MacObject>
+    @objc("contentView")
+    fn content(window: MacObject) -> Option<MacObject>
+    @objc("subviews")
+    fn subviews(view_: MacObject) -> Option<MacObject>
+    @objc("new")
+    fn make(c: MacClass) -> Option<MacObject>
+    @objc("addGestureRecognizer:")
+    fn add(view_: MacObject, pinch: MacObject)
+    @objc("magnification")
+    fn magnification(pinch: MacObject) -> f64
+    @objc("setMagnification:")
+    fn set_magnification(pinch: MacObject, to: f64)
+    @objc("locationInView:")
+    fn location(pinch: MacObject, view_: MacObject) -> MacPoint
+    @objc_class("NSWorkspace")
+    fn workspace_class() -> MacClass
+    @objc("sharedWorkspace")
+    fn workspace(c: MacClass) -> Option<MacObject>
+    @objc("accessibilityDisplayShouldReduceMotion")
+    fn reduces_motion(workspace: MacObject) -> bool
+}
+
+/// Whether "Reduce motion" is on in System Settings.
+fn less_motion() -> bool needs { AppKit } {
+    let .Some(all) = AppKit.workspace(AppKit.workspace_class()) else { return false }
+    AppKit.reduces_motion(all)
+}
+
+/// The recognizer on the window, and the view the app is drawn in. Both last as long as the window.
+@derive(Copy)
+struct Trackpad { pinch: MacObject, page: MacObject }
+
+/// Starts watching the window for pinches, once it is open.
+fn Trackpad.watch() -> Option<Trackpad> needs { AppKit } {
+    let app = AppKit.shared(AppKit.app_class())?
+    let window = AppKit.main_window(app) ?? AppKit.first(AppKit.windows(app)?)?
+    let content = AppKit.content(window)?
+    // The page is the topmost view, over the backgrounds.
+    let page = AppKit.last(AppKit.subviews(content)?)?
+    let pinch = AppKit.make(AppKit.pinch_class())?
+    AppKit.add(page, pinch)
+    .Some(Trackpad { pinch, page })
+}
+
+/// How much the fingers have moved apart since the last time, as a factor, and where they are in
+/// points of the window. `None` when they haven't.
+fn Trackpad.moved(t: Trackpad) -> Option<(f32, f32, f32)> needs { AppKit } {
+    let by = AppKit.magnification(t.pinch)
+    if by == 0.0 { return .None }
+    AppKit.set_magnification(t.pinch, 0.0)
+    let at = AppKit.location(t.pinch, t.page)
+    .Some((1.0 + by.to_f32(), at.x.to_f32(), at.y.to_f32()))
+}

@@ -1,0 +1,25 @@
+namespace bloodmark.core
+
+test "numbers in a PDF never have an exponent" {
+    assert pdf_num(0.0) == "0"
+    assert pdf_num(1.5) == "1.5"
+    assert pdf_num(0.0 - 0.25) == "-0.25"
+    assert pdf_num(0.0004) == "0"
+    assert pdf_num(12.007) == "12.007"
+    assert pdf_num(5000000.0) == "1000000"
+}
+
+test "text for a PDF" {
+    assert hex16("Aé") == "004100E9"
+    assert hex16("😀") == "D83DDE00"
+    assert pdf_text("a(b)\\") == "(a\\(b\\)\\\\)"
+}
+
+test "the size of a JPEG" {
+    let b: Vec<u8> = [255, 216, 255, 224, 0, 4, 1, 2, 255, 192, 0, 17, 8, 1, 44, 2, 88, 3, 0, 0, 0]
+    assert jpeg_size(b) == .Some((600, 300))
+    // Four colours, as printers use, are turned into three first.
+    b[17] = 4
+    assert jpeg_size(b) is .None
+    assert jpeg_size([1, 2, 3]) is .None
+}

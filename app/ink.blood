@@ -1,0 +1,64 @@
+/// Marks made as if with a rubber stamp and a worn pen.
+namespace bloodmark.app
+
+/// A number from 0 to 1 that looks picked at random, always the same for the same `n`.
+fn jitter(n: u64) -> f32 {
+    let x = (n % 100_003) * 7_919 + 104_729
+    ((x * x / 97) % 1_000).to_f32() / 1_000.0
+}
+
+/// How far the edge of a mark strays at strip `n`, from -1 to 1. Most of it is straight, with a
+/// nick or a bump a few strips long here and there.
+priv fn stray(n: u64) -> f32 {
+    let at = jitter(n / 3)
+    if at > 0.8 { 1.0 } else if at < 0.16 { -1.0 } else { 0.0 }
+}
+
+/// A solid mark with worn edges, for black letters to stand on. The same size always wears alike,
+/// so it holds still. One that can be seen through is a plain box, as its strips overlap.
+fn stamp(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, k: f32 = 1.0) {
+    if ink.a < 0.99 || w < 6.0 { paint_box(mut v, x, y, w, h, ink, 2.0); return }
+    // Small and flat marks wear less.
+    let rough = std.num.min<f32>(1.0 * k, h * 0.3)
+    let step = std.num.max<f32>(3.0 * k, w / 90.0)
+    let seed = (w * 3.0 + h).to_u64()
+    let n = std.f32.ceil(w / step).to_u64()
+    paint_box(mut v, x + 0.5, y + rough, w - 1.0, std.num.max<f32>(h - rough * 2.0, 1.0), ink, 0.0)
+    for i in 0..n {
+        let from = i.to_f32() * step
+        let end = i == 0 || i + 1 == n
+        let up = stray(seed + i) * rough + (if end { rough * 0.5 } else { 0.0 })
+        let down = stray(seed + i + 1_000) * rough - (if end { rough * 0.5 } else { 0.0 })
+        paint_box(mut v, x + from, y + up, std.num.min<f32>(step + 0.6, w - from), std.num.max<f32>(h + down - up, 1.0), ink, 0.0)
+    }
+}
+
+/// The line under a word that can be picked: thin, or inked over where it's the one picked.
+fn underline(mut v: ui.View<Msg>, look: Look, x: f32, y: f32, w: f32, on: bool) {
+    if on { stamp(mut v, x, y - 1.0, w, 3.0, look.fill) } else { paint_box(mut v, x, y, w, 1.0, look.line, 0.0) }
+}
+
+/// Words with a stamp behind them, in a row.
+fn stamped(mut v: ui.View<Msg>, look: Look, key: str, words: str, pt: f32) {
+    let wide = v.measure_text(words, ui.Font.sized(pt, FACE_STRONG)) + pt
+    let tall = std.f32.round(pt * 1.45)
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(tall), align: .Center, justify: .Center }) { mut v =>
+        stamp(mut v, 0.0, 0.0, wide, tall, look.fill)
+        label(mut v, "t", words, pt, FACE_STRONG, look.on_fill)
+    }
+}
+
+/// `text` in capitals. Only plain letters have them here, so a name with others stays as it is.
+fn caps(text: str) -> str {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return text.clone() } }
+    std.text.ascii_upper_str(text)
+}
+
+/// A name of bloodmark's own as it stands in running text: `New note` is `new note`. Proper names
+/// and abbreviations stay as they are.
+fn soft(text: str) -> str {
+    if text.len() < 2 || text.starts_with("Obsidian") || text.starts_with("Blood") { return text.clone() }
+    let next = text.byte(1)
+    if (next < 97 || next > 122) && next != 32 { return text.clone() }
+    "${std.text.ascii_lower_str(bloodmark.core.cut(text, 0, 1))}${bloodmark.core.cut(text, 1, text.len())}"
+}

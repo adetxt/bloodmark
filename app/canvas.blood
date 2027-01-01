@@ -1,0 +1,858 @@
+/// An open canvas and what the pointer and keys do to it. Every finished change goes into the
+/// tab's text, so saving, undo and conflict copies work exactly as they do for a note.
+namespace bloodmark.app
+
+pub const CARD_PAD: f32 = 16.0
+/// Half the distance between dots.
+const SNAP: f32 = 10.0
+
+/// The canvas point in the middle of the view, and the zoom. A zoom of zero shows everything.
+@derive(Copy, Eq, Show)
+pub struct Cam {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub k: f32 = 0.0
+}
+
+/// What is under the pointer. `Size` pulls the edges that `dx` and `dy` name.
+@derive(Copy, Eq, Show)
+pub enum Grip {
+    Nothing
+    Card(u64)
+    Arrow(u64)
+    Size { card: u64, dx: f32, dy: f32 }
+    Dot { card: u64, side: bloodmark.core.Side }
+}
+
+pub enum Hold {
+    None
+    Pan { x: f32, y: f32 }
+    Cards { x: f32, y: f32, start: Vec<(u64, f32, f32)> }
+    Size { card: u64, dx: f32, dy: f32, x: f32, y: f32, from: ui.Rect }
+    Wire { card: u64, side: bloodmark.core.Side, x: f32, y: f32 }
+    Box { x: f32, y: f32, to_x: f32, to_y: f32 }
+}
+
+/// Points are in the canvas's own units.
+@derive(Eq, Show)
+pub enum DeskMsg {
+    Down { x: f32, y: f32, pan: bool, shift: bool, clicks: u32, brow: f32 = 0.0 }
+    Move { x: f32, y: f32 }
+    Up { x: f32, y: f32 }
+    Pan { dx: f32, dy: f32 }
+    Zoom { x: f32, y: f32, by: f32 }
+    Fit
+    /// Back to full size.
+    Actual
+    Snap
+    Lock
+    Space(bool)
+    /// Scrolls the text inside a card.
+    Roll { id: str, to: f32 }
+    /// The caret in the card being written.
+    Point { at: u64, extend: bool, clicks: u32 }
+    Act(Act)
+    Write { brow: f32 }
+    Leave
+    Erase
+    All
+    Undo
+    Redo
+    Nudge { dx: f32, dy: f32 }
+    Color(str)
+    AddCard
+    AddFile
+    AddMedia
+    AddGroup
+    /// A toolbar button: a card, a note or media in the middle of the view.
+    Tool(u64)
+    /// A press on part of a property of the note on card `card`.
+    Prop { card: str, row: u64, part: PropPart }
+    PropDo { card: str, key: str, what: CardProp }
+}
+
+/// A card's words, parsed once: its own text, or that of the note it shows.
+pub struct Body {
+    pub text: str
+    pub note: bloodmark.core.Note
+    pub path: str
+    /// The file is a picture, or isn't there at all.
+    pub picture: bool
+    /// The page of a PDF, from zero.
+    pub page: u64
+    pub missing: bool
+    /// What a whole note shows above its text: its name and its properties.
+    pub title: str
+    pub rows: Vec<PropRow>
+}
+
+/// Whether the card holds a sound that is there.
+fn Body.sounds(b: Body) -> bool { !b.missing && media_kind(b.path) is .Some(.Sound) }
+
+/// Where the controls of a sound stand on its card.
+fn card_tune(n: bloodmark.core.Card) -> ui.Rect { tune_box(10.0, std.num.max<f32>((n.h - 48.0) / 2.0, 0.0), std.num.max<f32>(n.w - 20.0, 40.0)) }
+
+/// One property on a card. `kind` is Obsidian's name for its type.
+pub struct PropRow {
+    pub key: str
+    pub kind: str
+    pub values: Vec<str>
+}
+
+pub const PROP_H: f32 = 33.5
+
+pub struct Desk {
+    pub path: str
+    /// The text and index `board` and `bodies` were made from.
+    pub seen: str
+    pub version: u64
+    pub board: bloodmark.core.Canvas
+    pub bodies: Vec<Body>
+    pub trouble: str
+    pub cam: Cam
+    pub picked: Set<str>
+    pub hover: str
+    pub hold: Hold
+    /// The card being written, and its text. For a note that is what follows its properties.
+    pub edit: str
+    /// What the note held there when it was last read or saved.
+    pub base: str
+    /// How tall the name and properties above that text are.
+    pub brow: f32
+    pub buf: bloodmark.core.Buffer
+    pub idle: u64
+    pub space: bool
+    pub rolls: Map<str, f32>
+    /// Where the next added card goes.
+    pub spot: (f32, f32)
+    /// The note card whose properties answer to single presses.
+    pub inside: str
+}
+
+/// How far down a note's card its name reaches.
+const NAME_H: f32 = 62.0
+
+pub fn Desk.empty() -> Desk {
+    Desk {
+        path: "", seen: "", version: 0, board: bloodmark.core.Canvas.new(), bodies: [], trouble: "", cam: Cam {}, picked: Set.new(), hover: "", hold: .None
+        edit: "", base: "", brow: 0.0, buf: bloodmark.core.Buffer.new(""), idle: 0, space: false, rolls: Map.new(), spot: (0.0, 0.0), inside: ""
+    }
+}
+
+/// Whether the active tab shows a canvas, and not its source.
+pub fn State.on_canvas(s: State) -> bool { s.canvas_tab(s.active) }
+
+pub fn State.canvas_tab(s: State, tab: u64) -> bool {
+    let t = s.tabs[tab]
+    t.mode != .Source && bloodmark.core.is_canvas_path(t.path)
+}
+
+/// The view that shows every card in `w` by `h`.
+pub fn Desk.fit(d: Desk, w: f32, h: f32) -> Cam {
+    if d.board.cards.is_empty() { return Cam { k: 1.0 } }
+    let first = d.board.cards[0]
+    let (x0, y0, x1, y1) = (first.x, first.y, first.x + first.w, first.y + first.h)
+    for n in d.board.cards {
+        x0 = std.num.min<f32>(x0, n.x)
+        y0 = std.num.min<f32>(y0, n.y)
+        x1 = std.num.max<f32>(x1, n.x + n.w)
+        y1 = std.num.max<f32>(y1, n.y + n.h)
+    }
+    // Room is left for names above the cards and the toolbar below them.
+    let k = std.num.clamp<f32>(std.num.min<f32>((w - 80.0) / std.num.max<f32>(x1 - x0, 1.0), (h - 110.0) / std.num.max<f32>(y1 - y0, 1.0)), 0.05, 1.0)
+    Cam { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 + 17.0 / k, k }
+}
+
+pub fn Desk.view_in(d: Desk, w: f32, h: f32) -> Cam { if d.cam.k > 0.0 { d.cam } else { d.fit(w, h) } }
+
+pub fn anchor(n: bloodmark.core.Card, side: bloodmark.core.Side) -> (f32, f32) {
+    match side {
+        .Top => (n.x + n.w / 2.0, n.y)
+        .Bottom => (n.x + n.w / 2.0, n.y + n.h)
+        .Left => (n.x, n.y + n.h / 2.0)
+        .Right => (n.x + n.w, n.y + n.h / 2.0)
+    }
+}
+
+pub fn outward(side: bloodmark.core.Side) -> (f32, f32) {
+    match side { .Top => (0.0, -1.0), .Bottom => (0.0, 1.0), .Left => (-1.0, 0.0), .Right => (1.0, 0.0) }
+}
+
+/// The side of `n` nearest to a point.
+fn near_side(n: bloodmark.core.Card, x: f32, y: f32) -> bloodmark.core.Side {
+    let best: bloodmark.core.Side = .Top
+    let least: f32 = std.f32.MAX
+    for side in SIDES {
+        let (ax, ay) = anchor(n, side)
+        let far = (ax - x) * (ax - x) + (ay - y) * (ay - y)
+        if far < least { least = far; best = side }
+    }
+    best
+}
+
+pub const SIDES: [bloodmark.core.Side; 4] = [.Top, .Right, .Bottom, .Left]
+
+/// An arrow's path as a cubic curve: both ends, and the two points that bend it.
+@derive(Copy)
+pub struct Curve {
+    pub a: (f32, f32)
+    pub b: (f32, f32)
+    pub c: (f32, f32)
+    pub d: (f32, f32)
+}
+
+pub fn bend(a: (f32, f32), out_a: (f32, f32), d: (f32, f32), out_d: (f32, f32)) -> Curve {
+    let far = std.f32.sqrt((a.0 - d.0) * (a.0 - d.0) + (a.1 - d.1) * (a.1 - d.1))
+    let pull = std.num.clamp<f32>(far / 2.0, 20.0, 150.0)
+    Curve { a, b: (a.0 + out_a.0 * pull, a.1 + out_a.1 * pull), c: (d.0 + out_d.0 * pull, d.1 + out_d.1 * pull), d }
+}
+
+pub fn Curve.at(q: Curve, t: f32) -> (f32, f32) {
+    let u = 1.0 - t
+    let (i, j, k, l) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+    (q.a.0 * i + q.b.0 * j + q.c.0 * k + q.d.0 * l, q.a.1 * i + q.b.1 * j + q.c.1 * k + q.d.1 * l)
+}
+
+pub fn Desk.curve(d: Desk, at: u64) -> Option<Curve> {
+    let a = d.board.arrows[at]
+    let .Some(i) = d.board.find(a.source) else { return .None }
+    let .Some(j) = d.board.find(a.target) else { return .None }
+    let p: view bloodmark.core.Card = d.board.cards[i]
+    let q: view bloodmark.core.Card = d.board.cards[j]
+    let from = a.source_side ?? near_side(p, q.x + q.w / 2.0, q.y + q.h / 2.0)
+    let to = a.target_side ?? near_side(q, p.x + p.w / 2.0, p.y + p.h / 2.0)
+    .Some(bend(anchor(p, from), outward(from), anchor(q, to), outward(to)))
+}
+
+priv fn within(n: bloodmark.core.Card, x: f32, y: f32, by: f32) -> bool { x >= n.x - by && y >= n.y - by && x <= n.x + n.w + by && y <= n.y + n.h + by }
+
+/// What a press at a canvas point would take hold of, at zoom `k`.
+pub fn Desk.grip(d: Desk, x: f32, y: f32, k: f32) -> Grip {
+    let near = 7.0 / k
+    // The handles of a card show while it is picked or under the pointer.
+    for i in 0..d.board.cards.len() {
+        let n = d.board.cards[d.board.cards.len() - 1 - i]
+        let at = d.board.cards.len() - 1 - i
+        let on = d.picked.contains(n.id)
+        if (!on && d.hover != n.id) || !within(n, x, y, near) || d.edit == n.id { continue }
+        for side in SIDES {
+            let (ax, ay) = anchor(n, side)
+            if (ax - x).abs() <= near && (ay - y).abs() <= near { return .Dot { card: at, side } }
+        }
+        if !on || d.picked.len() != 1 { continue }
+        let dx: f32 = if x <= n.x + near / 2.0 { -1.0 } else if x >= n.x + n.w - near / 2.0 { 1.0 } else { 0.0 }
+        let dy: f32 = if y <= n.y + near / 2.0 { -1.0 } else if y >= n.y + n.h - near / 2.0 { 1.0 } else { 0.0 }
+        if dx != 0.0 || dy != 0.0 { return .Size { card: at, dx, dy } }
+    }
+    for i in 0..d.board.cards.len() {
+        let at = d.board.cards.len() - 1 - i
+        if d.board.cards[at].kind != .Group && within(d.board.cards[at], x, y, 0.0) { return .Card(at) }
+    }
+    for i in 0..d.board.arrows.len() {
+        let .Some(q) = d.curve(i) else { continue }
+        for n in 0..41 {
+            let p = q.at(n.to_f32() / 40.0)
+            // Long arrows are sampled sparsely, so allow for the gap between samples.
+            if (p.0 - x).abs() + (p.1 - y).abs() < near * 2.0 { return .Arrow(i) }
+        }
+    }
+    for i in 0..d.board.cards.len() {
+        let at = d.board.cards.len() - 1 - i
+        if d.board.cards[at].kind == .Group && within(d.board.cards[at], x, y, 0.0) { return .Card(at) }
+    }
+    .Nothing
+}
+
+/// The part of a note a card is narrowed to by `#Heading`, down to the next heading as high.
+fn under_heading(text: str, sub: str) -> str {
+    if !sub.starts_with("#") { return text.clone() }
+    let want = std.text.ascii_lower_str(bloodmark.core.base_name(bloodmark.core.cut(sub, 1, sub.len()).replace("#", "/")))
+    let note = bloodmark.core.parse_note(text)
+    for i in 0..note.headings.len() {
+        let h = note.headings[i]
+        if std.text.ascii_lower_str(h.text) != want { continue }
+        let end = text.len()
+        for j in i + 1..note.headings.len() { if note.headings[j].level <= h.level { end = note.lines[note.headings[j].line].start; break } }
+        return bloodmark.core.cut(text, note.lines[h.line].start, end)
+    }
+    text.clone()
+}
+
+priv fn body_of(ix: bloodmark.core.Index, n: bloodmark.core.Card, home: str) -> Body {
+    let body = Body { text: "", note: bloodmark.core.parse_note(""), path: home.clone(), picture: false, page: 0, missing: false, title: "", rows: [] }
+    match n.kind {
+        .Text => body.text = n.body.clone()
+        .File => {
+            let .Some(f) = ix.find_path(n.body) else { body.missing = true; return body }
+            body.path = n.body.clone()
+            let kind = media_kind(n.body)
+            body.picture = kind is .Some(_) && !(kind is .Some(.Sound))
+            body.page = page_in(n.sub)
+            if ix.files[f].note {
+                body.text = under_heading(ix.texts[f], n.sub)
+                if n.sub.is_empty() {
+                    body.title = bare_name(n.body)
+                }
+            }
+        }
+        _ => {}
+    }
+    if !body.text.is_empty() { body.note = bloodmark.core.parse_note(body.text) }
+    body
+}
+
+/// Brings the open canvas in line with the active tab's text and the vault.
+pub fn State.sync_desk(mut s: State) {
+    if !s.on_canvas() { return }
+    let t = s.active
+    swap_views(mut s)
+    if s.desk.path.is_empty() {
+        s.desk.path = s.tabs[t].path.clone()
+        s.desk.cam = s.cams.lookup(s.desk.path) ?? Cam {}
+        s.desk.version = std.u64.MAX
+    }
+    let changed = s.desk.seen != s.tabs[t].buf.text
+    if !changed && s.desk.version == s.index.version { return }
+    if changed || s.desk.version == std.u64.MAX {
+        s.desk.seen = s.tabs[t].buf.text.clone()
+        s.desk.trouble = ""
+        s.desk.hold = .None
+        match bloodmark.core.parse_canvas(s.desk.seen) {
+            .Some(c) => s.desk.board = move c
+            .None => { s.desk.board = bloodmark.core.Canvas.new(); s.desk.trouble = "This file isn't a canvas bloodmark can read. Nothing will be written to it." }
+        }
+        let kept: Set<str> = Set.new()
+        for id in s.desk.picked.items_view() { if s.desk.board.find(id) is .Some(_) || s.desk.board.find_arrow(id) is .Some(_) { let _ = kept.insert(id.clone()) } }
+        s.desk.picked = move kept
+        if !s.desk.edit.is_empty() && s.desk.board.find(s.desk.edit) is .None { s.desk.edit = "" }
+    }
+    refill(mut s)
+}
+
+priv fn refill(mut s: State) {
+    s.desk.bodies = [body_of(s.index, n, s.desk.path) for n in s.desk.board.cards]
+    for i in 0..s.desk.bodies.len() {
+        if s.desk.bodies[i].title.is_empty() { continue }
+        let rows = s.prop_rows(s.desk.bodies[i].note.props)
+        s.desk.bodies[i].rows = move rows
+    }
+    s.desk.version = s.index.version
+    // A note changed elsewhere shows its new text, unless something was written here since.
+    if s.desk.edit.is_empty() || s.desk.buf.text != s.desk.base { return }
+    let .Some(at) = s.desk.board.find(s.desk.edit) else { return }
+    if s.desk.board.cards[at].kind != .File { return }
+    let text = s.text_at(s.desk.board.cards[at].body)
+    let body = bloodmark.core.cut(text, body_start(text), text.len())
+    if body == s.desk.base { return }
+    s.desk.buf = bloodmark.core.Buffer.new(body.clone())
+    s.desk.base = move body
+}
+
+/// A property's type: the one set in Obsidian, or else the one its first filled-in value suggests.
+pub fn State.prop_kind(s: State, key: str) -> str {
+    for t in s.prefs.types { if t.key == key { return t.kind.clone() } }
+    for t in s.config.types { if t.0 == key { return t.1.clone() } }
+    if key == "aliases" || key == "tags" { return key.clone() }
+    if key == "cssclasses" { return "multitext" }
+    if s.kinds_at == s.index.version { return s.kinds.lookup(key) ?? "text" }
+    for n in s.index.notes { for p in n.props { if p.key == key { if kind_in(p) is .Some(kind) { return move kind } } } }
+    "text"
+}
+
+/// The type a property's value suggests, if it has one.
+priv fn kind_in(p: bloodmark.core.Prop) -> Option<str> {
+    if p.values.is_empty() || p.values[0].is_empty() { return .None }
+    if p.list { return .Some("multitext") }
+    .Some(match bloodmark.core.guess(p.values[0]) { .Date { time, .. } => if time { "datetime" } else { "date" }, .Num(_) => "number", .Bool(_) => "checkbox", _ => "text" })
+}
+
+/// Works out every property's type once for the notes as they are now, so that drawing a note
+/// doesn't search the vault.
+fn learn_kinds(mut s: State) {
+    if s.kinds_at == s.index.version { return }
+    let kinds: Map<str, str> = Map.new()
+    for n in s.index.notes { for p in n.props { if !p.values.is_empty() && !p.values[0].is_empty() && !kinds.contains(p.key) { if kind_in(p) is .Some(kind) { kinds.insert(p.key.clone(), move kind) } } } }
+    s.kinds = move kinds
+    s.kinds_at = s.index.version
+}
+
+/// Writes the board into its tab as one step that can be undone.
+priv fn commit(mut s: State) {
+    if !s.desk.trouble.is_empty() || s.locked { return }
+    let text = s.desk.board.text()
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].path != s.desk.path || s.tabs[i].buf.text == text { continue }
+        // Laid out differently but holding the same: a press alone must not rewrite the file.
+        if bloodmark.core.parse_canvas(s.tabs[i].buf.text) is .Some(was) { if was.text() == text { return } }
+        let len = s.tabs[i].buf.text.len()
+        s.tabs[i].buf.replace(0, len, text)
+        s.tabs[i].idle = 0
+    }
+    s.desk.seen = move text
+    refill(mut s)
+}
+
+/// Puts what has been typed in a card on the board, and keeps the card open.
+pub fn settle(mut s: State) {
+    s.desk.idle = 0
+    if s.desk.edit.is_empty() { return }
+    let .Some(at) = s.desk.board.find(s.desk.edit) else { return }
+    let text = s.desk.buf.text.clone()
+    if s.desk.board.cards[at].kind == .File { settle_note(mut s, at, text); return }
+    if s.desk.board.cards[at].body == text { return }
+    s.desk.board.set_body(at, text)
+    commit(mut s)
+}
+
+/// Saves what was written in a note's card to the note. If the note was changed elsewhere in the
+/// meantime, saving it against what it held before keeps both versions.
+priv fn settle_note(mut s: State, at: u64, text: str) {
+    if text == s.desk.base { return }
+    let path = s.desk.board.cards[at].body.clone()
+    let now = s.text_at(path)
+    let head = bloodmark.core.cut(now, 0, body_start(now))
+    let same = bloodmark.core.cut(now, head.len(), now.len()) == s.desk.base
+    let was = std.mem.replace(mut s.desk.base, text.clone())
+    if same { put_text(mut s, path, .Some("$head$text")); return }
+    s.jobs.push(.Save { path: move path, text: "$head$text", base: "$head$was" })
+    s.desk.edit = ""
+}
+
+/// Where a note's text starts, past its properties. Properties that can't be read count as text.
+fn body_start(text: str) -> u64 {
+    let .Some(f) = bloodmark.core.front_of(text) else { return 0 }
+    if bloodmark.core.is_broken(bloodmark.core.cut(text, f.open, f.close)) { 0 } else { f.end }
+}
+
+/// Whether card `at` shows a whole note, which can be written in place.
+priv fn holds_note(s: State, at: u64) -> bool {
+    s.desk.board.cards[at].kind == .File && at < s.desk.bodies.len() && !s.desk.bodies[at].title.is_empty()
+}
+
+/// Lays out the card being written with the words measured so far.
+priv fn lay_edit(s: State, at: u64) -> Laid {
+    let note = bloodmark.core.parse_note(s.desk.buf.text)
+    lay(s.desk.buf.text, note, .Live, live_lines(s.desk.buf, note), std.num.max<f32>(s.desk.board.cards[at].w - CARD_PAD * 2.0, 20.0), s, s.desk.path, std.f32.MAX, { word, font => s.width_of(word, font) ?? word.len().to_f32() * font.size_pt * 0.5 })
+}
+
+/// Opens a note's card for writing, with the caret where the canvas point (`x`, `y`) falls.
+fn write_note(mut s: State, at: u64, x: f32, y: f32, brow: f32) {
+    let n = s.desk.board.cards[at]
+    let (id, path, left, top) = (n.id.clone(), n.body.clone(), n.x, n.y)
+    let text = s.text_at(path)
+    s.desk.base = bloodmark.core.cut(text, body_start(text), text.len())
+    s.desk.buf = bloodmark.core.Buffer.new(s.desk.base.clone())
+    s.desk.brow = brow
+    s.desk.idle = 0
+    let to = lay_edit(s, at).hit(s.desk.buf.text, x - left - CARD_PAD, y - top + 12.0 + (s.desk.rolls.lookup(id) ?? 0.0) - brow)
+    s.desk.buf.place(to, false)
+    s.desk.edit = move id
+}
+
+/// Scrolls the card being written so that the caret stays in view.
+priv fn follow_caret(mut s: State) {
+    let .Some(at) = s.desk.board.find(s.desk.edit) else { return }
+    let l = lay_edit(s, at)
+    let caret = s.desk.buf.caret
+    let (id, tall) = (s.desk.edit.clone(), s.desk.board.cards[at].h)
+    for r in l.rows {
+        if caret < r.start || caret > r.end { continue }
+        let was = s.desk.rolls.lookup(id) ?? 0.0
+        let top = s.desk.brow + r.y - 12.0
+        let to = if top < was { std.num.max<f32>(top - 8.0, 0.0) } else if top + r.h > was + tall { top + r.h + 8.0 - tall } else { was }
+        if to != was { s.desk.rolls.insert(move id, to) }
+        return
+    }
+}
+
+fn end_edit(mut s: State) {
+    settle(mut s)
+    end_prop(mut s, true)
+    s.desk.edit = ""
+    s.dragging = false
+    s.compose = ""
+}
+
+priv fn pick_only(mut s: State, id: str) {
+    s.desk.picked = Set.new()
+    if !id.is_empty() { let _ = s.desk.picked.insert(id.clone()) }
+}
+
+priv fn write_card(mut s: State, at: u64) {
+    s.desk.edit = s.desk.board.cards[at].id.clone()
+    s.desk.buf = bloodmark.core.Buffer.new(s.desk.board.cards[at].body.clone())
+    s.desk.buf.go(.DocEnd, false)
+    s.desk.brow = 0.0
+    s.desk.idle = 0
+}
+
+/// Adds a card with its middle at (`x`, `y`), and picks it.
+pub fn add_card(mut s: State, kind: bloodmark.core.CardKind, body: str, x: f32, y: f32) {
+    if !s.desk.trouble.is_empty() { return }
+    let (w, h): (f32, f32) = match kind { .File => (400.0, 400.0), .Text => (260.0, 60.0), _ => (400.0, 300.0) }
+    if kind == .File && s.pictures.lookup(body) is .Some(p) { if p.w > 0.0 { h = std.f32.round(w * p.h / p.w) } }
+    let id = s.desk.board.add(kind, body, x - w / 2.0, y - h / 2.0, w, h)
+    commit(mut s)
+    pick_only(mut s, id)
+}
+
+priv fn open_card(mut s: State, at: u64) {
+    if s.locked && s.desk.board.cards[at].kind != .File && s.desk.board.cards[at].kind != .Link { return }
+    let (id, body) = (s.desk.board.cards[at].id.clone(), s.desk.board.cards[at].body.clone())
+    match s.desk.board.cards[at].kind {
+        .Text => write_card(mut s, at)
+        .File => update(mut s, .Open { path: move body, tab: true })
+        .Link => s.jobs.push(.OpenUrl { url: move body })
+        .Group => update(mut s, .Ask { modal: .Label, path: move id })
+        .Other => {}
+    }
+}
+
+priv fn press(mut s: State, x: f32, y: f32, pan: bool, shift: bool, clicks: u32, brow: f32) {
+    end_edit(mut s)
+    let over = match s.desk.grip(x, y, s.desk.cam.k) { .Card(i) => s.desk.board.cards[i].id.clone(), _ => "" }
+    if over != s.desk.inside { s.desk.inside = "" }
+    if pan || s.desk.space { s.desk.hold = .Pan { x, y }; return }
+    if s.locked {
+        // Read-only: a press picks or opens, and a drag looks around.
+        let at: Option<u64> = match s.desk.grip(x, y, s.desk.cam.k) { .Card(i) | .Size { card: i, .. } | .Dot { card: i, .. } => .Some(i), _ => .None }
+        if at is .Some(i) {
+            let kind = s.desk.board.cards[i].kind
+            if clicks == 2 && (kind == .File || kind == .Link) { open_card(mut s, i); return }
+            let id = s.desk.board.cards[i].id.clone()
+            pick_only(mut s, id)
+        } else { s.desk.picked = Set.new() }
+        s.desk.hold = .Pan { x, y }
+        return
+    }
+    match s.desk.grip(x, y, s.desk.cam.k) {
+        .Nothing => {
+            if clicks == 2 {
+                add_card(mut s, .Text, "", x, y)
+                if !s.desk.board.cards.is_empty() && s.desk.trouble.is_empty() { let last = s.desk.board.cards.len() - 1; write_card(mut s, last) }
+                return
+            }
+            if !shift { s.desk.picked = Set.new() }
+            s.desk.hold = .Box { x, y, to_x: x, to_y: y }
+        }
+        .Arrow(i) => {
+            let id = s.desk.board.arrows[i].id.clone()
+            pick_only(mut s, id)
+            if clicks == 2 { update(mut s, .Ask { modal: .Label, path: move id }) }
+        }
+        .Card(i) => {
+            if clicks == 2 {
+                let id = s.desk.board.cards[i].id.clone()
+                let down = y - s.desk.board.cards[i].y + (s.desk.rolls.lookup(id) ?? 0.0)
+                // The name opens the note; the rest of it is written in place.
+                if holds_note(s, i) && down > NAME_H { pick_only(mut s, id); write_note(mut s, i, x, y, brow) } else { open_card(mut s, i) }
+                return
+            }
+            let id = s.desk.board.cards[i].id.clone()
+            if shift {
+                if !s.desk.picked.remove(id) { let _ = s.desk.picked.insert(id.clone()) }
+            } else if !s.desk.picked.contains(id) { pick_only(mut s, id) }
+            let taken: Set<u64> = Set.new()
+            for n in 0..s.desk.board.cards.len() {
+                if !s.desk.picked.contains(s.desk.board.cards[n].id) { continue }
+                let _ = taken.insert(n)
+                for held in s.desk.board.held(n) { let _ = taken.insert(held) }
+            }
+            s.desk.hold = .Cards { x, y, start: [(n, s.desk.board.cards[n].x, s.desk.board.cards[n].y) for n in taken.items_view()] }
+        }
+        .Size { card, dx, dy } => {
+            let n = s.desk.board.cards[card]
+            let from = ui.Rect.new(n.x, n.y, n.w, n.h)
+            s.desk.hold = .Size { card, dx, dy, x, y, from }
+        }
+        .Dot { card, side } => s.desk.hold = .Wire { card, side, x, y }
+    }
+}
+
+priv fn snapped(by: f32, on: bool) -> f32 { if on { std.f32.round(by / SNAP) * SNAP } else { std.f32.round(by) } }
+
+priv fn drag(mut s: State, x: f32, y: f32) {
+    let hold = std.mem.replace(mut s.desk.hold, .None)
+    match hold {
+        .None => {
+            s.desk.hover = match s.desk.grip(x, y, s.desk.cam.k) {
+                .Card(i) | .Size { card: i, .. } | .Dot { card: i, .. } => s.desk.board.cards[i].id.clone()
+                _ => ""
+            }
+        }
+        .Pan { x: px, y: py } => {
+            // The point first pressed stays under the pointer.
+            s.desk.cam.x += px - x
+            s.desk.cam.y += py - y
+        }
+        .Cards { x: px, y: py, start } => {
+            for c in start {
+                let n = s.desk.board.cards[c.0]
+                let (w, h) = (n.w, n.h)
+                s.desk.board.place(c.0, c.1 + snapped(x - px, s.snap), c.2 + snapped(y - py, s.snap), w, h)
+            }
+        }
+        .Size { card, dx, dy, x: px, y: py, from } => {
+            let (mx, my) = (snapped(x - px, s.snap) * dx, snapped(y - py, s.snap) * dy)
+            let w = std.num.max<f32>(from.w + mx, 60.0)
+            let h = std.num.max<f32>(from.h + my, 40.0)
+            s.desk.board.place(card, if dx < 0.0 { from.x + from.w - w } else { from.x }, if dy < 0.0 { from.y + from.h - h } else { from.y }, w, h)
+        }
+        .Wire { card, side, .. } => { s.desk.hold = .Wire { card, side, x, y }; return }
+        .Box { x: px, y: py, .. } => {
+            let (x0, x1, y0, y1) = (std.num.min<f32>(px, x), std.num.max<f32>(px, x), std.num.min<f32>(py, y), std.num.max<f32>(py, y))
+            let picked: Set<str> = Set.new()
+            for n in s.desk.board.cards { if n.x < x1 && n.x + n.w > x0 && n.y < y1 && n.y + n.h > y0 { let _ = picked.insert(n.id.clone()) } }
+            s.desk.picked = move picked
+            s.desk.hold = .Box { x: px, y: py, to_x: x, to_y: y }
+            return
+        }
+    }
+    s.desk.hold = move hold
+}
+
+priv fn drop(mut s: State, x: f32, y: f32) {
+    s.dragging = false
+    let hold = std.mem.replace(mut s.desk.hold, .None)
+    match hold {
+        .Cards { .. } | .Size { .. } => commit(mut s)
+        .Wire { card, side, .. } => {
+            let source = s.desk.board.cards[card].id.clone()
+            let onto: Option<u64> = match s.desk.grip(x, y, s.desk.cam.k) { .Card(i) | .Size { card: i, .. } | .Dot { card: i, .. } => .Some(i), _ => .None }
+            if onto is .Some(i) {
+                let to = near_side(s.desk.board.cards[i], x, y)
+                let target = s.desk.board.cards[i].id.clone()
+                if s.desk.board.join(source, side, target, to) is .Some(id) { commit(mut s); pick_only(mut s, id) }
+                return
+            }
+            // Dropped on nothing, an arrow makes the card it should lead to.
+            let (ox, oy) = outward(side)
+            add_card(mut s, .Text, "", x + ox * 130.0, y + oy * 30.0)
+            if s.desk.trouble.is_empty() {
+                let last = s.desk.board.cards.len() - 1
+                let target = s.desk.board.cards[last].id.clone()
+                let back: bloodmark.core.Side = match side { .Top => .Bottom, .Bottom => .Top, .Left => .Right, .Right => .Left }
+                let _ = s.desk.board.join(source, side, target, back)
+                commit(mut s)
+                write_card(mut s, last)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a message would change what the canvas holds.
+priv fn changes(what: DeskMsg) -> bool {
+    match what { .Erase | .Undo | .Redo | .Nudge { .. } | .Color(_) | .AddCard | .AddFile | .AddMedia | .AddGroup | .Prop { .. } | .PropDo { .. } | .Tool(_) | .Act(_) => true, _ => false }
+}
+
+pub fn on_desk(mut s: State, cam: Cam, move what: DeskMsg) {
+    if cam.k > 0.0 { s.desk.cam = cam }
+    if s.locked && changes(what) { say(mut s, "This canvas is read-only. Turn that off with the gear."); return }
+    match move what {
+        .Down { x, y, pan, shift, clicks, brow } => press(mut s, x, y, pan, shift, clicks, brow)
+        .Move { x, y } => drag(mut s, x, y)
+        .Up { x, y } => drop(mut s, x, y)
+        .Pan { dx, dy } => { s.desk.cam.x += dx / s.desk.cam.k; s.desk.cam.y += dy / s.desk.cam.k }
+        .Zoom { x, y, by } => {
+            let k = std.num.clamp<f32>(s.desk.cam.k * by, 0.05, 4.0)
+            let ratio = s.desk.cam.k / k
+            s.desk.cam = Cam { x: x + (s.desk.cam.x - x) * ratio, y: y + (s.desk.cam.y - y) * ratio, k }
+        }
+        .Fit => s.desk.cam = Cam {}
+        .Actual => s.desk.cam.k = 1.0
+        .Snap => s.snap = !s.snap
+        .Lock => { end_edit(mut s); s.locked = !s.locked }
+        .Space(on) => s.desk.space = on
+        .Roll { id, to } => s.desk.rolls.insert(move id, to)
+        .Point { at, extend, clicks } => {
+            s.dragging = true
+            let act: Act = if clicks == 2 { .Word { at } } else if clicks >= 3 { .Line { at } } else { .Place { at, extend } }
+            apply(mut s.desk.buf, mut s.jobs, move act)
+        }
+        .Act(act) => {
+            if s.desk.edit.is_empty() { return }
+            if act is .Compose(part) { s.compose = part.clone() }
+            if act is .Insert(_) { s.compose = "" }
+            apply(mut s.desk.buf, mut s.jobs, move act)
+            s.desk.idle = 0
+            follow_caret(mut s)
+        }
+        .Write { brow } => {
+            if s.desk.picked.len() != 1 { return }
+            let id = s.desk.picked.items_view()[0].clone()
+            let .Some(i) = s.desk.board.find(id) else { return }
+            if holds_note(s, i) && !s.locked && brow > 0.0 {
+                let (x, y) = (s.desk.board.cards[i].x, s.desk.board.cards[i].y + brow - (s.desk.rolls.lookup(id) ?? 0.0))
+                write_note(mut s, i, x, y, brow)
+            } else { open_card(mut s, i) }
+        }
+        .Leave => if s.desk.edit.is_empty() { s.desk.picked = Set.new() } else { end_edit(mut s) }
+        .Erase => {
+            if s.desk.picked.is_empty() { return }
+            let gone = s.desk.picked.clone()
+            s.desk.board.remove(gone)
+            s.desk.edit = ""
+            s.desk.picked = Set.new()
+            commit(mut s)
+        }
+        .All => { let all: Set<str> = Set.new(); for n in s.desk.board.cards { let _ = all.insert(n.id.clone()) }; s.desk.picked = move all }
+        .Undo => { let t = s.active; if s.tabs[t].buf.undo() { s.tabs[t].idle = 0 } }
+        .Redo => { let t = s.active; if s.tabs[t].buf.redo() { s.tabs[t].idle = 0 } }
+        .Nudge { dx, dy } => {
+            for i in 0..s.desk.board.cards.len() {
+                let n = s.desk.board.cards[i]
+                if !s.desk.picked.contains(n.id) { continue }
+                let (nx, ny, w, h) = (n.x + dx, n.y + dy, n.w, n.h)
+                s.desk.board.place(i, nx, ny, w, h)
+            }
+            if !s.desk.picked.is_empty() { commit(mut s) }
+        }
+        .Color(color) => {
+            for id in s.desk.picked.clone().items_view() { s.desk.board.paint(id, color) }
+            commit(mut s)
+        }
+        .AddCard => {
+            let (x, y) = s.desk.spot
+            add_card(mut s, .Text, "", x, y)
+            if s.desk.trouble.is_empty() { let last = s.desk.board.cards.len() - 1; write_card(mut s, last) }
+        }
+        .AddFile => update(mut s, .Ask { modal: .AddFile, path: "" })
+        .AddMedia => update(mut s, .Ask { modal: .AddMedia, path: "" })
+        .AddGroup => add_group(mut s)
+        .Prop { card, row, part } => press_prop(mut s, card, row, part)
+        .PropDo { card, key, what } => card_prop(mut s, card, key, what)
+        .Tool(which) => {
+            end_edit(mut s)
+            s.desk.spot = (s.desk.cam.x, s.desk.cam.y)
+            on_desk(mut s, cam, match which { 0 => .AddCard, 1 => .AddFile, _ => .AddMedia })
+            return
+        }
+    }
+    if !s.desk.path.is_empty() { s.cams.insert(s.desk.path.clone(), s.desk.cam) }
+}
+
+/// Puts a group around the picked cards, or an empty one at the spot.
+priv fn add_group(mut s: State) {
+    let (x0, y0, x1, y1) = (std.f32.MAX, std.f32.MAX, -std.f32.MAX, -std.f32.MAX)
+    for n in s.desk.board.cards {
+        if !s.desk.picked.contains(n.id) { continue }
+        x0 = std.num.min<f32>(x0, n.x)
+        y0 = std.num.min<f32>(y0, n.y)
+        x1 = std.num.max<f32>(x1, n.x + n.w)
+        y1 = std.num.max<f32>(y1, n.y + n.h)
+    }
+    if x0 > x1 {
+        let (x, y) = s.desk.spot
+        add_card(mut s, .Group, "", x, y)
+        return
+    }
+    if !s.desk.trouble.is_empty() { return }
+    let id = s.desk.board.add(.Group, "", x0 - 20.0, y0 - 20.0, x1 - x0 + 40.0, y1 - y0 + 40.0)
+    commit(mut s)
+    pick_only(mut s, id)
+}
+
+/// Names the group or arrow a dialog was opened for.
+pub fn set_label(mut s: State, id: str, name: str) {
+    if s.desk.board.find(id) is .Some(i) { s.desk.board.set_body(i, name) }
+    else if s.desk.board.find_arrow(id) is .Some(i) { s.desk.board.set_label(i, name) }
+    commit(mut s)
+}
+
+pub fn State.label_of(s: State, id: str) -> str {
+    if s.desk.board.find(id) is .Some(i) { return s.desk.board.cards[i].body.clone() }
+    if s.desk.board.find_arrow(id) is .Some(i) { return s.desk.board.arrows[i].label.trim() }
+    ""
+}
+
+pub const COLORS: [(str, str); 6] = [("Red", "1"), ("Orange", "2"), ("Yellow", "3"), ("Green", "4"), ("Cyan", "5"), ("Purple", "6")]
+
+fn desk_choice(label: str, move what: DeskMsg) -> Choice { Choice { label: label.clone(), msg: .Desk { cam: Cam {}, what: move what } } }
+
+fn State.desk_settings(s: State) -> Vec<Choice> {
+    [desk_choice(if s.snap { "✓  Snap to grid" } else { "     Snap to grid" }, .Snap), desk_choice(if s.locked { "✓  Read-only" } else { "     Read-only" }, .Lock)]
+}
+
+/// The canvas's keys and gestures. Picking one only closes the list.
+fn desk_help() -> Vec<Choice> {
+    [Choice { label: line.clone(), msg: .MenuClose } for line in HELP]
+}
+
+const HELP: [str; 8] = [
+    "Pan: scroll, or Space and drag", "Zoom: ⌘ and scroll", "Zoom to fit: !", "Add card: double-click", "Select several: drag, or ⇧ click"
+    "Connect: drag a dot on a card", "Select all: ⌘ A", "Move selection: arrow keys"
+]
+
+pub fn State.desk_menu(s: State, id: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let gap = Choice { label: "", msg: .MenuClose }
+    if id.is_empty() {
+        out.push(desk_choice("Add card", .AddCard))
+        out.push(desk_choice("Add note from vault…", .AddFile))
+        out.push(desk_choice("Add media from vault…", .AddMedia))
+        out.push(desk_choice("Create group", .AddGroup))
+        out.push(move gap)
+        out.push(desk_choice("Select all", .All))
+        out.push(desk_choice("Zoom to fit", .Fit))
+        return out
+    }
+    if s.desk.board.find(id) is .Some(i) {
+        let n = s.desk.board.cards[i]
+        let name = match n.kind { .Text => "Edit", .File => "Open in new tab", .Link => "Open link", .Group => "Rename group…", .Other => "" }
+        if !name.is_empty() && s.desk.picked.len() == 1 { out.push(desk_choice(name, .Write { brow: 0.0 })) }
+        if holds_note(s, i) { out.push(desk_choice("Add property", .PropDo { card: id.clone(), key: "", what: .Add })) }
+        if n.kind != .Group { out.push(desk_choice("Create group", .AddGroup)) }
+    } else { out.push(Choice { label: "Edit label…", msg: .Ask { modal: .Label, path: id.clone() } }) }
+    out.push(Choice { label: "", msg: .MenuClose })
+    for c in COLORS { out.push(desk_choice(c.0, .Color(c.1.clone()))) }
+    out.push(desk_choice("No color", .Color("")))
+    out.push(move gap)
+    out.push(desk_choice("Delete", .Erase))
+    out
+}
+
+/// Runs an edit that needs only the text and the clipboard.
+pub fn apply(mut b: bloodmark.core.Buffer, mut jobs: Vec<Job>, move act: Act) {
+    match move act {
+        .Scroll | .Compose(_) => {}
+        .Go { to, extend } => b.go(to, extend)
+        .Place { at, extend } | .Jump { at, extend } => b.place(at, extend)
+        .Word { at } => {
+            b.place(at, false)
+            b.go(.WordRight, false)
+            b.go(.WordLeft, false)
+            b.go(.WordRight, true)
+        }
+        .Line { at } => {
+            b.place(bloodmark.core.line_start(b.text, at), false)
+            b.go(.LineEnd, true)
+        }
+        .All => {
+            b.place(0, false)
+            b.go(.DocEnd, true)
+        }
+        .Copy => { if !b.selected().is_empty() { jobs.push(.Copy { text: b.selected() }) } }
+        .Task { at } => { let _ = b.toggle_task(at) }
+        .Insert(text) => b.insert(text)
+        .Newline => b.newline()
+        .Erase(m) => b.erase(m)
+        .Undo => { let _ = b.undo() }
+        .Redo => { let _ = b.redo() }
+        .Cut => {
+            if !b.selected().is_empty() {
+                jobs.push(.Copy { text: b.selected() })
+                b.erase(.Left)
+            }
+        }
+        .Paste => jobs.push(.Paste)
+        .Wrap(mark) => b.toggle_wrap(mark)
+        .Shape(mark) => b.shape(mark)
+        .Check => { let at = b.caret; if !b.toggle_task(at) { b.shape("- [ ] ") } }
+        .Shift { up } => b.shift_lines(up)
+        .DropLines => b.drop_lines()
+        .Around { before, after } => b.surround(before, after)
+        .Footnote => b.footnote()
+        .Indent { out } => b.indent(out)
+    }
+}

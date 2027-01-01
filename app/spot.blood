@@ -1,0 +1,229 @@
+/// Search everything: one box over the window that finds notes by name, headings, words in notes,
+/// tags and commands, and makes a note when there is none.
+namespace bloodmark.app
+
+/// The command's id, as for those Obsidian has.
+const SPOT: str = "bloodmark:search-everything"
+
+/// One thing found, in the order they are listed.
+@derive(Eq, Show)
+pub enum Found {
+    File(str)
+    Head { path: str, line: u64, text: str }
+    /// A line of a note. What matched in `text` is from `from` to `to`.
+    Line { path: str, line: u64, text: str, from: u64, to: u64 }
+    Tag { name: str, count: u64 }
+    Command(str)
+    Create(str)
+}
+
+priv fn Found.group(f: Found, typed: bool) -> str {
+    match f {
+        .File(_) => if typed { "NOTES" } else { "CHANGED LAST" }
+        .Head { .. } => "HEADINGS"
+        .Line { .. } => "IN NOTES"
+        .Tag { .. } => "TAGS"
+        .Command(_) => "COMMANDS"
+        .Create(_) => "NEW NOTE"
+    }
+}
+
+/// The words of a search in small letters.
+priv fn small_words(typed: str) -> Vec<str> { [std.text.ascii_lower_str(w) for w in typed.split(" ") if !w.is_empty()] }
+
+priv fn has_all(text: str, words: Vec<str>) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for w in words { if !low.contains(w) { return false } }
+    true
+}
+
+/// The part of a line to show, cut at the front so that the first match is near its start, and
+/// where that match is.
+fn snippet(line: str, words: Vec<str>) -> (str, u64, u64) {
+    let text = line.trim()
+    let low = std.text.ascii_lower_str(text)
+    let (from, to): (u64, u64) = (text.len(), text.len())
+    for w in words { if bloodmark.core.find_at(low, w, 0) is .Some(at) { if at < from { from = at; to = at + w.len() } } }
+    if from == text.len() { return (move text, 0, 0) }
+    if from < 40 { return (move text, from, to) }
+    // From the start of a word, where one is near.
+    let start = text.floor_char_boundary(from - 28)
+    if bloodmark.core.find_at(text, " ", start) is .Some(gap) { if gap < from { start = gap + 1 } }
+    let mark = "…"
+    ("$mark${bloodmark.core.cut(text, start, text.len())}", from - start + mark.len(), to - start + mark.len())
+}
+
+/// Everything in the vault that fits `query`, the likeliest first. With nothing typed, the notes changed last.
+pub fn State.look_up(s: State, query: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let typed = query.trim()
+    if typed.is_empty() {
+        let here = s.tabs[s.active].path.clone()
+        for i in recent(s, 8) { if s.index.files[i].path != here { out.push(.File(s.index.files[i].path.clone())) } }
+        return out
+    }
+    let words = small_words(typed)
+    // Names with all the words in them, or else ones that come close.
+    let names = rank([(bloodmark.core.strip_md(f.path), f.path.clone()) for f in s.index.files], typed)
+    let close: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for n in names {
+        if has_all(n.0, words) { if seen.len() < 5 { let _ = seen.insert(n.1.clone()); out.push(.File(n.1.clone())) } } else if close.len() < 3 { close.push(n.1.clone()) }
+    }
+    if out.is_empty() { for path in close { let _ = seen.insert(path.clone()); out.push(.File(path.clone())) } }
+    let heads: Vec<(str, u64)> = []
+    for i in 0..s.index.files.len() {
+        let f = s.index.files[i]
+        if !f.note { continue }
+        for h in s.index.notes[i].headings {
+            // A note that starts with its own name is found by that already.
+            if heads.len() >= 3 || !has_all(h.text, words) || std.text.eq_ignore_ascii_case(h.text, f.name) { continue }
+            heads.push((f.path.clone(), h.line))
+            out.push(.Head { path: f.path.clone(), line: h.line, text: h.text.clone() })
+        }
+    }
+    // One letter is in every note.
+    if typed.len() > 1 {
+        let hits = s.index.search(typed)
+        hits.sort_by { a, b => s.index.files[b.file].modified.cmp(s.index.files[a.file].modified) }
+        let lines: u64 = 0
+        let also: Vec<str> = []
+        for h in hits {
+            let path = s.index.files[h.file].path
+            // Found by a tag or a property.
+            if h.lines.is_empty() { if also.len() < 5 && !seen.contains(path) { also.push(path.clone()) }; continue }
+            if lines >= 5 { continue }
+            for at in h.lines {
+                if heads.contains((path.clone(), at)) { continue }
+                let (text, from, to) = snippet(s.index.line_text(h.file, at), words)
+                out.push(.Line { path: path.clone(), line: at, text: move text, from, to })
+                lines += 1
+                break
+            }
+        }
+        if out.is_empty() { for path in also { out.push(.File(path.clone())) } }
+    }
+    let bare = if typed.starts_with("#") { bloodmark.core.cut(typed, 1, typed.len()) } else { typed.clone() }
+    let tags: u64 = 0
+    for t in s.index.tags() { if tags < 2 && !bare.is_empty() && has_all(t.0, small_words(bare)) { out.push(.Tag { name: t.0.clone(), count: t.1 }); tags += 1 } }
+    let commands: u64 = 0
+    for c in COMMANDS { if commands < 3 && c.1 != SPOT && has_all(c.0, words) { out.push(.Command(c.0.clone())); commands += 1 } }
+    for p in s.config.ours { for c in p.commands { if commands < 3 && has_all("${p.name}: $c", words) { out.push(.Command("${p.name}: $c")); commands += 1 } } }
+    if valid_name(typed) {
+        let there = false
+        for f in s.index.files { if std.text.eq_ignore_ascii_case(f.name, typed) { there = true } }
+        if !there { out.push(.Create(typed.clone())) }
+    }
+    out
+}
+
+/// Goes to what is picked. With nothing found the box stays.
+fn take_found(mut s: State) {
+    if s.pick >= s.found.len() { return }
+    let what = s.found[s.pick].clone()
+    s.modal = .None
+    s.found = []
+    match move what {
+        .File(path) => update(mut s, .Open { path: move path, tab: false })
+        .Head { path, line, .. } | .Line { path, line, .. } => update(mut s, .GoLine { path: move path, line })
+        .Tag { name, .. } => update(mut s, .SearchTag(move name))
+        .Command(name) => run_command(mut s, name)
+        // No note has this name, so its place is free.
+        .Create(name) => s.jobs.push(.Create { path: "$name.md", text: "" })
+    }
+}
+
+pub fn spot_id() -> ui.Id { ui.key("window").child("spot").child("card").child("ask").child("query") }
+
+const SPOT_ROW: f32 = 32.0
+const SPOT_HEAD: f32 = 30.0
+
+/// How tall row `i` is, with the name of its group when it is the first of one or of the list.
+priv fn spot_height(s: State, i: u64, first: u64) -> f32 {
+    let typed = !s.query.trim().is_empty()
+    if i == first || s.found[i].group(typed) != s.found[i - 1].group(typed) { SPOT_ROW + SPOT_HEAD } else { SPOT_ROW }
+}
+
+fn draw_spot(s: State, mut v: ui.View<Msg>, look: Look) {
+    let size = v.vp()
+    let wide = std.num.clamp<f32>(size.w - 80.0, 320.0, 680.0)
+    let top = std.num.max<f32>(size.h * 0.15, 48.0)
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, if s.dark { 0.5 } else { 0.22 })) })
+    let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.5 })
+    let typed = !s.query.trim().is_empty()
+    // Only as many as fit are shown, moved along so that the picked one is among them.
+    let room = std.num.max<f32>(size.h - top - 60.0 - DOCK_H - 40.0, SPOT_ROW + SPOT_HEAD)
+    let first: u64 = 0
+    let pick = std.num.min(s.pick, std.num.max(s.found.len(), 1) - 1)
+    while first < pick {
+        let sum: f32 = 0.0
+        for i in first..=pick { sum += spot_height(s, i, first) }
+        if sum <= room { break }
+        first += 1
+    }
+    v.col("spot", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, style: shade, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Dismiss)
+        v.col("card", ui.Box { w: .Fixed(wide), gap: 0.0, style: card }) { mut v =>
+            v.row("ask", ui.Box { h: .Fixed(60.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                glyph(mut v, "i", "search", 20.0, look.accent)
+                let st = v.style(ui.Style { bg: .Some(look.card), color: .Some(if s.query.is_empty() { look.faint } else { look.text }), caret_ink: .Some(look.accent), pad: ui.Insets.xy(8.0, 6.0), font: ui.Font.sized(20.0, FACE_TEXT) })
+                v.field("query", "search everything", s.query, ui.FieldSpec { style: st, w: .Fixed(wide - 64.0), h: .Fixed(44.0) }) { move q => .Query(move q) }
+                v.on_key(.Down, ui.Mods {}, .Pick { down: true })
+                v.on_key(.Up, ui.Mods {}, .Pick { down: false })
+                v.on_key(.Enter, ui.Mods {}, .Accept)
+                v.on_key(.Escape, ui.Mods {}, .Dismiss)
+                // The keys that open the box put it away too.
+                for b in s.bindings() { if COMMANDS[b.1].1 == SPOT { if chord_keys(b.0) is .Some(k) { v.on_key(k.0, k.1, .Dismiss) } } }
+            }
+            if s.found.is_empty() {
+                if typed { v.row("none", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v => label(mut v, "t", "nothing matches.", 13.0, FACE_TEXT, look.faint) } }
+                return
+            }
+            v.stack("under", ui.Box { h: .Fixed(1.0) }) { mut v => paint_box(mut v, 0.0, 0.0, wide, 1.0, look.line, 0.0) }
+            v.col("found", ui.Box { w: .Fixed(wide), gap: 0.0, pad: ui.Insets { left: 10.0, top: 4.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+                let used: f32 = 0.0
+                for i in first..s.found.len() {
+                    let h = spot_height(s, i, first)
+                    if used + h > room { break }
+                    used += h
+                    if h > SPOT_ROW { v.row("g$i", ui.Box { h: .Fixed(SPOT_HEAD), align: .End, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 5.0 } }) { mut v => label(mut v, "t", s.found[i].group(typed), 12.0, FACE_LABEL, look.faint) } }
+                    spot_row(s, mut v, look, i, i == pick, wide - 20.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn spot_row(s: State, mut v: ui.View<Msg>, look: Look, at: u64, on: bool, wide: f32) {
+    let st = v.style(ui.Style { radius: 2.0, bg: if on { .Some(look.hover) } else { .None }, hover_bg: .Some(look.hover) })
+    // The words on the left, what matched in them, and where it is on the right.
+    let (from, to): (u64, u64) = (0, 0)
+    let tail = ""
+    let text: str = match s.found[at] {
+        .File(path) => { tail = bloodmark.core.folder_of(path); if bloodmark.core.is_note_path(path) { bare_name(path) } else { bloodmark.core.base_name(path) } }
+        .Head { path, text, .. } => { tail = bare_name(path); text.clone() }
+        .Line { path, text, from: a, to: b, .. } => { tail = bare_name(path); from = a; to = b; text.clone() }
+        .Tag { name, count } => { tail = if count == 1 { "1 note" } else { "$count notes" }; "#$name" }
+        .Command(name) => { for c in COMMANDS { if c.0 == name { tail = s.key_note(c.1) } }; soft(name) }
+        .Create(name) => name.clone()
+    }
+    v.row_ix(at, ui.Box { h: .Fixed(SPOT_ROW), align: .Center, gap: 0.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.on_click(.Choose(at))
+        let face = if on { FACE_STRONG } else { FACE_TEXT }
+        let shown = fit(mut v, text, 13.5, face, wide * 0.7)
+        if on {
+            let w = v.measure_text(shown, ui.Font.sized(13.5, face))
+            stamp(mut v, 3.0, 5.0, w + 10.0, 22.0, look.fill)
+            label(mut v, "t", shown, 13.5, face, look.on_fill)
+        } else if to > from && to <= shown.len() && bloodmark.core.cut(shown, 0, to) == bloodmark.core.cut(text, 0, to) {
+            label(mut v, "a", bloodmark.core.cut(shown, 0, from), 13.5, face, look.muted)
+            label(mut v, "b", bloodmark.core.cut(shown, from, to), 13.5, FACE_STRONG, look.accent)
+            label(mut v, "c", bloodmark.core.cut(shown, to, shown.len()), 13.5, face, look.muted)
+        } else {
+            label(mut v, "t", shown, 13.5, face, if s.found[at] is .Line { .. } { look.muted } else { look.text })
+        }
+        v.space()
+        if !tail.is_empty() { let end = fit(mut v, tail, 12.0, FACE_TEXT, wide * 0.24); label(mut v, "n", end, 12.0, FACE_TEXT, look.faint) }
+    }
+    v.describe_click_label(text)
+}

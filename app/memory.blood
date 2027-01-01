@@ -1,0 +1,204 @@
+/// What bloodmark remembers about a vault between runs: its panes and tabs, what is folded, and
+/// its own settings. It lives in bloodmark's own folder, never in the vault.
+namespace bloodmark.app
+
+@derive(std.Json, Eq, Show)
+pub struct KeptTab {
+    pub path: str = ""
+    pub graph: bool = false
+    pub pane: u64 = 0
+    pub seen: u64 = 0
+    pub mode: Mode = .Live
+    pub caret: u64 = 0
+    pub scroll: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeptPane {
+    pub id: u64
+    pub tall: f64 = 1.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeptColumn {
+    pub wide: f64 = 1.0
+    pub panes: Vec<KeptPane> = []
+}
+
+/// A folded line, with its words so that a note changed elsewhere doesn't fold the wrong one.
+@derive(std.Json, Eq, Show)
+pub struct KeptFold {
+    pub path: str
+    pub at: Vec<u64> = []
+    pub lines: Vec<str> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TypePick {
+    pub key: str
+    pub kind: str
+}
+
+/// Settings made in bloodmark. An empty one follows Obsidian's.
+@derive(std.Json, Eq, Show)
+pub struct Prefs {
+    pub theme: str = ""
+    pub title: str = ""
+    pub props: str = ""
+    /// Text keeps to a readable width.
+    pub narrow: bool = true
+    pub keys: Vec<KeyChoice> = []
+    /// The order of files, by Obsidian's name for it.
+    pub sort: str = "alphabetical"
+    /// Bookmarks made here, and ones of Obsidian's that were taken off here.
+    pub marks: Vec<Bookmark> = []
+    pub unmarked: Vec<str> = []
+    /// The size of everything in the window, in percent.
+    pub zoom: u64 = 100
+    /// The theme picked here, or empty for the one Obsidian uses.
+    pub css: str = ""
+    /// The sheet last printed on.
+    pub paper: str = ""
+    /// Link cards on a canvas show the page they lead to, which takes going online.
+    pub web: bool = false
+    /// Earlier versions of notes are kept.
+    pub history: bool = true
+    /// The size of a note's text, in points.
+    pub text: u64 = 16
+    /// Types given to properties here.
+    pub types: Vec<TypePick> = []
+    /// Folders and notes set here in place of the vault's own.
+    pub places: Vec<PlacePick> = []
+    /// Typing `/` offers commands.
+    pub slash: str = ""
+    /// A pinch sizes a note's text.
+    pub pinch: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Memory {
+    pub vault: str = ""
+    pub tabs: Vec<KeptTab> = []
+    pub cols: Vec<KeptColumn> = []
+    pub active: u64 = 0
+    pub left: bool = true
+    pub right: bool = true
+    pub left_pane: LeftPane = .Files
+    pub right_pane: RightPane = .Backlinks
+    pub open_folders: Vec<str> = []
+    pub folded: Vec<str> = []
+    pub folds: Vec<KeptFold> = []
+    pub prefs: Prefs = Prefs {}
+}
+
+/// The file for `vault` in bloodmark's folder `home`.
+pub fn memory_file(home: str, vault: str) -> str { "$home/vaults/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(vault)))}.json" }
+
+fn State.memory(s: State) -> Memory {
+    let m = Memory { vault: s.vault.clone(), active: s.active, left: s.left, right: s.right, left_pane: s.left_pane, right_pane: s.right_pane, prefs: s.prefs.clone() }
+    for t in s.tabs { m.tabs.push(KeptTab { path: t.path.clone(), graph: t.graph, pane: t.pane, seen: t.seen, mode: t.mode, caret: t.buf.caret, scroll: t.scroll.to_f64() }) }
+    for c in s.cols { m.cols.push(KeptColumn { wide: c.wide.to_f64(), panes: [KeptPane { id: p.id, tall: p.tall.to_f64() } for p in c.panes] }) }
+    for f in s.open_folders.items_view() { m.open_folders.push(f.clone()) }
+    for f in s.folded.items_view() { m.folded.push(f.clone()) }
+    s.folds.for_each { path, f =>
+        if !f.at.is_empty() {
+            let k = KeptFold { path: path.clone() }
+            for a in f.at { k.at.push(a); k.lines.push(line_from(f.text, a)) }
+            m.folds.push(move k)
+        }
+    }
+    m
+}
+
+priv fn line_from(text: str, at: u64) -> str {
+    if at > text.len() || !text.is_char_boundary(at) { return "" }
+    bloodmark.core.cut(text, at, bloodmark.core.find_at(text, "\n", at) ?? text.len())
+}
+
+/// Reads what was remembered. The settings count at once; `reopen` puts the tabs back later.
+pub fn recall(mut s: State) -> Option<Memory> needs { std.sys.Fs } {
+    if s.memory_path.is_empty() { return .None }
+    let text = std.sys.Fs.read_text(s.memory_path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let m = std.json.decode<Memory>(text) catch { std.json.Bad { .. } => return .None }
+    if m.vault != s.vault { return .None }
+    s.prefs = m.prefs.clone()
+    .Some(move m)
+}
+
+/// Writes down anything that changed since the last time.
+pub fn remember(mut s: State) needs { std.sys.Fs } {
+    // Before the vault is read there is nothing on screen worth remembering.
+    if s.memory_path.is_empty() || !s.ready { return }
+    let text = std.json.encode(s.memory())
+    if text == s.memory_seen { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(s.memory_path) catch { std.NotFound { .. } => return })?
+        std.sys.Fs.write_atomic(s.memory_path, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { path, .. } => say(mut s, "Couldn't remember the open notes in $path") }
+    s.memory_seen = move text
+}
+
+/// Lets bloodmark's own settings stand over Obsidian's.
+fn apply_prefs(mut s: State) {
+    // bloodmark's own colours are dark until told otherwise, whatever Obsidian is set to.
+    if !s.prefs.theme.is_empty() { s.config.dark = s.prefs.theme == "dark" } else if s.blood() { s.config.dark = true }
+    if !s.prefs.title.is_empty() { s.config.title = s.prefs.title == "on" }
+    if !s.prefs.slash.is_empty() { s.config.slash = s.prefs.slash == "on" }
+    if !s.prefs.pinch.is_empty() { s.config.pinch = s.prefs.pinch == "on" }
+    if !s.prefs.props.is_empty() { s.config.props = s.prefs.props.clone() }
+    apply_places(mut s)
+}
+
+/// Puts panes, tabs, sidebars and folds back. Notes that are gone are left out.
+pub fn reopen(mut s: State, m: Memory) {
+    s.left = m.left
+    s.right = m.right
+    s.left_pane = m.left_pane
+    s.right_pane = m.right_pane
+    for f in m.open_folders { let _ = s.open_folders.insert(f.clone()) }
+    for f in m.folded { let _ = s.folded.insert(f.clone()) }
+    for f in m.folds {
+        let .Some(file) = s.index.find_path(f.path) else { continue }
+        let text = s.index.texts[file].clone()
+        let at: Vec<u64> = []
+        for i in 0..std.num.min(f.at.len(), f.lines.len()) { if line_from(text, f.at[i]) == f.lines[i] && !f.lines[i].is_empty() { at.push(f.at[i]) } }
+        if !at.is_empty() { s.folds.insert(f.path.clone(), Folds { text: move text, at: move at }) }
+    }
+    let ids: Set<u64> = Set.new()
+    let cols: Vec<Column> = []
+    for c in m.cols {
+        let panes: Vec<Pane> = []
+        for p in c.panes { if ids.insert(p.id) { panes.push(Pane { id: p.id, tall: sane(p.tall) }); s.next_pane = std.num.max(s.next_pane, p.id + 1) } }
+        if !panes.is_empty() { cols.push(Column { wide: sane(c.wide), panes: move panes }) }
+    }
+    let tabs: Vec<Tab> = []
+    let active: u64 = 0
+    for i in 0..m.tabs.len() {
+        let k = m.tabs[i]
+        if !ids.contains(k.pane) { continue }
+        let t = Tab.empty()
+        t.pane = k.pane
+        t.seen = k.seen
+        s.stamp = std.num.max(s.stamp, k.seen)
+        if k.graph { t.graph = true } else if !k.path.is_empty() {
+            let .Some(file) = s.index.find_path(k.path) else { continue }
+            t.path = k.path.clone()
+            t.buf = bloodmark.core.Buffer.new(s.index.texts[file].clone())
+            t.base = s.index.texts[file].clone()
+            t.mode = k.mode
+            if k.caret <= t.buf.text.len() && t.buf.text.is_char_boundary(k.caret) { t.buf.place(k.caret, false) }
+            t.scroll = std.num.max<f32>(k.scroll.to_f32(), 0.0)
+        }
+        if i == m.active { active = tabs.len() }
+        tabs.push(move t)
+    }
+    if tabs.is_empty() || cols.is_empty() { return }
+    s.tabs = move tabs
+    s.cols = move cols
+    s.active = active
+    prune_panes(mut s)
+    s.rev += 1
+}
+
+/// A share of the window from a file that anyone may have edited.
+priv fn sane(x: f64) -> f32 { if x > 0.01 && x < 100.0 { x.to_f32() } else { 1.0 } }

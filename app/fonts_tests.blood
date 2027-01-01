@@ -1,0 +1,51 @@
+namespace bloodmark.app
+
+fn packed(fonts: Vec<(str, str)>) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for f in fonts {
+        raw.push_u16_le(f.0.len().to_u16())
+        raw.push_bytes(std.bytes.of_str(f.0))
+        raw.push_u32_le(f.1.len().to_u32())
+        raw.push_bytes(std.bytes.of_str(f.1))
+    }
+    std.compress.zstd.compress(raw.view_of())
+}
+
+test "packed fonts are unpacked once into the cache" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/res")?
+        std.sys.Fs.write_atomic("/res/fonts.zst", packed([("A.ttf", "aa"), ("B.ttf", "bb")]))?
+        let dir = unpack_fonts("/res/fonts.zst", "/cache/fonts")?
+        assert !dir.is_empty()
+        assert std.sys.Fs.read_text("$dir/A.ttf")? == "aa" && std.sys.Fs.read_text("$dir/B.ttf")? == "bb"
+        assert unpack_fonts("/res/fonts.zst", "/cache/fonts")? == dir
+    }
+}
+
+test "a damaged archive gives no folder" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/res")?
+        std.sys.Fs.write_atomic("/res/fonts.zst", std.bytes.of_str("not zstd"))?
+        assert unpack_fonts("/res/fonts.zst", "/cache/fonts")?.is_empty()
+    }
+}
+
+test "the bundled archive holds every font" {
+    provide { std.sys.SystemFs } {
+        let blob = std.sys.Fs.read("fonts/fonts.zst")?
+        let zip = std.compress.zstd.decompress(blob.view_of(), 32_000_000) catch { _ => { assert false; return } }
+        let data = zip.view_of()
+        let at: u64 = 0
+        let names: Vec<str> = []
+        while at + 2 <= data.len() {
+            let n = data[at].to_u64() | (data[at + 1].to_u64() << 8)
+            at += 2
+            names.push(std.bytes.to_str(data[at..at + n])?)
+            at += n
+            let len = data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+            at += 4 + len
+            assert at <= data.len()
+        }
+        assert names == ["OpenMonoKinky-Regular.ttf", "OpenMonoKinky-Medium.ttf", "OpenMonoKinky-Bold.ttf", "OpenMonoKinky-Italic.ttf", "OpenMonoKinky-BoldItalic.ttf", "OpenMonoKinky-CondensedMedium.ttf", "Anton-Regular.ttf"]
+    }
+}

@@ -1,0 +1,312 @@
+/// Commands and the keys that run them: bloodmark's defaults, then the vault's own
+/// `.obsidian/hotkeys.json`, then what was changed in bloodmark's settings.
+namespace bloodmark.app
+
+/// The keys chosen for one command, by Obsidian's id for it. None at all switches its keys off.
+@derive(std.Json, Eq, Show)
+pub struct KeyChoice {
+    pub id: str
+    pub chords: Vec<str>
+}
+
+/// Every command: its name, Obsidian's id for it, and its usual keys as `cmd shift f`.
+pub const COMMANDS: [(str, str, str); 93] = [
+    ("Open quick switcher", "switcher:open", "cmd o"),
+    ("Open command palette", "command-palette:open", "cmd p"),
+    ("Open settings", "app:open-settings", "cmd ,"),
+    ("Create new note", "file-explorer:new-file", "cmd n"),
+    ("Open today's daily note", "daily-notes", ""),
+    ("Insert template", "insert-template", ""),
+    ("Open graph view", "graph:open", "cmd g"),
+    ("Open local graph", "graph:open-local", ""),
+    ("Start graph time-lapse", "graph:animate", ""),
+    ("Search current file", "editor:open-search", "cmd f"),
+    ("Search and replace in current file", "editor:open-search-replace", "cmd opt f"),
+    ("Search in all files", "global-search:open", "cmd shift f"),
+    ("Search everything", "bloodmark:search-everything", ""),
+    ("Create new canvas", "canvas:new-file", ""),
+    ("Create new base", "bases:new-file", ""),
+    ("Create new folder", "file-explorer:new-folder", ""),
+    ("Move file to another folder", "file-explorer:move-file", ""),
+    ("Make a copy of the current file", "file-explorer:duplicate-file", ""),
+    ("Reveal file in Finder", "open-with-default-app:show", ""),
+    ("Add file property", "markdown:add-metadata-property", "cmd ;"),
+    ("Toggle reading view", "markdown:toggle-preview", "cmd e"),
+    ("Toggle Live Preview/Source mode", "editor:toggle-source", ""),
+    ("Rename file", "workspace:edit-file-title", "f2"),
+    ("Delete current file", "app:delete-file", ""),
+    ("Save current file", "editor:save-file", "cmd s"),
+    ("Toggle left sidebar", "app:toggle-left-sidebar", ""),
+    ("Toggle right sidebar", "app:toggle-right-sidebar", ""),
+    ("Show backlinks", "backlink:open", ""),
+    ("Show outline", "outline:open", ""),
+    ("Show file properties", "properties:open-local", ""),
+    ("Show tags", "tag-pane:open", ""),
+    ("Show calendar", "calendar:open", ""),
+    ("Show plugins", "bloodmark:plugins", ""),
+    ("Toggle light/dark mode", "theme:toggle-light-dark", ""),
+    ("New tab", "workspace:new-tab", "cmd t"),
+    ("Close current tab", "workspace:close", "cmd w"),
+    ("Undo close tab", "workspace:undo-close-pane", "cmd shift t"),
+    ("Go to next tab", "workspace:next-tab", "ctrl tab"),
+    ("Go to previous tab", "workspace:previous-tab", "ctrl shift tab"),
+    ("Navigate back", "app:go-back", "cmd opt left"),
+    ("Navigate forward", "app:go-forward", "cmd opt right"),
+    ("Split right", "workspace:split-vertical", ""),
+    ("Split down", "workspace:split-horizontal", ""),
+    ("Focus on tab group to the left", "editor:focus-left", ""),
+    ("Focus on tab group to the right", "editor:focus-right", ""),
+    ("Focus on tab group above", "editor:focus-top", ""),
+    ("Focus on tab group below", "editor:focus-bottom", ""),
+    ("Toggle fold on the current line", "editor:toggle-fold", ""),
+    ("Fold all headings and lists", "editor:fold-all", ""),
+    ("Unfold all headings and lists", "editor:unfold-all", ""),
+    ("Show bookmarks", "bookmarks:open", ""),
+    ("Bookmark current file", "bookmarks:bookmark-current-view", ""),
+    ("Show outgoing links", "outgoing-links:open", ""),
+    ("Open random note", "random-note", ""),
+    ("Reveal current file in navigation", "file-explorer:reveal-active-file", ""),
+    ("Collapse all folders", "bloodmark:collapse-folders", ""),
+    ("Toggle bold", "editor:toggle-bold", "cmd b"),
+    ("Toggle italic", "editor:toggle-italics", "cmd i"),
+    ("Toggle strikethrough", "editor:toggle-strikethrough", ""),
+    ("Toggle highlight", "editor:toggle-highlight", ""),
+    ("Toggle code", "editor:toggle-code", ""),
+    ("Toggle inline math", "editor:toggle-inline-math", ""),
+    ("Toggle comment", "editor:toggle-comments", "cmd /"),
+    ("Toggle checkbox status", "editor:toggle-checklist-status", "cmd l"),
+    ("Toggle bullet list", "editor:toggle-bullet-list", ""),
+    ("Toggle numbered list", "editor:toggle-numbered-list", ""),
+    ("Toggle blockquote", "editor:toggle-blockquote", ""),
+    ("Set as heading 1", "editor:set-heading-1", ""),
+    ("Set as heading 2", "editor:set-heading-2", ""),
+    ("Set as heading 3", "editor:set-heading-3", ""),
+    ("Set as heading 4", "editor:set-heading-4", ""),
+    ("Set as heading 5", "editor:set-heading-5", ""),
+    ("Set as heading 6", "editor:set-heading-6", ""),
+    ("Insert callout", "editor:insert-callout", ""),
+    ("Insert code block", "editor:insert-codeblock", ""),
+    ("Insert math block", "editor:insert-mathblock", ""),
+    ("Insert table", "editor:insert-table", ""),
+    ("Insert horizontal rule", "editor:insert-horizontal-rule", ""),
+    ("Insert footnote", "editor:insert-footnote", ""),
+    ("Add internal link", "editor:insert-wikilink", ""),
+    ("Insert Markdown link", "editor:insert-link", "cmd k"),
+    ("Move line up", "editor:swap-line-up", ""),
+    ("Move line down", "editor:swap-line-down", ""),
+    ("Delete paragraph", "editor:delete-paragraph", "cmd d"),
+    ("Change theme", "theme:switch", ""),
+    ("Export to PDF", "workspace:export-pdf", ""),
+    ("Open version history", "file-recovery:open", ""),
+    ("Open another vault", "app:open-vault", ""),
+    ("Create new unique note", "zk-prefixer", ""),
+    ("Extract current selection", "note-composer:split-file", ""),
+    ("Zoom in", "window:zoom-in", "cmd ="),
+    ("Zoom out", "window:zoom-out", "cmd -"),
+    ("Reset zoom", "window:reset-zoom", "cmd 0"),
+]
+
+/// Search plugins that open a box over the window. Their keys open bloodmark's own instead.
+const STAND_INS: [(str, str); 2] = [("omnisearch:show-modal", SPOT), ("vault-search:open-search", SPOT)]
+
+const NAMED: [(str, str, str); 12] = [
+    ("tab", "Tab", "Tab"), ("enter", "Enter", "↩"), ("backspace", "Backspace", "⌫"), ("delete", "Delete", "⌦"), ("space", " ", "Space"),
+    ("home", "Home", "Home"), ("end", "End", "End"), ("pageup", "PageUp", "Page Up"), ("pagedown", "PageDown", "Page Down"),
+    ("left", "ArrowLeft", "←"), ("right", "ArrowRight", "→"), ("up", "ArrowUp", "↑"),
+]
+
+/// Reads a chord as the toolkit has it, or nothing when it isn't one.
+fn chord_keys(chord: str) -> Option<(ui.KeyIn, ui.Mods)> {
+    let m = ui.Mods {}
+    let key = ""
+    for part in chord.split(" ") {
+        match part { "cmd" => m.cmd = true, "shift" => m.shift = true, "opt" => m.opt = true, "ctrl" => m.ctrl = true, _ => key = part.clone() }
+    }
+    let k: ui.KeyIn = match key {
+        "" => return .None
+        "tab" => .Tab
+        "enter" => .Enter
+        "backspace" => .Backspace
+        "delete" => .Delete
+        "space" => .Space
+        "home" => .Home
+        "end" => .End
+        "pageup" => .PageUp
+        "pagedown" => .PageDown
+        "left" => .Left
+        "right" => .Right
+        "up" => .Up
+        "down" => .Down
+        _ => {
+            if key.len() > 1 && key.byte(0) == 'f' && key.byte(1) >= '0' && key.byte(1) <= '9' {
+                let n = std.num.parse_u64(bloodmark.core.cut(key, 1, key.len())) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+                if n == 0 || n > 20 { return .None }
+                .F { n: n.to_u8() }
+            } else {
+                if std.text.grapheme_count(key) != 1 { return .None }
+                let ch: u32 = 0
+                for c in key.chars() { let code: u32 = c; if ch == 0 { ch = code } }
+                .Char { ch }
+            }
+        }
+    }
+    .Some((k, m))
+}
+
+/// The chord a pressed key makes. Nothing for one that would get in the way of typing.
+fn chord_of(key: ui.KeyIn, m: ui.Mods) -> Option<str> {
+    let name: str = match key {
+        .Tab => "tab"
+        .Enter => "enter"
+        .Backspace => "backspace"
+        .Delete => "delete"
+        .Space => "space"
+        .Home => "home"
+        .End => "end"
+        .PageUp => "pageup"
+        .PageDown => "pagedown"
+        .Left => "left"
+        .Right => "right"
+        .Up => "up"
+        .Down => "down"
+        .F { n } => "f$n"
+        .Char { ch } => {
+            if ch <= 32 || ch >= 127 { return .None }
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            let one = ""
+            one.push_char(std.text.Char(c))
+            move one
+        }
+        _ => return .None
+    }
+    if !m.cmd && !m.ctrl && !m.opt && !(key is .F { .. }) { return .None }
+    .Some(chord(m, name))
+}
+
+priv fn chord(m: ui.Mods, name: str) -> str { "${if m.cmd { "cmd " } else { "" }}${if m.ctrl { "ctrl " } else { "" }}${if m.opt { "opt " } else { "" }}${if m.shift { "shift " } else { "" }}$name" }
+
+/// A chord the way menus write it: `⌘ ⇧ F`.
+pub fn chord_words(chord: str) -> str {
+    let out: Vec<str> = []
+    for part in chord.split(" ") {
+        let sign: str = match part { "cmd" => "⌘", "shift" => "⇧", "opt" => "⌥", "ctrl" => "⌃", "down" => "↓", "" => continue, _ => std.text.ascii_upper_str(part) }
+        for n in NAMED { if n.0 == part { sign = n.2.clone() } }
+        out.push(move sign)
+    }
+    std.text.join(out, " ")
+}
+
+/// Reads `hotkeys.json`: `{"id": [{"modifiers": ["Mod"], "key": "O"}]}`.
+fn read_hotkeys(doc: std.json.Value) -> Vec<KeyChoice> {
+    let out: Vec<KeyChoice> = []
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let chords: Vec<str> = []
+            if values[i] is .List { items } {
+                for n in 0..items.len() {
+                    let it: view std.json.Value = items[n]
+                    let m = ui.Mods {}
+                    if it.get_view("modifiers") is .Some(all) {
+                        if all is .List { items: names } { for j in 0..names.len() { match names[j].as_str() ?? "" { "Mod" | "Meta" => m.cmd = true, "Shift" => m.shift = true, "Alt" => m.opt = true, "Ctrl" => m.ctrl = true, _ => {} } } }
+                    }
+                    let key = member(it, "key", "")
+                    let name = std.text.ascii_lower_str(key)
+                    if key == "ArrowDown" { name = "down" }
+                    for n in NAMED { if n.1 == key { name = n.0.clone() } }
+                    let made = chord(m, name)
+                    if chord_keys(made) is .Some(_) { chords.push(move made) }
+                }
+            }
+            let id = keys[i].clone()
+            for a in STAND_INS { if a.0 == id { id = a.1.clone() } }
+            // Two plugins may stand in for the same command.
+            let have = false
+            for o in mut out { if o.id == id { have = true; for c in chords { o.chords.push(c.clone()) } } }
+            if !have { out.push(KeyChoice { id: move id, chords: move chords }) }
+        }
+    }
+    out
+}
+
+/// The keys of command `at` in `COMMANDS`.
+pub fn State.chords(s: State, at: u64) -> Vec<str> {
+    for k in s.prefs.keys { if k.id == COMMANDS[at].1 { return k.chords.clone() } }
+    for k in s.config.keys { if k.id == COMMANDS[at].1 { return k.chords.clone() } }
+    if COMMANDS[at].2.is_empty() { [] } else { [COMMANDS[at].2.clone()] }
+}
+
+/// Every chord and the command it runs. A key given on purpose wins over another command's usual one.
+pub fn State.bindings(s: State) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let used: Set<str> = Set.new()
+    for pass in 0..2 {
+        for i in 0..COMMANDS.len() {
+            let chosen = false
+            for k in s.prefs.keys { if k.id == COMMANDS[i].1 { chosen = true } }
+            for k in s.config.keys { if k.id == COMMANDS[i].1 { chosen = true } }
+            if chosen != (pass == 0) { continue }
+            for c in s.chords(i) { if used.insert(c.clone()) { out.push((c.clone(), i)) } }
+        }
+    }
+    out
+}
+
+/// Changes the keys of one command in bloodmark's own settings. `.None` goes back to the vault's.
+fn set_chords(mut s: State, at: u64, chords: Option<Vec<str>>) {
+    let id = COMMANDS[at].1.clone()
+    let kept: Vec<KeyChoice> = [k.clone() for k in s.prefs.keys if k.id != id]
+    if chords is .Some(c) { kept.push(KeyChoice { id: move id, chords: c.clone() }) }
+    s.prefs.keys = move kept
+}
+
+/// Gives `chord` to command `at`, taking it from any other that has it.
+fn give_chord(mut s: State, at: u64, chord: str) {
+    for i in 0..COMMANDS.len() {
+        let have = s.chords(i)
+        if i != at && have.contains(chord) { set_chords(mut s, i, .Some([c.clone() for c in have if c != chord])) }
+    }
+    let mine = s.chords(at)
+    if !mine.contains(chord) { mine.push(chord.clone()) }
+    set_chords(mut s, at, .Some(move mine))
+}
+
+/// What a command does to the words being written, if that is what it is for.
+fn act_for(name: str) -> Option<Act> {
+    match name {
+        "Toggle bold" => .Some(.Wrap("**"))
+        "Toggle italic" => .Some(.Wrap("*"))
+        "Toggle strikethrough" => .Some(.Wrap("~~"))
+        "Toggle highlight" => .Some(.Wrap("=="))
+        "Toggle code" => .Some(.Wrap("`"))
+        "Toggle inline math" => .Some(.Wrap("$$"))
+        "Toggle comment" => .Some(.Wrap("%%"))
+        "Toggle checkbox status" => .Some(.Check)
+        "Toggle bullet list" => .Some(.Shape("- "))
+        "Toggle numbered list" => .Some(.Shape("1. "))
+        "Toggle blockquote" => .Some(.Shape("> "))
+        "Set as heading 1" => .Some(.Shape("# "))
+        "Set as heading 2" => .Some(.Shape("## "))
+        "Set as heading 3" => .Some(.Shape("### "))
+        "Set as heading 4" => .Some(.Shape("#### "))
+        "Set as heading 5" => .Some(.Shape("##### "))
+        "Set as heading 6" => .Some(.Shape("###### "))
+        "Insert callout" => .Some(.Around { before: "> [!note] ", after: "\n> " })
+        "Insert code block" => .Some(.Around { before: "```\n", after: "\n```" })
+        "Insert math block" => .Some(.Around { before: "$$$$\n", after: "\n$$$$" })
+        "Insert table" => .Some(.Around { before: "| ", after: " |  |\n| --- | --- |\n|  |  |" })
+        "Insert horizontal rule" => .Some(.Insert("\n---\n"))
+        "Insert footnote" => .Some(.Footnote)
+        "Add internal link" => .Some(.Around { before: "[[", after: "]]" })
+        "Insert Markdown link" => .Some(.Around { before: "[", after: "]()" })
+        "Move line up" => .Some(.Shift { up: true })
+        "Move line down" => .Some(.Shift { up: false })
+        "Delete paragraph" => .Some(.DropLines)
+        _ => .None
+    }
+}
+
+/// `⌘ N` for the first key that runs the command Obsidian calls `id`, or nothing.
+pub fn State.key_note(s: State, id: str) -> str {
+    for b in s.bindings() { if COMMANDS[b.1].1 == id { return chord_words(b.0) } }
+    ""
+}

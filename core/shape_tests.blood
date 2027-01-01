@@ -1,0 +1,107 @@
+namespace bloodmark.core
+
+priv fn buf(text: str, a: u64, z: u64) -> Buffer {
+    let b = Buffer.new(text.clone())
+    b.place(a, false)
+    b.place(z, true)
+    b
+}
+
+test "a mark goes on, changes and comes off" {
+    let b = buf("one", 2, 2)
+    b.shape("- ")
+    assert b.text == "- one" && b.caret == 4 && b.anchor == 4
+    b.shape("# ")
+    assert b.text == "# one"
+    b.shape("## ")
+    assert b.text == "## one" && b.caret == 5
+    b.shape("## ")
+    assert b.text == "one" && b.caret == 2
+    b.shape("- [ ] ")
+    assert b.text == "- [ ] one"
+    b.shape("- ")
+    assert b.text == "- one"
+    let _ = b.undo()
+    assert b.text == "- [ ] one"
+}
+
+test "marks on several lines keep indents, skip empty lines and count" {
+    let b = buf("a\n\n  b\nc", 0, 8)
+    b.shape("1. ")
+    assert b.text == "1. a\n\n  2. b\n3. c"
+    b.shape("1. ")
+    assert b.text == "a\n\n  b\nc"
+    let q = buf("x\n> y", 0, 5)
+    q.shape("> ")
+    assert q.text == "> x\n> y"
+    q.shape("> ")
+    assert q.text == "x\ny"
+    let e = buf("", 0, 0)
+    e.shape("- ")
+    assert e.text == "- " && e.caret == 2
+}
+
+test "lines move up and down and stop at the ends" {
+    let b = buf("one\ntwo\nthree", 5, 5)
+    b.shift_lines(true)
+    assert b.text == "two\none\nthree" && b.caret == 1
+    b.shift_lines(true)
+    assert b.text == "two\none\nthree"
+    b.shift_lines(false)
+    b.shift_lines(false)
+    assert b.text == "one\nthree\ntwo" && b.caret == 11
+    b.shift_lines(false)
+    assert b.text == "one\nthree\ntwo"
+}
+
+test "whole lines go" {
+    let b = buf("one\ntwo\nthree", 5, 5)
+    b.drop_lines()
+    assert b.text == "one\nthree" && b.caret == 4
+    b.drop_lines()
+    assert b.text == "one" && b.caret == 0
+    b.drop_lines()
+    assert b.text == ""
+    b.drop_lines()
+    assert b.text == ""
+}
+
+test "footnotes count on and stay together at the end" {
+    let b = buf("One two", 3, 3)
+    b.footnote()
+    assert b.text == "One[^1] two\n\n[^1]: " && b.caret == b.text.len()
+    b.insert("first")
+    b.place(11, false)
+    b.footnote()
+    assert b.text == "One[^1] two[^2]\n\n[^1]: first\n[^2]: "
+}
+
+test "blocks start on their own line" {
+    let b = buf("say", 3, 3)
+    b.surround("```\n", "\n```")
+    assert b.text == "say\n```\n\n```" && b.caret == 8
+    let l = buf("see this", 4, 8)
+    l.surround("[[", "]]")
+    assert l.text == "see [[this]]" && l.caret == 10
+}
+
+test "what is being written is recognised" {
+    let ask = [("[[Be", Option<Asking>.Some(.Name(2))), ("[[Ben#Ab", .Some(.Part { name: 2, at: 6 })), ("[[#Ab", .Some(.Part { name: 2, at: 3 })), ("a #ta", .Some(.Tag(3))), ("#ta", .Some(.Tag(1))), ("a#ta", .None), ("# ", .None), ("/fold", .Some(.Slash(1))), ("go /fold al", .Some(.Slash(4))), ("and/or", .None), ("https://x", .None), ("[[Ben]] #", .None), ("plain", .None)]
+    for a in ask {
+        let b = buf(a.0, a.0.len(), a.0.len())
+        assert b.asking() == a.1
+    }
+}
+
+test "mentions are whole words outside links" {
+    assert mentions("Ben met ben and Benny", "Ben") == [(0, 3), (8, 11)]
+    assert mentions("[[Ben]] and `Ben` and [x](Ben)", "Ben").is_empty()
+    assert mentions("x", "x").is_empty() && mentions("Ann Lee!", "ann lee") == [(0, 7)]
+}
+
+test "a footnote is not a link to a note" {
+    let p = parse_inline("a[^1] b^[in] [^x]")
+    assert p.links.len() == 2 && p.links[0].sub == "[^1]" && p.links[0].target.is_empty()
+    assert parse_inline("[^1]: words").links[0].sub == "[^1]:"
+    assert parse_inline("[^not one] x").links.is_empty()
+}

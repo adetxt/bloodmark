@@ -1,0 +1,141 @@
+/// Bookmarks, mentions, file order and the suggestions while writing.
+namespace bloodmark.app
+
+priv fn marked() -> State {
+    let s = State.new("/v")
+    let _ = s.index.put("Ben.md", "---\naliases: [Benny]\n---\nme", 5, 1)
+    let _ = s.index.put("ann.md", "Saw Ben today.\nAlso Benny and [[Ben]].\n```\nBen\n```", 9, 2)
+    let _ = s.index.put("Works/Cara.md", "# Top\n## Low\n#work [[Nobody]] [[ann]] [[ann]]", 7, 3)
+    s.index.link()
+    let doc = std.json.Value.parse("{\"items\":[{\"type\":\"group\",\"title\":\"G\",\"items\":[{\"type\":\"file\",\"path\":\"Ben.md\"},{\"type\":\"search\",\"query\":\"tag:work\"}]},{\"type\":\"file\",\"path\":\"Works/Cara.md\",\"subpath\":\"#Low\",\"title\":\"Low part\"},{\"type\":\"strange\"},{\"type\":\"file\"}]}") catch { std.json.Bad { .. } => .Null }
+    read_marks(doc, 0, mut s.config.marks)
+    s
+}
+
+test "Obsidian's bookmarks are listed, opened and taken off here only" {
+    let s = marked()
+    assert s.marks().len() == 4 && s.marks()[1].depth == 1 && s.marks()[3].name() == "Low part" && s.is_marked("Ben.md") && !s.is_marked("Works/Cara.md")
+    update(mut s, .OpenMark(3))
+    assert s.tabs[0].path == "Works/Cara.md" && s.tabs[0].buf.caret == 9
+    update(mut s, .OpenMark(2))
+    assert s.left_pane == .Search && s.hits.len() == 1
+    update(mut s, .Bookmark("Ben.md"))
+    assert !s.is_marked("Ben.md") && s.marks().len() == 3 && s.config.marks.len() == 4
+    update(mut s, .Bookmark("Ben.md"))
+    assert s.is_marked("Ben.md") && s.prefs.marks.is_empty() && s.prefs.unmarked.is_empty()
+    update(mut s, .Bookmark("ann.md"))
+    assert s.marks().len() == 5 && s.prefs.marks.len() == 1
+    update(mut s, .DropMark(4))
+    assert s.marks().len() == 4 && s.jobs.is_empty()
+}
+
+test "links out of a note are listed once, with the ones that lead nowhere" {
+    let s = marked()
+    update(mut s, .Open { path: "Works/Cara.md", tab: false })
+    let (there, none) = s.outgoing()
+    assert there.len() == 1 && s.index.files[there[0]].path == "ann.md" && none == ["Nobody"]
+}
+
+test "mentions that aren't links are found, and one press links them" {
+    let s = marked()
+    update(mut s, .Open { path: "Ben.md", tab: false })
+    s.sync()
+    assert s.loose.is_empty()
+    update(mut s, .LooseOn)
+    s.sync()
+    assert s.loose.len() == 2 && s.loose[0].line == 0 && s.loose[1].line == 1
+    update(mut s, .LinkLoose(1))
+    assert s.jobs.len() == 1
+    match s.jobs[0].clone() {
+        .Save { path, text, base } => { assert path == "ann.md" && text.contains("Also [[Ben|Benny]] and [[Ben]].") && base.contains("Also Benny and") }
+        _ => { assert false }
+    }
+}
+
+test "files sort the ways Obsidian offers" {
+    let s = marked()
+    let _ = s.index.put("zed.md", "", 1, 9)
+    let names = [("alphabetical", "ann.md Ben.md zed.md"), ("alphabeticalReverse", "zed.md Ben.md ann.md"), ("byModifiedTime", "ann.md Ben.md zed.md"), ("byModifiedTimeReverse", "zed.md Ben.md ann.md"), ("byCreatedTime", "zed.md ann.md Ben.md"), ("byCreatedTimeReverse", "Ben.md ann.md zed.md")]
+    for n in names {
+        update(mut s, .Sort(n.0.clone()))
+        assert std.text.join([r.path.clone() for r in tree(s) if !r.folder], " ") == n.1
+    }
+}
+
+test "tags, headings and commands are offered while writing" {
+    let s = marked()
+    update(mut s, .Open { path: "ann.md", tab: false })
+    let write = [("#wo", "#work"), ("[[Works/Cara#lo", "Low")]
+    for w in write {
+        s.tabs[0].buf = bloodmark.core.Buffer.new(w.0.clone())
+        s.tabs[0].buf.place(w.0.len(), false)
+        assert s.suggest().len() == 1 && s.suggest()[0].0 == w.1
+        update(mut s, .Suggest(0))
+    }
+    assert s.tabs[0].buf.text == "[[Works/Cara#Low]]"
+    s.tabs[0].buf = bloodmark.core.Buffer.new("hi /bullet")
+    s.tabs[0].buf.place(10, false)
+    assert s.suggest().is_empty()
+    update(mut s, .Settings(.Set { name: "slash", to: "on" }))
+    assert s.suggest()[0].0 == "Toggle bullet list"
+    update(mut s, .Suggest(0))
+    assert s.tabs[0].buf.text == "- hi "
+}
+
+test "a random note is never the open one" {
+    let s = marked()
+    update(mut s, .Open { path: "Ben.md", tab: false })
+    let seen: Set<str> = Set.new()
+    for i in 0..40 {
+        let was = s.tabs[0].path.clone()
+        open_random(mut s, 1_700_000_000_000 + i)
+        assert s.tabs[0].path != was
+        let _ = seen.insert(s.tabs[0].path.clone())
+    }
+    assert seen.len() == 3
+    let one = State.new("/v")
+    open_random(mut one, 3)
+    assert !one.notice.is_empty()
+}
+
+test "the command that shows a file opens its folders" {
+    let s = marked()
+    update(mut s, .Open { path: "Works/Cara.md", tab: false })
+    run_command(mut s, "Reveal current file in navigation")
+    assert s.open_folders.contains("Works")
+    run_command(mut s, "Collapse all folders")
+    assert s.open_folders.is_empty()
+}
+
+test "selected text moves to its own note and leaves a link" {
+    let s = marked()
+    update(mut s, .Open { path: "ann.md", tab: false })
+    run_command(mut s, "Extract current selection")
+    assert s.modal == .None
+    s.tabs[0].buf.place(0, false)
+    s.tabs[0].buf.place(14, true)
+    run_command(mut s, "Extract current selection")
+    assert s.modal == .Extract && s.query == "Saw Ben today."
+    update(mut s, .Query("Day out"))
+    update(mut s, .Accept)
+    assert s.jobs == [.Save { path: "Day out.md", text: "Saw Ben today.", base: "" }] && s.tabs[0].buf.text.starts_with("[[Day out]]\nAlso")
+    // An existing note gets it at its end.
+    s.jobs.clear()
+    s.tabs[0].buf.place(12, false)
+    s.tabs[0].buf.place(16, true)
+    run_command(mut s, "Extract current selection")
+    update(mut s, .Query("Ben"))
+    update(mut s, .Accept)
+    assert s.jobs[0] == .Save { path: "Ben.md", text: "---\naliases: [Benny]\n---\nme\n\nAlso", base: "---\naliases: [Benny]\n---\nme" }
+}
+
+test "the vault menu ticks the open one and offers a folder" {
+    let s = marked()
+    s.vaults = ["/v", "/w/Work"]
+    let all = s.menu_items(.Vaults)
+    assert all[0].label == "✓ v" && all[1].label == "    Work" && all[3].msg == .Hello(.Make) && all[4].msg == .OpenVault("")
+    update(mut s, .OpenVault("/v"))
+    assert s.jobs.is_empty()
+    update(mut s, .OpenVault("/w/Work"))
+    assert s.jobs == [.Vault { path: "/w/Work" }]
+}

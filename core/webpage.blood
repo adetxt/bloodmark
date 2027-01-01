@@ -1,0 +1,168 @@
+/// Makes a web page stand on its own: its styles and pictures go inside, its scripts come out.
+namespace bloodmark.core
+
+/// Something a page takes from elsewhere, by its full address.
+@derive(Eq, Show)
+pub struct Need {
+    pub url: str
+    pub sheet: bool
+}
+
+/// A tag of a page: `at..end` with its brackets, and its name in small letters.
+priv struct Tag { at: u64, end: u64, name: str }
+
+/// The next tag from `from` on. A `>` between quotes doesn't end one.
+priv fn next_tag(html: str, from: u64) -> Option<Tag> {
+    let at = find_at(html, "<", from)?
+    if html.len() > at + 3 && cut(html, at, at + 4) == "<!--" {
+        let z = find_at(html, "-->", at) ?? html.len()
+        return .Some(Tag { at, end: std.num.min(z + 3, html.len()), name: "!--" })
+    }
+    let end = at + 1
+    let quote: u8 = 0
+    while end < html.len() {
+        let c = html.byte(end)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }
+        end += 1
+    }
+    let stop = at + 1
+    while stop < end && html.byte(stop) != ' ' && html.byte(stop) != '\n' && html.byte(stop) != '\t' && html.byte(stop) != '\r' && (html.byte(stop) != '/' || stop == at + 1) { stop += 1 }
+    .Some(Tag { at, end: std.num.min(end + 1, html.len()), name: std.text.ascii_lower_str(cut(html, at + 1, stop)) })
+}
+
+/// The value of `name` in a tag, with the few signs addresses have written out.
+fn tag_value(tag: str, name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tag)
+    let from: u64 = 0
+    loop {
+        let at = find_at(low, name, from)?
+        from = at + name.len()
+        if at == 0 || !is_gap(low.byte(at - 1)) { continue }
+        let i = from
+        while i < tag.len() && is_gap(tag.byte(i)) { i += 1 }
+        if i >= tag.len() || tag.byte(i) != '=' { continue }
+        i += 1
+        while i < tag.len() && is_gap(tag.byte(i)) { i += 1 }
+        if i >= tag.len() { return .None }
+        let q = tag.byte(i)
+        if q == '"' || q == '\'' {
+            let z = find_at(tag, if q == '"' { "\"" } else { "'" }, i + 1)?
+            return .Some(cut(tag, i + 1, z).replace("&amp;", "&"))
+        }
+        let z = i
+        while z < tag.len() && !is_gap(tag.byte(z)) && tag.byte(z) != '>' { z += 1 }
+        return .Some(cut(tag, i, z).replace("&amp;", "&"))
+    }
+}
+
+priv fn is_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Whether an address leads to the web, and nowhere else.
+pub fn is_web(url: str) -> bool { let low = std.text.ascii_lower_str(url); low.starts_with("https://") || low.starts_with("http://") }
+
+/// Where `to`, written on the page at `base`, leads, if that is on the web.
+pub fn web_join(base: str, to: str) -> Option<str> {
+    let to = to.trim()
+    if to.is_empty() || to.starts_with("#") { return .None }
+    let bare = cut(to, 0, find_at(to, "#", 0) ?? to.len())
+    if is_web(bare) { return .Some(bare) }
+    let scheme = (find_at(base, "://", 0)?) + 3
+    if bare.starts_with("//") { return .Some("${cut(base, 0, scheme - 2)}$bare") }
+    // Another kind of address, such as `data:` or `file:`.
+    let colon = find_at(bare, ":", 0) ?? bare.len()
+    if colon < (find_at(bare, "/", 0) ?? bare.len()) { return .None }
+    let page = cut(base, 0, find_at(base, "#", 0) ?? base.len())
+    page = cut(page, 0, find_at(page, "?", 0) ?? page.len())
+    let host = find_at(page, "/", scheme) ?? page.len()
+    if bare.starts_with("/") { return .Some("${cut(page, 0, host)}$bare") }
+    if bare.starts_with("?") { return .Some("$page$bare") }
+    let last = host
+    for i in host..page.len() { if page.byte(i) == '/' { last = i } }
+    let parts: Vec<str> = []
+    for p in cut(page, std.num.min(host + 1, page.len()), last).split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let query = find_at(bare, "?", 0) ?? bare.len()
+    let steps = cut(bare, 0, query).split("/")
+    for i in 0..steps.len() {
+        if steps[i] == ".." { let _ = (try parts.pop()).ok(); continue }
+        if steps[i] == "." || (steps[i].is_empty() && i + 1 < steps.len()) { continue }
+        parts.push(steps[i].clone())
+    }
+    .Some("${cut(page, 0, host)}/${std.text.join(parts, "/")}${cut(bare, query, bare.len())}")
+}
+
+/// Whether a tag brings in a stylesheet for the screen.
+priv fn is_sheet(tag: str) -> bool {
+    if !std.text.ascii_lower_str(tag_value(tag, "rel") ?? "").contains("stylesheet") { return false }
+    let on = tag_value(tag, "media") ?? ""
+    on.is_empty() || !on.contains("print")
+}
+
+/// What the page at `url` needs, at most `sheets` styles and `pics` pictures.
+pub fn page_needs(html: str, url: str, sheets: u64, pics: u64) -> Vec<Need> {
+    let out: Vec<Need> = []
+    let (styles, shots, at): (u64, u64, u64) = (0, 0, 0)
+    while next_tag(html, at) is .Some(t) {
+        at = t.end
+        let tag = cut(html, t.at, t.end)
+        let sheet = t.name == "link" && is_sheet(tag)
+        if !sheet && t.name != "img" { continue }
+        if if sheet { styles >= sheets } else { shots >= pics } { continue }
+        let .Some(to) = web_join(url, tag_value(tag, if sheet { "href" } else { "src" }) ?? "") else { continue }
+        let need = Need { url: move to, sheet }
+        if out.contains(need) { continue }
+        if sheet { styles += 1 } else { shots += 1 }
+        out.push(move need)
+    }
+    out
+}
+
+/// The page with what `got` holds put inside: styles as they are, pictures as `data:` addresses.
+/// Scripts, frames and everything that would load more is left out.
+pub fn page_whole(html: str, url: str, got: Map<str, str>) -> str {
+    let out = "<!DOCTYPE html><meta charset=\"utf-8\">"
+    let at: u64 = 0
+    while next_tag(html, at) is .Some(t) {
+        out.push(cut(html, at, t.at))
+        at = t.end
+        let tag = cut(html, t.at, t.end)
+        match t.name {
+            "!--" | "!doctype" | "base" | "meta" | "source" | "noscript" | "/noscript" => {}
+            "script" | "iframe" | "object" | "video" | "audio" | "template" => {
+                // What stands inside goes too, up to the closing tag.
+                let close = "/${t.name}"
+                let to = t.end
+                let shut = false
+                while next_tag(html, to) is .Some(z) { to = z.end; if z.name == close { shut = true; break } }
+                at = if shut { to } else { html.len() }
+            }
+            "embed" => {}
+            "link" => {
+                if !is_sheet(tag) { continue }
+                let .Some(from) = web_join(url, tag_value(tag, "href") ?? "") else { continue }
+                if got.lookup(from) is .Some(css) { out.push("<style>${css.replace("</", "<\\/")}</style>") }
+            }
+            "img" => {
+                let from = web_join(url, tag_value(tag, "src") ?? "") ?? ""
+                let data = if got.get_view(from) is .Some(d) { d.to_owned() } else { "" }
+                if data.is_empty() { continue }
+                out.push("<img src=\"$data\"")
+                for name in ["width", "height", "class", "style", "id"] { if tag_value(tag, name) is .Some(v) { out.push(" $name=\"${v.replace("\"", "&quot;")}\"") } }
+                out.push(">")
+            }
+            _ => out.push(tag)
+        }
+    }
+    out.push(cut(html, at, html.len()))
+    out
+}
+
+/// What kind of picture `b` is, as a web page names it, if it is one.
+pub fn picture_type(b: [u8]) -> Option<str> {
+    if b.len() < 12 { return .None }
+    if b[0] == 137 && b[1] == 'P' && b[2] == 'N' { return .Some("image/png") }
+    if b[0] == 255 && b[1] == 216 { return .Some("image/jpeg") }
+    if b[0] == 'G' && b[1] == 'I' && b[2] == 'F' { return .Some("image/gif") }
+    if b[0] == 'R' && b[1] == 'I' && b[8] == 'W' && b[9] == 'E' { return .Some("image/webp") }
+    let head = std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 300)])
+    if head.contains("<svg") { .Some("image/svg+xml") } else { .None }
+}

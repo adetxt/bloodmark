@@ -1,0 +1,296 @@
+/// A note's name and properties on its own page, driven by presses and keys.
+namespace bloodmark.app
+
+/// Presses the note's page `x` in from where its icons start and `y` down from its top.
+fn Rig.press_at(mut r: Rig, x: f32, y: f32) {
+    let p = r.page()
+    let width = std.num.min<f32>(PAGE_W, p.w - 64.0)
+    r.click(p.x + (p.w - width) / 2.0 - CARD_PAD + x, p.y + y - r.s.tabs[r.s.active].scroll)
+}
+
+/// Presses in property `row`; its value starts at 145.
+fn Rig.press_row(mut r: Rig, row: u64, x: f32) { r.press_at(x, 112.0 + PROP_H * (row.to_f32() + 0.5)) }
+
+fn Rig.type_in(mut r: Rig, word: str) {
+    r.tell(.Prop(.Word(word.clone())))
+    r.key(.Enter, ui.Mods {})
+}
+
+fn page_of(text: str) -> Rig {
+    let r = rig(text)
+    r.s.dates = "DD/MM/YYYY"
+    r.show()
+    r
+}
+
+const BOB: str = "---\nname: Bob\nborn: 1990-02-03\ntags:\n  - a\n  - b\nalive: false\n---\nBody\n"
+
+test "a note opens with its properties as a list, and the caret in its text" {
+    let r = page_of(BOB)
+    r.press_at(400.0, 112.0 + PROP_H * 4.0 + 75.0 + 12.0)
+    assert r.w.focused() == note_id(r.s) && r.s.prop is .None
+    r.send(.Commit { text: "!" })
+    assert r.text() == BOB.replace("Body\n", "Body!\n")
+    // The start of the text is as far up as the caret and the eraser go.
+    r.key(.Up, ui.Mods { cmd: true })
+    let top = r.s.tabs[0].buf.caret
+    assert bloodmark.core.cut(r.text(), top, r.text().len()) == "Body!\n"
+    let was = r.text()
+    for mods in [ui.Mods {}, ui.Mods { opt: true }, ui.Mods { cmd: true }] { r.key(.Backspace, mods) }
+    assert r.text() == was
+    r.key(.Char { ch: 'a' }, ui.Mods { cmd: true })
+    r.key(.Backspace, ui.Mods {})
+    assert r.text() == BOB.replace("Body\n", "")
+    r.send(.Commit { text: "New" })
+    assert r.text() == BOB.replace("Body\n", "New")
+}
+
+test "one press writes a value, and undo takes it back" {
+    let r = page_of(BOB)
+    r.press_row(0, 200.0)
+    assert r.s.word == "Bob" && r.w.focused() == prop_id(r.s)
+    r.key(.Enter, ui.Mods {})
+    assert r.s.jobs.is_empty() && r.w.focused() == note_id(r.s)
+    r.press_row(0, 200.0)
+    r.type_in("Rob")
+    assert r.text() == BOB.replace("Bob", "Rob") && r.saved() == r.text()
+    r.key(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert r.text() == BOB
+    r.press_row(1, 160.0)
+    assert r.s.word == "03/02/1990"
+    r.type_in("4/12/1991")
+    assert r.text() == BOB.replace("1990-02-03", "1991-12-04")
+    r.press_row(3, 153.0)
+    assert r.text().contains("alive: true")
+    r.press_row(2, 400.0)
+    r.type_in("#c")
+    assert r.text().contains("  - b\n  - c\n") && r.s.prop is .Some(_)
+    r.key(.Escape, ui.Mods {})
+    assert r.s.prop is .None && r.w.focused() == note_id(r.s)
+}
+
+test "words typed in a property are kept when the user goes elsewhere" {
+    for where in 0..4 {
+        let r = page_of(BOB)
+        r.press_row(0, 200.0)
+        r.tell(.Prop(.Word("Rob")))
+        match where {
+            0 => r.press_at(400.0, 112.0 + PROP_H * 4.0 + 87.0)
+            1 => r.tell(.Open { path: "Works/B.md", tab: false })
+            2 => r.tell(.CloseTab(0))
+            _ => r.s.flush_all()
+        }
+        assert r.saved() == BOB.replace("Bob", "Rob") && r.s.prop is .None
+        for j in r.s.jobs { if j is .Save { path, .. } { assert path == "A.md" } }
+    }
+    // A tick of the clock or a scroll doesn't end it.
+    let r = page_of(BOB)
+    r.press_row(0, 200.0)
+    r.tell(.Tick)
+    let p = r.page()
+    r.send(.Wheel { x: p.x + 50.0, y: p.y + 50.0, dy: 5.0 })
+    assert r.s.prop is .Some(_)
+}
+
+test "properties are added, renamed, copied and removed" {
+    let r = page_of("Body")
+    r.key(.Char { ch: ';' }, ui.Mods { cmd: true })
+    assert r.w.focused() == prop_id(r.s)
+    r.type_in("mood")
+    // On to its value.
+    assert r.text() == "---\nmood:\n---\nBody" && r.s.prop_is(.Value)
+    r.type_in("good")
+    assert r.text() == "---\nmood: good\n---\nBody"
+    r.press_at(60.0, 112.0 + PROP_H + 21.0)
+    assert r.s.prop_is(.Name)
+    r.type_in("Mood")
+    assert r.text() == "---\nmood: good\n---\nBody" && r.s.notice.contains("already")
+    r.press_row(0, 60.0)
+    assert r.s.word == "mood"
+    r.type_in("feeling")
+    assert r.text() == "---\nfeeling: good\n---\nBody"
+    r.key(.Escape, ui.Mods {})
+    r.press_row(0, 22.0)
+    let items = r.s.menu_items(.Prop("feeling"))
+    assert r.s.menu is .Some(_) && items[0].label == "Rename" && items[9].label == "Cut" && items[10].msg == .CopyText("feeling: good\n") && items[13].label == "Remove"
+    r.tell(.MenuPick(.Some(13)))
+    assert r.text() == "Body" && r.s.tabs[0].buf.caret <= 4
+    // Leaving a new one without a name adds nothing.
+    r.key(.Char { ch: ';' }, ui.Mods { cmd: true })
+    r.key(.Enter, ui.Mods {})
+    assert r.text() == "Body" && r.s.prop is .None
+}
+
+test "names used in other notes are offered" {
+    let r = page_of("Body")
+    let _ = r.s.index.put("P.md", "---\nbirthday: 1990-01-01\nBig: 1\n---\n", 1)
+    r.s.index.link()
+    r.key(.Char { ch: ';' }, ui.Mods { cmd: true })
+    r.tell(.Prop(.Word("bi")))
+    assert r.s.suggest().len() == 2 && r.s.pick == std.u64.MAX
+    r.key(.Down, ui.Mods {})
+    let name = r.s.suggest()[0].0.clone()
+    r.key(.Enter, ui.Mods {})
+    assert r.text() == "---\n$name:\n---\nBody" && r.s.prop_is(.Value)
+}
+
+test "the name above the text renames the note" {
+    let r = page_of(BOB)
+    r.press_at(60.0, 44.0)
+    assert r.s.word == "A" && r.w.focused() == prop_id(r.s)
+    r.type_in("a/b")
+    assert !r.s.renaming() && r.s.notice.contains("Names can't")
+    r.press_at(60.0, 44.0)
+    r.type_in("")
+    assert !r.s.renaming()
+    r.send(.Commit { text: "typed " })
+    r.press_at(60.0, 44.0)
+    r.type_in("Zed")
+    // Unsaved words go to the old name first.
+    let n = r.s.jobs.len()
+    assert r.s.jobs[n - 1] == .Rename { source: "A.md", target: "Zed.md" } && r.s.jobs[n - 2] is .Save { .. }
+    // A menu opened by the press that ended it would act on the old name.
+    let r2 = page_of(BOB)
+    r2.press_at(60.0, 44.0)
+    r2.tell(.Prop(.Word("Zed")))
+    r2.tell(.Menu { x: 5.0, y: 5.0, of: .File("A.md") })
+    assert r2.s.renaming() && r2.s.menu is .None
+}
+
+test "properties fold away and come back" {
+    let r = page_of(BOB)
+    r.press_at(60.0, 92.0)
+    assert r.s.folded.contains("A.md")
+    // The text has moved up.
+    r.press_at(400.0, 60.0 + 92.0 + 12.0)
+    assert r.w.focused() == note_id(r.s) && r.s.prop is .None && bloodmark.core.cut(r.text(), r.s.tabs[0].buf.caret, r.text().len()) == "\n"
+    r.tell(.Prop(.Add))
+    assert !r.s.folded.contains("A.md")
+}
+
+test "a note of only properties takes words below them" {
+    let r = page_of("---\na: 1\n---")
+    r.press_at(300.0, 112.0 + PROP_H + 90.0)
+    assert r.w.focused() == note_id(r.s)
+    r.send(.Commit { text: "x" })
+    assert r.text() == "---\na: 1\n---\nx"
+}
+
+test "properties that can't be read stay in the text" {
+    let text = "---\na: [1\n---\nBody"
+    let r = page_of(text)
+    assert r.s.floor(r.s.tabs[0]) == 0
+    r.tell(.Prop(.Add))
+    assert r.s.prop is .None && r.s.notice.contains("can't be read") && r.text() == text
+    // Nested ones are listed but not written.
+    let deep = page_of("---\na:\n  b: 1\nc: 2\n---\nBody")
+    deep.press_row(0, 200.0)
+    assert deep.s.prop is .None
+    write_prop(mut deep.s, "A.md", "a", ["x"], false)
+    assert deep.text() == "---\na:\n  b: 1\nc: 2\n---\nBody"
+    // A list under a name that holds one value elsewhere is still a list.
+    let list = page_of("---\nc:\n  - one\n  - two\n---\n")
+    let _ = list.s.index.put("0.md", "---\nc: text\n---\n", 1)
+    list.s.index.link()
+    list.show()
+    list.press_row(0, 500.0)
+    list.type_in("three")
+    assert list.text() == "---\nc:\n  - one\n  - two\n  - three\n---\n"
+}
+
+test "source mode, and Obsidian's settings for names and properties" {
+    let r = page_of(BOB)
+    r.tell(.SourceMode)
+    assert r.s.floor(r.s.tabs[0]) == 0 && !r.s.lists_props(r.s.tabs[0])
+    r.press_at(400.0, 84.0)
+    r.send(.Commit { text: "-" })
+    assert r.text().starts_with("----\n")
+    let r2 = page_of(BOB)
+    r2.s.config.props = "source"
+    r2.s.config.title = false
+    r2.show()
+    r2.press_at(400.0, 36.0)
+    r2.send(.Commit { text: " # x" })
+    assert r2.text().starts_with("--- # x\nname")
+    let r3 = page_of(BOB)
+    r3.s.config.props = "hidden"
+    r3.show()
+    r3.press_at(400.0, 84.0)
+    r3.send(.Commit { text: "!" })
+    assert r3.text() == BOB.replace("Body", "Body!")
+}
+
+test "typing the second --- at the top asks for a property" {
+    let r = page_of("")
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    for c in ["-", "-", "-", "\n", "-", "-", "-"] { if c == "\n" { r.key(.Enter, ui.Mods {}) } else { r.send(.Commit { text: c.clone() }) } }
+    assert r.s.prop_is(.Name)
+    r.type_in("mood")
+    r.type_in("ok")
+    assert r.text() == "---\nmood: ok\n---"
+}
+
+test "find passes over properties that aren't shown as text" {
+    let r = page_of(BOB.replace("Body", "Bob here"))
+    r.tell(.Find(.Open { swap: true }))
+    r.tell(.Find(.Query("Bob")))
+    assert r.s.find_hits().len() == 1
+    r.tell(.Find(.With("Al")))
+    r.tell(.Find(.SwapAll))
+    assert r.text() == BOB.replace("Body", "Al here")
+}
+
+test "a property's type follows the notes as they change" {
+    let r = page_of("---\nborn:\n---\nBody")
+    assert r.s.prop_kind("born") == "text"
+    r.tell(.Tick)
+    let _ = r.s.index.put("P.md", "---\nborn: 1990-01-01\n---\n", 1)
+    r.s.index.link()
+    assert r.s.prop_kind("born") == "date"
+    r.tell(.Tick)
+    assert r.s.kinds_at == r.s.index.version && r.s.prop_kind("born") == "date" && r.s.prop_kind("other") == "text"
+}
+
+test "a property's type is changed here and pasted properties join the list" {
+    let r = rig("---\nage: 3\n---\nBody")
+    assert r.s.prop_kind("age") == "number"
+    r.tell(.PropKind { key: "age", kind: "text" })
+    assert r.s.prop_kind("age") == "text" && r.s.prefs.types.len() == 1 && r.text() == "---\nage: 3\n---\nBody"
+    r.tell(.PropKind { key: "age", kind: "date" })
+    assert r.s.prefs.types.len() == 1
+    r.tell(.PasteProp)
+    assert r.s.jobs[r.s.jobs.len() - 1] == .Paste
+    r.tell(.Pasted("place: Sidoarjo\nage: 4"))
+    assert r.text().contains("place: Sidoarjo") && r.text().contains("age: 4") && !r.text().contains("age: 3") && r.text().ends_with("---\nBody")
+    // Only that one paste is a property.
+    let was = r.text()
+    r.tell(.PasteProp)
+    r.tell(.Pasted("no property"))
+    assert r.text() == was && !r.s.pasting
+    let menu = r.s.menu_items(.Prop("tags"))
+    for c in menu { assert !c.label.ends_with("Checkbox") }
+}
+
+test "a text property wraps, takes line breaks and reads back the same" {
+    let r = page_of("---\nbio: short\n---\nBody")
+    r.press_row(0, 180.0)
+    assert r.s.area is .Some(_)
+    r.send(.Commit { text: " and long" })
+    r.key(.Enter, ui.Mods { shift: true })
+    r.send(.Commit { text: "second line" })
+    assert r.s.word == "short and long\nsecond line" && r.s.prop is .Some(_)
+    r.key(.Up, ui.Mods {})
+    r.send(.Commit { text: "X" })
+    assert r.s.word.starts_with("short") && r.s.word.find("X")? < r.s.word.find("\n")?
+    r.key(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.prop is .None && r.s.area is .None
+    let props = bloodmark.core.parse_note(r.text()).props
+    assert props.len() == 1 && props[0].values == ["short and long\nsecond line"] && r.text().ends_with("---\nBody")
+    // Pasted words go into the property, not the note.
+    r.press_row(0, 180.0)
+    r.tell(.Pasted(" more"))
+    r.key(.Escape, ui.Mods {})
+    assert !r.text().contains("more")
+}

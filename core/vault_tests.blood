@@ -1,0 +1,72 @@
+namespace bloodmark.core
+
+priv fn sample() -> Index {
+    let ix = Index.new()
+    let _ = ix.put("Home.md", "[[Plan]] [[Deep/Plan]] [[Nope]] ![[pic.png]] #work/big", 1)
+    let _ = ix.put("Works/Plan.md", "Back to [[home|the start]] and [h](../Home.md#Top)", 2)
+    let _ = ix.put("Works/Deep/Plan.md", "Nothing here but Budget talk #work", 3)
+    let _ = ix.put("files/pic.png", "", 4)
+    ix.link()
+    ix
+}
+
+test "links resolve by path, folder, then shortest" {
+    let ix = sample()
+    assert ix.resolve("Plan", "Home.md") == .Some(1)
+    assert ix.resolve("Plan", "Works/Deep/Other.md") == .Some(2)
+    assert ix.resolve("deep/plan", "Home.md") == .Some(2)
+    assert ix.resolve("pic.png", "Home.md") == .Some(3)
+    assert ix.resolve("Nope", "Home.md") == .None
+    assert ix.resolve("", "Home.md") == .Some(0)
+}
+
+test "backlinks and missing links" {
+    let ix = sample()
+    assert ix.backlinks(0).len() == 2
+    assert ix.backlinks(1).len() == 1
+    assert std.text.join(ix.missing, ",") == "Nope"
+}
+
+test "retarget keeps labels, headings and link style" {
+    let ix = sample()
+    let text = retarget(ix.texts[1], ix.notes[1], ix.backlinks(0), "Start Here")
+    assert text == "Back to [[Start Here|the start]] and [h](Start%20Here.md#Top)"
+}
+
+test "putting a path again replaces its text" {
+    let ix = sample()
+    assert ix.put("Home.md", "now empty", 9) == 0
+    ix.link()
+    assert ix.files.len() == 4 && ix.backlinks(1).len() == 0
+}
+
+test "search terms combine" {
+    let ix = sample()
+    assert ix.search("budget").len() == 1
+    assert ix.search("budget")[0].lines[0] == 0
+    assert ix.search("tag:work").len() == 2
+    assert ix.search("tag:#work -budget").len() == 1
+    assert ix.search("path:deep \"but budget\"").len() == 1
+    assert ix.search("file:plan").len() == 2
+    assert ix.search("  ").len() == 0
+}
+
+test "tags count notes" {
+    let ix = sample()
+    assert ix.tags().len() == 2
+}
+
+test "short link text only when it is unique" {
+    let ix = sample()
+    assert ix.link_text(0) == "Home"
+    assert ix.link_text(2) == "Works/Deep/Plan"
+}
+
+test "retarget reaches links in properties" {
+    let ix = Index.new()
+    let _ = ix.put("Up.md", "", 1)
+    let _ = ix.put("A.md", "---\nparent: \"[[Up]]\"\n---\nand [[Up]]", 1)
+    ix.link()
+    let text = retarget(ix.texts[1], ix.notes[1], ix.backlinks(0), "Top")
+    assert text == "---\nparent: \"[[Top]]\"\n---\nand [[Top]]"
+}

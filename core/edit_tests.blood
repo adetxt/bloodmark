@@ -1,0 +1,104 @@
+namespace bloodmark.core
+
+priv fn at_end(text: str) -> Buffer {
+    let b = Buffer.new(text.clone())
+    b.place(text.len(), false)
+    b
+}
+
+test "typing groups by word and undoes" {
+    let b = Buffer.new("")
+    for s in ["h", "i", " ", "y", "o"] { b.insert(s) }
+    assert b.text == "hi yo"
+    assert b.undo() && b.text == "hi "
+    assert b.undo() && b.undo() && b.text == ""
+    assert !b.undo()
+    assert b.redo() && b.text == "hi" && b.caret == 2
+}
+
+test "backspace takes a whole emoji and groups" {
+    let b = at_end("a👩‍💻")
+    b.erase(.Left)
+    assert b.text == "a"
+    b.erase(.Left)
+    assert b.text == "" && b.undo() && b.text == "a👩‍💻"
+}
+
+test "enter continues and ends lists" {
+    let b = at_end("- one")
+    b.newline()
+    assert b.text == "- one\n- "
+    b.newline()
+    assert b.text == "- one\n"
+    let t = at_end("  - [x] done")
+    t.newline()
+    assert t.text == "  - [x] done\n  - [ ] "
+    let o = at_end("9. nine")
+    o.newline()
+    assert o.text == "9. nine\n10. "
+    let p = at_end("plain")
+    p.newline()
+    assert p.text == "plain\n"
+}
+
+test "wrap toggles on and off" {
+    let b = Buffer.new("a word b")
+    b.place(2, false)
+    b.place(6, true)
+    b.toggle_wrap("**")
+    assert b.text == "a **word** b" && b.selected() == "word"
+    b.toggle_wrap("**")
+    assert b.text == "a word b" && b.selected() == "word"
+}
+
+test "indent moves every selected line" {
+    let b = Buffer.new("a\nb\nc")
+    b.place(0, false)
+    b.place(3, true)
+    b.indent(false)
+    assert b.text == "\ta\n\tb\nc"
+    b.indent(true)
+    assert b.text == "a\nb\nc"
+    let one = at_end("- x")
+    one.indent(false)
+    assert one.text == "\t- x" && one.caret == 4
+    one.indent(true)
+    assert one.text == "- x" && one.caret == 3
+}
+
+test "tasks toggle in place" {
+    let b = at_end("x\n- [ ] do")
+    assert b.toggle_task(3) && b.text == "x\n- [x] do" && b.caret == 10
+    assert b.toggle_task(3) && b.text == "x\n- [ ] do"
+    assert !b.toggle_task(0)
+}
+
+test "moving by word, line and document" {
+    let b = at_end("one two\nthree")
+    b.go(.WordLeft, false)
+    assert b.caret == 8
+    b.go(.Up, false)
+    assert b.caret == 0
+    b.go(.LineEnd, true)
+    assert b.selected() == "one two"
+    b.go(.Left, false)
+    assert b.caret == 0
+    b.go(.Down, false)
+    assert b.caret == 8
+}
+
+test "link query is the open wikilink" {
+    assert at_end("see [[Ho").link_query() == .Some(6)
+    assert at_end("see [[Ho]]").link_query() == .None
+    assert at_end("see [x").link_query() == .None
+}
+
+test "a change made elsewhere leaves the caret by its words" {
+    let b = Buffer.new("---\na: é\n---\nHello there")
+    b.place(b.text.len() - 5, false)
+    b.become("---\na: è\nlonger: 1\n---\nHello there")
+    assert b.text == "---\na: è\nlonger: 1\n---\nHello there" && cut(b.text, b.caret, b.text.len()) == "there"
+    assert b.undo() && b.text == "---\na: é\n---\nHello there" && cut(b.text, b.caret, b.text.len()) == "there"
+    b.become("")
+    assert b.text.is_empty() && b.caret == 0
+}

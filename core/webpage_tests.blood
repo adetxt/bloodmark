@@ -1,0 +1,42 @@
+namespace bloodmark.core
+
+test "addresses on a page are followed as a browser does" {
+    let at = "https://x.org/a/b.html?q=1#top"
+    assert web_join(at, "c.css") == .Some("https://x.org/a/c.css")
+    assert web_join(at, "../c.css?v=2") == .Some("https://x.org/c.css?v=2")
+    assert web_join(at, "/s/c.css") == .Some("https://x.org/s/c.css")
+    assert web_join(at, "//cdn.net/c.css") == .Some("https://cdn.net/c.css")
+    assert web_join(at, "http://y.org/z#p") == .Some("http://y.org/z")
+    assert web_join("https://x.org", "c.css") == .Some("https://x.org/c.css")
+    assert web_join(at, "/a?to=http://b") == .Some("https://x.org/a?to=http://b")
+}
+
+test "a page can't reach files on this Mac" {
+    assert web_join("https://x.org/", "file:///etc/passwd") is .None
+    assert web_join("https://x.org/", "data:image/png;base64,AA") is .None
+    assert !is_web("file:///etc/passwd")
+    assert !is_web("-o/tmp/x")
+    let html = "<img src='file:///etc/passwd'><iframe src='file:///etc/passwd'>x</iframe><p>ok</p>"
+    assert page_needs(html, "https://x.org/", 8, 8).is_empty()
+    assert !page_whole(html, "https://x.org/", Map.new()).contains("passwd")
+}
+
+test "styles and pictures go inside a page and scripts come out" {
+    let html = "<html><head><script>if (a > b) { \"</p>\" }</script><link rel=\"stylesheet\" href=\"s.css\"><link rel=\"icon\" href=\"i.png\"></head><body><img alt=\"a > b\" class=\"c\" src=\"/p.png?a=1&amp;b=2\"><p>Words</p></body></html>"
+    let needs = page_needs(html, "https://x.org/a/", 8, 8)
+    assert needs == [Need { url: "https://x.org/a/s.css", sheet: true }, Need { url: "https://x.org/p.png?a=1&b=2", sheet: false }]
+    let got: Map<str, str> = Map.new()
+    got.insert("https://x.org/a/s.css", "p { color: red }")
+    got.insert("https://x.org/p.png?a=1&b=2", "data:image/png;base64,AA")
+    let whole = page_whole(html, "https://x.org/a/", got)
+    assert whole.contains("<style>p { color: red }</style>")
+    assert whole.contains("<img src=\"data:image/png;base64,AA\" class=\"c\">")
+    assert whole.contains("<p>Words</p>")
+    assert !whole.contains("script") && !whole.contains("icon")
+}
+
+test "a page that ends in the middle of a tag" {
+    assert page_whole("a <b", "https://x.org/", Map.new()).contains("a <b")
+    assert page_needs("<img src=", "https://x.org/", 8, 8).is_empty()
+    assert page_whole("<script>never closed", "https://x.org/", Map.new()).ends_with("\">")
+}

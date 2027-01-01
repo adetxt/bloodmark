@@ -1,0 +1,53 @@
+/// The app's fonts: packed in the bundle to keep it small, unpacked once into the cache.
+namespace bloodmark.app
+
+const DAMAGED_FONTS: str = "The font files can't be unpacked, so Menlo stands in"
+
+/// The folder holding the font files: the project's `fonts` when run from source, or the app's
+/// `fonts.zst` unpacked into the cache. Empty when there are none.
+pub fn font_folder(home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let own = std.sys.Process.self_path()?
+    let end = own.find(".app/Contents/MacOS/") catch { std.NotFound { .. } => own.len() }
+    if end == own.len() {
+        if std.sys.Fs.exists("./fonts/OpenMonoKinky-Regular.ttf")? { return "./fonts" }
+        if std.sys.Fs.exists("./fonts/fonts.zst")? { return unpack_fonts("./fonts/fonts.zst", "$home/Library/Caches/bloodmark/fonts")? }
+        return ""
+    }
+    let at = "${bloodmark.core.cut(own, 0, end)}.app/Contents/Resources"
+    if std.sys.Fs.exists("$at/fonts.zst")? { return unpack_fonts("$at/fonts.zst", "$home/Library/Caches/bloodmark/fonts")? }
+    // A bundle built before the fonts were packed.
+    if std.sys.Fs.exists("$at/fonts/OpenMonoKinky-Regular.ttf")? { "$at/fonts" } else { "" }
+}
+
+/// Unpacks `archive` into `cache` unless that same archive is already there, and returns its
+/// folder. Empty when the archive can't be unpacked.
+pub fn unpack_fonts(archive: str, cache: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let blob = std.sys.Fs.read(archive)?
+    let dir = "$cache/${std.enc.hex_str(std.crypto.sha256(blob.view_of()))}"
+    std.sys.Fs.make_dir_all(dir)?
+    if std.sys.Fs.exists("$dir/.ready")? { return dir }
+    let zip = std.compress.zstd.decompress(blob.view_of(), 32_000_000) catch {
+        _ => { std.sys.Stdio.eprintln(DAMAGED_FONTS); return "" }
+    }
+    let data = zip.view_of()
+    let at: u64 = 0
+    // Each font is its name's length (two bytes, little endian), its name, its data's length (four
+    // bytes, little endian) and its bytes.
+    while at + 2 <= data.len() {
+        let n = data[at].to_u64() | (data[at + 1].to_u64() << 8)
+        at += 2
+        if at + n + 4 > data.len() { std.sys.Stdio.eprintln(DAMAGED_FONTS); return "" }
+        let name = std.bytes.to_str(data[at..at + n]) catch { std.Malformed { .. } => { std.sys.Stdio.eprintln(DAMAGED_FONTS); return "" } }
+        at += n
+        let len = data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+        at += 4
+        if at + len > data.len() || !name.ends_with(".ttf") || name.contains("/") || name.contains("..") {
+            std.sys.Stdio.eprintln(DAMAGED_FONTS)
+            return ""
+        }
+        std.sys.Fs.write_atomic("$dir/$name", data[at..at + len])?
+        at += len
+    }
+    std.sys.Fs.write_atomic("$dir/.ready", std.bytes.of_str(""))?
+    dir
+}

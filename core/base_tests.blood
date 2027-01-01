@@ -1,0 +1,152 @@
+namespace bloodmark.core
+
+const GROWTH: str = "views:\n  - type: table\n    name: Table\n    filters:\n      and:\n        - file.inFolder(\"Kid's Grow/Journal\")\n    order:\n      - file.name\n      - date\n      - day-rating\n      - mood\n    columnSize:\n      note.date: 142\n      note.day-rating: 136\n"
+
+fn journal() -> Index {
+    let ix = Index.new()
+    let _ = ix.put("Kid's Grow/Journal/2026/2026-07-22.md", "---\ndate: 2026-07-22\nmood: bad\ntags:\n  - kid\nday-rating: 5\n---\n[[Plan]]", 1)
+    let _ = ix.put("Kid's Grow/Journal/2026/2026-07-23.md", "---\ndate: 2026-07-23\nmood: neutral - good\ntags:\n  - kid\nday-rating: 10\n---\n", 2)
+    let _ = ix.put("Kid's Grow/Journal/2026/2026-07-27.md", "---\ndate: 2026-07-27\nmood:\nday-rating: 9\n---\n", 3)
+    let _ = ix.put("Kid's Grow/Plan.md", "no properties", 4)
+    ix.link()
+    ix
+}
+
+fn here() -> Setting { Setting { me: std.u64.MAX, now: 1_785_153_600_000, shift: 0 } }
+
+/// What `src` comes to for the first journal note.
+fn calc(src: str) -> str {
+    let b = parse_base("formulas:\n  f: ${yaml_word(src)}\n  g: day-rating * 2\nviews:\n  - type: table\n    filters: 'file.name == \"2026-07-22.md\"'\n    order:\n      - formula.f\n")
+    let ix = journal()
+    let sheet = run_base(b, 0, ix, here())
+    if !sheet.trouble.is_empty() { return sheet.trouble }
+    if sheet.rows.is_empty() { return "no rows" }
+    sheet.rows[0].cells[0].show(ix)
+}
+
+test "a base like the vault's own lists its folder" {
+    let b = parse_base(GROWTH)
+    let ix = journal()
+    let sheet = run_base(b, 0, ix, here())
+    assert sheet.trouble == "" && sheet.rows.len() == 3
+    assert sheet.columns == ["file.name", "note.date", "note.day-rating", "note.mood"]
+    assert sheet.rows[0].cells[0].show(ix) == "2026-07-22" && sheet.rows[1].cells[2] == .Num(10.0)
+    assert sheet.rows[2].cells[3] == .Null
+    assert b.views[0].sizes[0] == ("note.date", 142.0) && b.label("note.day-rating") == "day-rating" && b.label("file.name") == "file name"
+    assert b.home(0) == "Kid's Grow/Journal"
+}
+
+test "sorting puts numbers in order and blanks last" {
+    let ix = journal()
+    let .Some(text) = set_view(GROWTH, 0, "sort", ["- property: note.day-rating", "  direction: DESC"]) else { assert false; return }
+    let sheet = run_base(parse_base(text), 0, ix, here())
+    assert [r.cells[2].show(ix) for r in sheet.rows] == ["10", "9", "5"]
+    for way in ["ASC", "DESC"] {
+        let .Some(by_mood) = set_view(text, 0, "sort", ["- property: mood", "  direction: $way"]) else { assert false; return }
+        assert run_base(parse_base(by_mood), 0, ix, here()).rows[2].cells[3] == .Null
+    }
+    let .Some(plain) = set_view(text, 0, "sort", []) else { assert false; return }
+    assert plain == GROWTH
+}
+
+test "setting a view leaves the other views alone" {
+    let text = "views:\n  - type: table\n    name: One\n    columnSize:\n      note.a: 10\n  - type: cards\n    name: Two\nformulas:\n  x: 1\n"
+    let .Some(a) = set_view(text, 0, "columnSize", ["note.a: 99", "note.b: 5"]) else { assert false; return }
+    assert a == text.replace("note.a: 10", "note.a: 99\n      note.b: 5")
+    let .Some(b) = set_view(text, 1, "limit", ["3"]) else { assert false; return }
+    assert b.contains("name: Two\n    limit:\n      3\nformulas:")
+    assert set_view(text, 2, "limit", ["3"]) is .None
+    assert set_view("views: [{type: table}]", 0, "limit", ["3"]) is .None
+}
+
+test "formulas" {
+    assert calc("note[\"day-rating\"] + 1") == "6"
+    assert calc("note[\"day-rating\"] * 2 - 1 / 4") == "9.75"
+    assert calc("(1 + 2) * 3 % 5") == "4"
+    assert calc("if(mood == \"bad\" && !false, \"sad\", \"ok\")") == "sad"
+    assert calc("date + \"1 month\"") == "2026-08-22"
+    assert calc("date - \"2 weeks\"") == "2026-07-08"
+    assert calc("(date(\"2026-07-25\") - date).days") == "3"
+    assert calc("date.format(\"D MMM YYYY\")") == "22 Jul 2026"
+    assert calc("date.year + date.month") == "2033"
+    assert calc("today().format(\"YYYY\")") == "2026"
+    assert calc("mood.title() + \"!\"") == "Bad!"
+    assert calc("file.folder") == "Kid's Grow/Journal/2026"
+    assert calc("file.hasTag(\"kid\", \"x\")") == "true"
+    assert calc("file.hasLink(\"Plan\")") == "true"
+    assert calc("tags.contains(\"kid\")") == "true"
+    assert calc("[3, 1, 2].sort().reverse().join(\"-\")") == "3-2-1"
+    assert calc("[1, 2, 3].filter(value > 1).map(value * 10)") == "20, 30"
+    assert calc("[1, 2, 3].reduce(acc + value, 0)") == "6"
+    assert calc("(7 / 3).toFixed(2)") == "2.33"
+    assert calc("nothing.length") == "" && calc("nothing.isEmpty()") == "true"
+    assert calc("max(3, 9, 4)") == "9"
+}
+
+test "a formula that can't work says why" {
+    assert calc("formula.f") == "⚠ The formula f refers to itself"
+    assert calc("wobble(1)") == "⚠ bloodmark doesn't know the function wobble"
+    assert calc("(1 + ") == "⚠ (1 +  is unfinished"
+    assert calc("mood * 2") == "⚠ Can't work out bad * 2"
+    let bad = run_base(parse_base("filters: 'wobble()'"), 0, journal(), here())
+    assert bad.trouble == "bloodmark doesn't know the function wobble" && bad.rows.is_empty()
+    assert run_base(parse_base("a: [1"), 0, journal(), here()).trouble == "This base isn't valid YAML"
+}
+
+test "filters nest, views limit, group and total" {
+    let ix = journal()
+    let text = "filters:\n  or:\n    - 'mood == \"bad\"'\n    - and:\n        - 'note[\"day-rating\"] > 8'\n        - not:\n            - 'mood.isEmpty()'\nproperties:\n  note.mood:\n    displayName: Feeling\nviews:\n  - type: table\n    name: T\n    groupBy:\n      property: note.mood\n      direction: DESC\n    order: [file.name, note.day-rating]\n    summaries:\n      note.day-rating: Average\n"
+    let b = parse_base(text)
+    let sheet = run_base(b, 0, ix, here())
+    assert sheet.rows.len() == 2 && sheet.groups.len() == 2 && sheet.groups[0].name == "neutral - good" && sheet.groups[1].first == 1
+    assert sheet.totals == ["", "7.5"] && b.label("note.mood") == "Feeling"
+    assert run_base(parse_base("views:\n  - type: table\n    limit: 2\n"), 0, ix, here()).rows.len() == 2
+}
+
+test "changing a property touches only its lines" {
+    let note = "---\ndate: 2026-07-22\ntags:\n  - kid\n  - two\nmood: bad\n---\nBody: x\nmood: y\n"
+    assert set_prop(note, "mood", ["very good: yes"], false) == note.replace("mood: bad", "mood: \"very good: yes\"")
+    assert set_prop(note, "tags", ["a"], true) == note.replace("  - kid\n  - two", "  - a")
+    assert set_prop(note, "mood", [], false) == note.replace("mood: bad", "mood:")
+    assert set_prop(note, "new", ["5"], false) == note.replace("bad\n---", "bad\nnew: 5\n---")
+    assert set_prop("Body", "a", ["1"], false) == "---\na: 1\n---\nBody"
+    assert yaml_word("-5") == "-5" && yaml_word("- 5") == "\"- 5\"" && yaml_word("[[A]]") == "\"[[A]]\"" && yaml_word("a \"b\"") == "a \"b\""
+}
+
+test "properties are renamed and removed in place" {
+    let note = "---\n# mine\nmood: bad\ntags:\n  - kid\n\"odd: one\": 1\n---\nmood: y\n"
+    assert rename_prop(note, "tags", "labels") == .Some(note.replace("tags:", "labels:"))
+    assert rename_prop(note, "odd: one", "x") == .Some(note.replace("\"odd: one\"", "x"))
+    assert rename_prop(note, "gone", "x") is .None
+    assert drop_prop(note, "tags") == .Some(note.replace("tags:\n  - kid\n", ""))
+    assert drop_prop("---\na: 1\n---\nBody", "a") == .Some("Body")
+    assert prop_source(note, "tags") == "tags:\n  - kid\n"
+    // Windows line endings stay.
+    assert put_prop("---\r\na:\r\n  - 1\r\n---\r\nBody", "a", ["2"], true) == .Some("---\r\na:\r\n  - 2\r\n---\r\nBody")
+    assert put_prop("Body", "a", ["null"], false) == .Some("---\na: \"null\"\n---\nBody")
+}
+
+test "an edit that would harm other properties is refused" {
+    // One line of YAML for everything, a name set apart from its colon, and properties in properties.
+    for text in ["---\n{a: 1, b: 2}\n---\n", "---\na : 1\nb: 2\n---\n", "---\na:\n  deep: 1\nb: 2\n---\n", "---\na: [1\n---\n"] {
+        assert put_prop(text, "a", ["9"], false) is .None && drop_prop(text, "a") is .None && rename_prop(text, "a", "z") is .None
+    }
+}
+
+test "names sort the way people count" {
+    assert natural("Note 2", "note 10") == .Less && natural("b", "A") == .Greater && natural("a", "a") == .Equal && natural("a01", "a1b") == .Less
+}
+
+test "dates are written the way the place writes them" {
+    assert date_order("en_ID") == "DD/MM/YYYY" && date_order("en_US") == "MM/DD/YYYY" && date_order("de_DE") == "DD.MM.YYYY"
+    assert date_order("sv_SE") == "YYYY-MM-DD" && date_order("") == "YYYY-MM-DD" && date_order("en_GB@currency=EUR") == "DD/MM/YYYY"
+}
+
+test "a day is read in the order it is shown" {
+    assert read_date("DD/MM/YYYY", "15/01/1997") == .Some("1997-01-15")
+    assert read_date("DD/MM/YYYY", "5/1/1997") == .Some("1997-01-05")
+    assert read_date("MM/DD/YYYY", "1/15/1997") == .Some("1997-01-15")
+    assert read_date("YYYY. MM. DD.", "1997. 1. 15.") == .Some("1997-01-15")
+    assert read_date("DD/MM/YYYY", "1997-01-15") == .Some("1997-01-15")
+    for bad in ["", "soon", "31/02/1997", "15/01/97", "1/2", "1997-01-15T10:00"] { assert read_date("DD/MM/YYYY", bad) is .None }
+}

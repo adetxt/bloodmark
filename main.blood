@@ -1,0 +1,644 @@
+/// bloodmark: an Obsidian-compatible notes app. This file owns the window and every side
+/// effect; the rest of the program is state in, state out.
+namespace bloodmark
+
+@derive(Copy, Eq)
+enum Win { Main }
+
+const TITLE: str = "bloodmark"
+/// In place of a vault, this argument asks for the welcome window.
+const WELCOME: str = "--welcome"
+
+/// The one window. It has tabs, so macOS leaves ⌘W to them and closes the window with ⌘⇧W. That is
+/// settled when the window opens, which may be for the welcome.
+priv fn show_window(mut sh: ui.app.Shell<Win, bloodmark.app.Msg>) {
+    let spec = ui.app.WindowSpec.standard(1280.0, 820.0)
+    spec.kind = .Standard { initial_size: ui.Size.new(1280.0, 820.0), tabbed: true }
+    sh.window_with(.Main, TITLE, spec)
+}
+
+/// Asks for a folder to open, or returns nothing when none is picked.
+priv fn ask_folder() -> str needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let picked = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open folder as vault"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true })?
+    let .Some(paths) = picked else { return "" }
+    if paths.is_empty() { "" } else { bare_folder(paths[0]) }
+}
+
+/// `path` without the slashes it may end with.
+priv fn bare_folder(path: str) -> str {
+    let to = path.clone()
+    while to.len() > 1 && to.ends_with("/") { to = bloodmark.core.cut(to, 0, to.len() - 1) }
+    to
+}
+
+/// Opens the vault in `path` in a bloodmark of its own, or asks for a folder when it is empty.
+priv fn open_vault(mut s: bloodmark.app.State, path: str) needs { std.sys.Fs, std.sys.Process, ui.desktop.Host } fails { std.sys.IoError, ui.desktop.Error } {
+    let to = if path.is_empty() { ask_folder()? } else { bare_folder(path) }
+    if to.is_empty() || to == s.vault { return }
+    if !std.sys.Fs.exists(to)? { bloodmark.app.say(mut s, "$to isn't there any more"); return }
+    another(mut s, to)?
+}
+
+/// Starts another bloodmark on the vault `what`, or on the welcome window.
+priv fn another(mut s: bloodmark.app.State, what: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let own = std.sys.Process.self_path()?
+    let end = own.find(".app/Contents/MacOS/") catch { std.NotFound { .. } => { bloodmark.app.say(mut s, "Start bloodmark.app to open another vault"); return } }
+    let ask = std.sys.command("/usr/bin/open")
+    ask.args = ["-n", bloodmark.core.cut(own, 0, end + 4), "--args", what.clone()]
+    ask.timeout_ns = 10_000_000_000
+    let _ = std.sys.Process.run(ask) catch { std.sys.IoError { .. } => { bloodmark.app.say(mut s, "Couldn't open that vault"); return }, std.sys.Nonzero { .. } => { bloodmark.app.say(mut s, "Couldn't open that vault"); return } }
+}
+
+priv fn run_job(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>, job: bloodmark.app.Job)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } fails { std.sys.IoError, std.Malformed, ui.desktop.Error } {
+    match job {
+        .Save { path, text, base } => bloodmark.app.save(mut s, path, text, base)?
+        .Create { path, text } => bloodmark.app.create(mut s, path, text)?
+        .Rename { source, target } => bloodmark.app.rename(mut s, source, target)?
+        .NewFolder { path } => bloodmark.app.new_folder(mut s, path)?
+        .Duplicate { path } => bloodmark.app.duplicate(mut s, path)?
+        .Trash { path } => bloodmark.app.trash(mut s, path)?
+        .Copy { text } => { let _ = r.with_window(.Main, { mut w => { let _ = w.clipboard_write(text) } }) }
+        .Paste => {
+            let got = ""
+            let _ = r.with_window(.Main, { mut w => { got = w.clipboard_read() ?? "" } })
+            if !got.is_empty() { bloodmark.app.update(mut s, .Pasted(got.replace("\r\n", "\n"))) }
+        }
+        .OpenUrl { url } => ui.desktop.open_url(url)?
+        .Reveal { path } => ui.desktop.reveal_file("${s.vault}/$path")?
+        .Random => { let (now, _) = bloodmark.app.clock()?; bloodmark.app.open_random(mut s, std.num.max<i64>(now, 0).to_u64()) }
+        .Versions { path } => bloodmark.app.show_versions(mut s, path)
+        .Theme => bloodmark.app.load_theme(mut s)
+        .Print { path, paper, to } => {
+            let file = to.clone()
+            if file.is_empty() {
+                let picked = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export to PDF"), prompt: .Some("Export"), default_name: .Some("${bloodmark.app.bare_name(path)}.pdf"), allowed_extensions: ["pdf"] })?
+                let .Some(name) = picked else { return }
+                file = move name
+            }
+            let pages = bloodmark.app.print_note(mut s, path, paper, file)?
+            bloodmark.app.say(mut s, "Exported ${bloodmark.core.base_name(file)}: ${if pages == 1 { "1 page" } else { "$pages pages" }}")
+        }
+        .Outside { path } => {
+            let ask = std.sys.command("/usr/bin/open")
+            ask.args = ["${s.vault}/$path"]
+            ask.timeout_ns = 10_000_000_000
+            let _ = std.sys.Process.run(ask) catch { std.sys.Nonzero { .. } => { bloodmark.app.say(mut s, "macOS has no app for $path"); return }, _ => ? }
+        }
+        .Unique => bloodmark.app.unique_note(mut s)?
+        .Vault { path } => open_vault(mut s, path)?
+        .MakeVault { .. } => another(mut s, WELCOME)?
+        .Daily { day } => bloodmark.app.daily(mut s, day)?
+        .Template { path } => bloodmark.app.insert_template(mut s, path)?
+    }
+}
+
+priv fn drain(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost, ui.desktop.Host } {
+    let ran = false
+    // A job may queue another, such as a rename that first saves.
+    while !s.jobs.is_empty() {
+        let jobs = std.mem.take(mut s.jobs)
+        for job in jobs {
+            ran = true
+            run_job(mut s, mut r, job) catch {
+                std.sys.IoError { path, .. } => bloodmark.app.say(mut s, "Couldn't read or write $path")
+                std.Malformed { .. } => bloodmark.app.say(mut s, "That file isn't UTF-8 text")
+                ui.desktop.Error.Unsupported => bloodmark.app.say(mut s, "macOS can't open that")
+                ui.desktop.Error.InvalidUrl { message } => bloodmark.app.say(mut s, "Couldn't open that: $message")
+                ui.desktop.Error.InvalidInput { message } => bloodmark.app.say(mut s, "Couldn't open that: $message")
+                ui.desktop.Error.Failed { message } => bloodmark.app.say(mut s, "Couldn't open that: $message")
+            }
+        }
+    }
+    bloodmark.app.tidy(mut s)
+    ran
+}
+
+/// Uploads the open note's pictures once each. One that will not decode is remembered as
+/// empty, so it isn't tried again on every frame.
+priv fn load_pictures(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>) -> bool
+    needs { std.sys.Fs, ui.WindowHost } {
+    if !r.is_open(.Main) { return false }
+    let added = false
+    for path in s.wanted_pictures() {
+        if s.pictures.contains(path) { continue }
+        let pic = bloodmark.app.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 }
+        try {
+            let img = image.decode(std.sys.Fs.read("${s.vault}/$path")?, image.Caps.default())?
+            let (w, h) = (img.w.to_u64(), img.h.to_u64())
+            let _ = r.with_window(.Main, { mut win => { pic.id = win.upload_image(img.pixels, w, h) } })
+            // Most pictures in a vault are Retina screenshots, but Obsidian shows them 1:1.
+            if !pic.id.is_none() { pic = bloodmark.app.Picture { id: pic.id, w: w.to_f32(), h: h.to_f32() } }
+        } catch {
+            std.sys.IoError { .. } => bloodmark.app.say(mut s, "Couldn't read $path")
+            image.Error.Malformed => bloodmark.app.say(mut s, "$path is damaged")
+            image.Error.Unsupported => bloodmark.app.say(mut s, "bloodmark can't show the format of $path")
+            image.Error.PixelLimit { w, h } => bloodmark.app.say(mut s, "$path is too large to show ($w × $h)")
+        }
+        s.pictures.insert(path.clone(), pic)
+        added = true
+    }
+    added
+}
+
+/// The program playing a sound, and which start of which sound it is for.
+priv linear struct Player { child: Option<std.sys.IoChild>, turn: u64, since: u64 }
+
+/// Starts and stops the sound as the state asks, and keeps count of how far it is.
+priv fn play(mut s: bloodmark.app.State, mut p: Player, now: u64) needs { std.sys.Process } {
+    if s.tune.turn != p.turn {
+        p.turn = s.tune.turn
+        if std.mem.replace(mut p.child, .None) is .Some(old) { std.sys.IoChild.abort(move old) }
+        if s.tune.on && !s.tune.file.is_empty() {
+            let ask = std.sys.command("/usr/bin/afplay")
+            ask.args = [s.tune.file.clone()]
+            try {
+                let child = std.sys.spawn_io(ask, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+                if std.mem.replace(mut p.child, .Some(move child)) is .Some(old) { std.sys.IoChild.abort(move old) }
+                p.since = now
+            } catch { std.sys.IoError { .. } => { s.tune.on = false; bloodmark.app.say(mut s, "Couldn't play that sound") } }
+        }
+    }
+    if p.child is .None { return }
+    s.tune.at = s.tune.from + (now - p.since).to_f64() / 1_000_000_000.0
+    let length = if s.facts.get_view(s.tune.path) is .Some(f) { f.length } else { 0.0 }
+    if length > 0.0 && s.tune.at > length + 0.3 {
+        s.tune = bloodmark.app.Tune { path: s.tune.path.clone(), turn: p.turn }
+        if std.mem.replace(mut p.child, .None) is .Some(old) { std.sys.IoChild.abort(move old) }
+    }
+}
+
+/// Does errands until `errands` closes, beside the window: macOS takes a fifth of a second a page.
+priv fn help(errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>, vault: str, room: str, mark: str) needs { std.sys.Fs, std.sys.Process } {
+    let last = bloodmark.app.OpenPaper {}
+    loop {
+        let e = errands.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let _ = back.send(bloodmark.app.fetch(e, vault, room, mark, mut last))
+    }
+}
+
+/// Pages kept drawn at once. One takes about ten megabytes.
+const PAGES_KEPT: u64 = 24
+
+/// Takes in finished errands and starts the next one. Returns whether anything changed.
+priv fn run_errands(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>, errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>) -> bool needs { ui.WindowHost } {
+    if !r.is_open(.Main) { return false }
+    let changed = false
+    for path in std.mem.take(mut s.stale) {
+        let _ = s.facts.remove(path)
+        let keys: Vec<str> = [path.clone()]
+        for k in s.page_order { if k.starts_with("$path\n") { keys.push(k.clone()) } }
+        for k in keys { drop_picture(mut s, mut r, k) }
+        changed = true
+    }
+    if (back.try_recv()).ok() is .Some(f) {
+        s.fetching = false
+        changed = true
+        if f.w > 0 {
+            let key = bloodmark.app.page_key(f.path, f.page)
+            let pic = bloodmark.app.Picture { id: ui.ImageId.none(), w: f.w.to_f32(), h: f.h.to_f32() }
+            let _ = r.with_window(.Main, { mut win => { pic.id = win.upload_image(f.rgba, f.w, f.h) } })
+            if pic.id.is_none() { pic.w = 0.0 }
+            s.pictures.insert(key.clone(), pic)
+            s.page_order.push(move key)
+        } else if f.cut.is_empty() { s.pictures.insert(bloodmark.app.page_key(f.path, f.page), bloodmark.app.Picture { id: ui.ImageId.none(), w: 0.0, h: 0.0 }) }
+        s.fetched(f)
+        if s.page_order.len() > PAGES_KEPT {
+            let shown: Set<str> = Set.new()
+            for p in s.pages_on_screen() { let _ = shown.insert(bloodmark.app.page_key(p.0, p.1)) }
+            for k in s.page_order.clone() { if s.page_order.len() > PAGES_KEPT && !shown.contains(k) { drop_picture(mut s, mut r, k) } }
+        }
+    }
+    if !s.fetching && s.ready {
+        if s.errand() is .Some(e) { s.fetching = true; let _ = errands.send(e) }
+    }
+    changed
+}
+
+priv fn drop_picture(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>, key: str) needs { ui.WindowHost } {
+    if s.pictures.remove(key) is .Some(old) { if !old.id.is_none() { let _ = r.with_window(.Main, { mut w => w.release_image(old.id) }) } }
+    let left: Vec<str> = []
+    for k in s.page_order { if k != key { left.push(k.clone()) } }
+    s.page_order = move left
+}
+
+/// Map tiles kept drawn. One takes a megabyte.
+const TILES_KEPT: u64 = 96
+
+/// Draws a few of the map tiles on screen that aren't there yet.
+priv fn draw_tiles(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>) -> bool needs { ui.WindowHost } {
+    if !r.is_open(.Main) { return false }
+    // In the same points the page is laid out in, on a Retina screen as on any other.
+    let .Some(info) = r.window(.Main) else { return false }
+    let (w, h) = (info.w, info.h)
+    let todo = s.missing_tiles(ui.Size.new(w, h))
+    if todo.is_empty() { return false }
+    if s.world.is_empty() { s.world.push(bloodmark.core.World.read()) }
+    let ink = bloodmark.app.map_ink(s.look())
+    for n in 0..std.num.min(todo.len(), 3) {
+        let (z, x, y) = todo[n]
+        let key = bloodmark.app.tile_key(z, x, y, ink)
+        if s.pictures.contains(key) { continue }
+        let side = bloodmark.core.TILE_PX
+        let pic = bloodmark.app.Picture { id: ui.ImageId.none(), w: side.to_f32(), h: side.to_f32() }
+        let data = s.world[0].tile(z, x, y, ink)
+        let _ = r.with_window(.Main, { mut win => { pic.id = win.upload_image(data, side, side) } })
+        s.pictures.insert(key.clone(), pic)
+        s.tile_order.push(move key)
+    }
+    if s.tile_order.len() > TILES_KEPT {
+        // Those on screen stay, however many a large window shows.
+        let shown: Set<str> = Set.new()
+        for m in s.maps_on_screen(ui.Size.new(w, h)) {
+            let (z, all) = bloodmark.app.tiles_in(m.0, m.1, m.2)
+            for t in all { let _ = shown.insert(bloodmark.app.tile_key(z, t.0, t.1, ink)) }
+        }
+        let (kept, gone): (Vec<str>, Vec<str>) = ([], [])
+        let spare = s.tile_order.len() - TILES_KEPT
+        for k in s.tile_order { if gone.len() < spare && !shown.contains(k) { gone.push(k.clone()) } else { kept.push(k.clone()) } }
+        s.tile_order = move kept
+        for old in gone { if s.pictures.remove(old) is .Some(p) { if !p.id.is_none() { let _ = r.with_window(.Main, { mut win => win.release_image(p.id) }) } } }
+    }
+    r.wake_now()
+    true
+}
+
+/// Measures the open note's new words. Returns whether there were any.
+priv fn measure_words(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.app.Msg>) -> bool needs { ui.WindowHost } {
+    if !r.is_open(.Main) { return false }
+    let words = s.unmeasured()
+    if words.is_empty() { return false }
+    let _ = r.with_window(.Main, { mut w => { for p in words { s.learn(p.0, p.1, w.measure_text(p.0, p.1.size_pt, p.1.face, "")) } } })
+    true
+}
+
+/// Takes in finished scans and starts the next one. Returns whether anything changed.
+priv fn exchange(mut s: bloodmark.app.State, asks: std.sync.Channel<bloodmark.app.Ask>, sights: std.sync.Channel<bloodmark.app.Sight>, news: News, steps: Vec<str>, memory: Option<bloodmark.app.Memory>) -> bool
+    needs { std.sys.Clock } {
+    let changed = false
+    s.watched = news.on.load(.Acquire)
+    if news.stirred.swap(false, .AcqRel) { s.stirred = true }
+    if (sights.try_recv()).ok() is .Some(seen) {
+        s.reading = false
+        let current = seen.epoch == s.epoch
+        let config = seen.config is .Some(_)
+        // An answer that can't be used has to be asked for again.
+        if seen.failed || !(current || config) { s.stirred = true }
+        if current || config { changed = bloodmark.app.absorb(mut s, move seen) > 0 || config }
+        let (now, shift): (i64, i64) = bloodmark.app.clock() catch { std.sys.IoError { .. } => (0, 0) }
+        s.clock = now
+        s.shift = shift
+        s.today = bloodmark.core.day_of(s.clock)
+        if config && !s.ready {
+            s.ready = true
+            s.dark = s.config.dark
+            s.graph.options = s.config.graph.clone()
+            s.local.options = s.config.graph.clone()
+            s.local.options.search = ""
+            if memory is .Some(m) { bloodmark.app.reopen(mut s, m) }
+            s.jobs.push(.Theme)
+            if steps.is_empty() { if s.first_note() is .Some(first) { bloodmark.app.update(mut s, .Open { path: first.clone(), tab: memory is .Some(_) }) } }
+            for step in steps { bloodmark.app.script(mut s, step) }
+        }
+    }
+    if s.scan_due() {
+        s.reading = true
+        s.stirred = false
+        s.retry = s.ticks + 3
+        let _ = asks.send(s.ask(!s.ready))
+    }
+    changed
+}
+
+/// Where the font files are: inside the app (unpacked from its archive), or in the project when
+/// the program runs by itself. Empty when there are none, so Menlo stands in.
+priv fn font_folder(home: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try { bloodmark.app.font_folder(home)? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("The font files can't be read, so Menlo stands in"); "" }
+    }
+}
+
+/// Counts animated graph frames, so `--shot` can say how smooth they were.
+@derive(Copy)
+priv struct Pace {
+    frames: u64 = 0
+    slow: u64 = 0
+    worst: u64 = 0
+    first: u64 = 0
+    last: u64 = 0
+}
+
+priv fn Pace.mark(mut p: Pace, now: u64) {
+    if p.frames == 0 { p.first = now } else {
+        let gap = now - p.last
+        p.worst = std.num.max(p.worst, gap)
+        if gap > 25_000_000 { p.slow += 1 }
+    }
+    p.last = now
+    p.frames += 1
+}
+
+priv fn Pace.report(p: Pace) needs { std.sys.Stdio } {
+    let ms = (p.last - p.first) / 1_000_000
+    std.sys.Stdio.eprintln("pace: ${p.frames} frames in $ms ms, ${p.slow} over 25 ms, worst ${p.worst / 1_000_000} ms")
+}
+
+/// Pointer events for the steps `click:X,Y`, `rclick:X,Y` and `drag:X,Y,X,Y`, in order: kind
+/// (3 move, 4 down, 5 up), button bits and place. `keys:WORDS` types, with `<enter>` and `<tab>`
+/// for those keys (7 key, 8 character). They take the same road as a real mouse and keyboard.
+priv fn taps(steps: Vec<str>) -> Vec<(u32, u32, i32, i32)> {
+    let out: Vec<(u32, u32, i32, i32)> = []
+    for step in steps {
+        let at = bloodmark.core.find_at(step, ":", 0) ?? step.len()
+        let kind = bloodmark.core.cut(step, 0, at)
+        if kind == "keys" {
+            let words = bloodmark.core.cut(step, at + 1, step.len()).replace("<enter>", "\r").replace("<tab>", "\t")
+            for c in words.chars() {
+                let code: u32 = c
+                if code == 9 || code == 13 { out.push((7, 0, code.to_i32(), 0)) } else { out.push((8, 0, 0, code.to_i32())) }
+            }
+            continue
+        }
+        // `pinch:X,Y,PERCENT` zooms there to so many percent.
+        if kind == "pinch" {
+            let n = [(std.num.parse_f64(p)).to_f32() catch { std.Malformed { .. } => 0.0 } for p in bloodmark.core.cut(step, at + 1, step.len()).split(",")]
+            if n.len() != 3 || n[2] <= 0.0 { continue }
+            out.push((3, 8, n[0].to_i32(), n[1].to_i32()))
+            for _ in 0..10 { out.push((6, 8, 0, bloodmark.app.pinch_scroll(std.f32.exp(std.f32.ln(n[2] / 100.0) / 10.0)))) }
+            continue
+        }
+        if kind != "click" && kind != "rclick" && kind != "drag" && kind != "hover" { continue }
+        let n: Vec<i32> = []
+        for part in bloodmark.core.cut(step, at + 1, step.len()).split(",") { n.push(std.num.parse_i64(part).to_i32() catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }) }
+        if n.len() < 2 { continue }
+        // `hover:X,Y` moves the pointer there with ⌘ held.
+        if kind == "hover" { out.push((3, 1, n[0] - 1, n[1])); out.push((3, 1, n[0], n[1])); continue }
+        let button: u32 = if kind == "rclick" { 1u32 << 16 } else { 0 }
+        out.push((3, 0, n[0], n[1]))
+        out.push((4, button, n[0], n[1]))
+        if kind == "drag" && n.len() >= 4 {
+            for j in 1..=10 {
+                let k = j.to_i32()
+                out.push((3, 0, n[0] + (n[2] - n[0]) * k / 10, n[1] + (n[3] - n[1]) * k / 10))
+            }
+        }
+        // `drag` with a fifth number stays pressed, to photograph the drag itself.
+        if n.len() == 5 { continue }
+        let (x, y) = if n.len() == 4 { (n[2], n[3]) } else { (n[0], n[1]) }
+        out.push((5, button, x, y))
+    }
+    out
+}
+
+/// Registers the fonts in the folder `fonts`.
+priv fn put_faces(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, fonts: str) needs { ui.WindowHost } {
+    // The system's own fixed-width font stands in where the files are missing.
+    let faces: [(u8, str, str); 8] = [
+        (bloodmark.app.FACE_TEXT, "OpenMonoKinky-Regular", "Menlo-Regular"), (bloodmark.app.FACE_CODE, "OpenMonoKinky-Regular", "Menlo-Regular")
+        (bloodmark.app.FACE_MED, "OpenMonoKinky-Medium", "Menlo-Regular"), (bloodmark.app.FACE_STRONG, "OpenMonoKinky-Bold", "Menlo-Bold")
+        (bloodmark.app.FACE_ITALIC, "OpenMonoKinky-Italic", "Menlo-Italic"), (bloodmark.app.FACE_BOLD_ITALIC, "OpenMonoKinky-BoldItalic", "Menlo-BoldItalic")
+        (bloodmark.app.FACE_LABEL, "OpenMonoKinky-CondensedMedium", "Menlo-Regular"), (bloodmark.app.FACE_POSTER, "Anton-Regular", "Menlo-Bold")
+    ]
+    for f in faces { r.font(f.0, if fonts.is_empty() { f.2.clone() } else { "$fonts/${f.1}.ttf" }) }
+    r.font(bloodmark.app.FACE_MATH, "STIXTwoMath-Regular")
+}
+
+/// Sends one of `taps` to the window.
+priv fn tap(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, t: (u32, u32, i32, i32)) needs { ui.WindowHost } {
+    let _ = r.with_window(.Main, { mut w => { let _ = w.post_event(t.0, t.1, if t.0 < 6 { t.2 * 16 } else { t.2 }, if t.0 < 6 { t.3 * 16 } else { t.3 }) } })
+}
+
+/// Shows the welcome window until a vault is picked or made, and returns its folder, or nothing when
+/// the window is closed first. For a screenshot it first does `steps`.
+priv fn welcome(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.app.State, home: str, shot: str, steps: Vec<str>) -> str
+    needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    s.query = bloodmark.app.NEW_VAULT.clone()
+    let taps = if shot.is_empty() { [] } else { taps(steps) }
+    let frames: u64 = 0
+    while r.next(
+        mut s,
+        { _st, mut sh => show_window(mut sh) },
+        { _w, st, mut v => bloodmark.app.draw(st, mut v) },
+        { mut st, move msg, mut cmds => bloodmark.app.on(mut st, move msg, mut cmds) },
+    ) {
+        for job in std.mem.take(mut s.jobs) {
+            let to = match job {
+                .Vault { path } => if !path.is_empty() { path.clone() } else {
+                    ask_folder() catch {
+                        ui.desktop.Error.Unsupported => { bloodmark.app.say(mut s, "macOS can't ask for a folder"); "" }
+                        ui.desktop.Error.InvalidUrl { message } => { bloodmark.app.say(mut s, "couldn't ask for a folder: $message"); "" }
+                        ui.desktop.Error.InvalidInput { message } => { bloodmark.app.say(mut s, "couldn't ask for a folder: $message"); "" }
+                        ui.desktop.Error.Failed { message } => { bloodmark.app.say(mut s, "couldn't ask for a folder: $message"); "" }
+                    }
+                }
+                .MakeVault { path } => bloodmark.app.make_vault(mut s, path, home) ?? ""
+                _ => ""
+            }
+            if !to.is_empty() && !bloodmark.app.is_there(to) { bloodmark.app.say(mut s, "can't find $to"); to = "" }
+            r.invalidate(.Main)
+            if !to.is_empty() { return to }
+        }
+        if shot.is_empty() { continue }
+        r.invalidate(.Main)
+        r.wake_now()
+        frames += 1
+        if frames > 5 && frames - 6 < taps.len() { tap(mut r, taps[frames - 6]) }
+        if frames == taps.len() + 30 {
+            let _ = r.with_window(.Main, { mut w => { let _ = w.screenshot(shot) } })
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.app.State, asks: std.sync.Channel<bloodmark.app.Ask>, sights: std.sync.Channel<bloodmark.app.Sight>, news: News, errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>, shot: str, steps: Vec<str>, memory: Option<bloodmark.app.Memory>) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, AppKit } {
+    let frames: u64 = 0
+    // `wait:N` holds the screenshot for N seconds of normal running.
+    let hold: u64 = 0
+    for step in steps {
+        if step.starts_with("wait:") { hold = std.num.parse_u64(bloodmark.core.cut(step, 5, step.len())) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } }
+    }
+    // `stay:N` runs on for N seconds after the pointer steps, long enough for them to be saved.
+    let stay: u64 = 0
+    for step in steps { if step.starts_with("stay:") { stay = std.num.parse_u64(bloodmark.core.cut(step, 5, step.len())) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } }
+    let until: u64 = 0
+    let taps = if shot.is_empty() { [] } else { taps(steps) }
+    let tapped: u64 = 0
+    let pace = Pace {}
+    let noted = s.ticks
+    let player = Player { child: .None, turn: 0, since: 0 }
+    defer { let Player { child, .. } = move player; if move child is .Some(c) { std.sys.IoChild.abort(move c) } }
+    let zoom: u64 = 100
+    let pad: Option<Trackpad> = .None
+    // The step `ink` lets a screenshot run it too, and tells how fast its frames came.
+    s.pours = shot.is_empty() || steps.contains("ink")
+    let _ = exchange(mut s, asks, sights, news, steps, memory)
+    while r.next(
+        mut s,
+        { st, mut sh => {
+            show_window(mut sh)
+            sh.every("tick", std.time.millis(1000), .Tick)
+            if st.reading || st.fetching { sh.every("poll", std.time.millis(50), .Poll) }
+        } },
+        { _w, st, mut v => bloodmark.app.draw(st, mut v) },
+        { mut st, move msg, mut cmds => bloodmark.app.on(mut st, move msg, mut cmds) },
+    ) {
+        let arrived = exchange(mut s, asks, sights, news, steps, memory)
+        let ran = drain(mut s, mut r)
+        let drawn = run_errands(mut s, mut r, errands, back)
+        if s.ready && draw_tiles(mut s, mut r) { drawn = true }
+        play(mut s, mut player, r.now_ns())
+        if load_pictures(mut s, mut r) || ran || arrived || drawn {
+            s.rev += 1
+            r.invalidate(.Main)
+        }
+        if s.prefs.zoom != zoom && r.is_open(.Main) {
+            zoom = s.prefs.zoom
+            let _ = r.with_window(.Main, { mut w => { let _ = w.set_ui_scale(zoom * 10) } })
+            r.invalidate(.Main)
+        }
+        if r.is_open(.Main) {
+            if pad is .None { pad = Trackpad.watch() }
+            if pad is .Some(p) {
+                if p.moved() is .Some(by) {
+                    let _ = r.with_window(.Main, { mut w => {
+                        let k = 16.0 / std.num.max<f32>(w.ui_scale(), 0.5)
+                        let _ = w.post_event(3, 8, (by.1 * k).to_i32(), (by.2 * k).to_i32())
+                        let _ = w.post_event(6, 8, 0, bloodmark.app.pinch_scroll(by.0))
+                    } })
+                }
+            }
+        }
+        s.sync()
+        if s.ticks != noted { noted = s.ticks; bloodmark.app.remember(mut s) }
+        if measure_words(mut s, mut r) { r.invalidate(.Main) }
+        if s.pours && s.pour is .Some(_) {
+            if !shot.is_empty() { pace.mark(r.now_ns()) }
+            if less_motion() { bloodmark.app.skip_pour(mut s) } else { bloodmark.app.advance_pour(mut s, r.now_ns()) }
+            r.invalidate(.Main)
+            r.wake_now()
+        }
+        let graphs = false
+        for t in s.visible() { if s.tabs[t].graph { graphs = true } }
+        let whole = graphs && s.graph.busy
+        let local = s.shows_local() && s.local.busy
+        if whole || local {
+            if !shot.is_empty() { pace.mark(r.now_ns()) }
+            if whole { s.graph.advance(r.now_ns()) }
+            if local { s.local.advance(r.now_ns()) }
+            r.invalidate(.Main)
+            r.wake_now()
+        }
+        if !shot.is_empty() && s.ticks >= hold {
+            r.wake_now()
+            if !s.ready { continue }
+            r.invalidate(.Main)
+            if tapped < taps.len() {
+                let t = taps[tapped]
+                tapped += 1
+                pace.mark(r.now_ns())
+                until = s.ticks + stay
+                tap(mut r, t)
+                continue
+            }
+            if s.ticks < until || (s.pours && s.pour is .Some(_)) { continue }
+            frames += 1
+            if frames == 20 {
+                if pace.frames > 0 { pace.report() }
+                if s.charts.len() > 0 {
+                    let bad: Vec<str> = []
+                    s.charts.for_each { _key, c => if !c.trouble.is_empty() { bad.push(c.trouble.clone()) } }
+                    std.sys.Stdio.eprintln("diagrams: ${s.charts.len() - bad.len()} drawn, ${bad.len()} not ${std.text.join(bad, "; ")}")
+                }
+                let ok = false
+                let _ = r.with_window(.Main, { mut w => { ok = w.screenshot(shot) } })
+                return if ok { 0 } else { 1 }
+            }
+        }
+    }
+    s.flush_all()
+    let _ = drain(mut s, mut r)
+    bloodmark.app.remember(mut s)
+    0
+}
+
+/// The region set in System Settings, such as `en_ID`, or empty if it can't be read.
+priv fn locale() -> str needs { std.sys.Process } {
+    let ask = std.sys.command("/usr/bin/defaults")
+    ask.args = ["read", "-g", "AppleLocale"]
+    ask.timeout_ns = 2_000_000_000
+    let out = std.sys.Process.run(ask) catch { std.sys.IoError { .. } => return "", std.sys.Nonzero { .. } => return "" }
+    out.stdout.trim()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks, std.os.Libc, AppKit } {
+        let args = std.os.args()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let library = "$home/Library/Application Support"
+        let own = bloodmark.app.known_vaults("$library/bloodmark")
+        let theirs = bloodmark.app.obsidian_vaults(library)
+        // `--shot FILE [STEP...]` draws a settled frame to a PNG and quits.
+        let shot = if args.len() > 2 && args[1] == "--shot" { args[2].clone() } else { "" }
+        let steps: Vec<str> = []
+        for i in 3..std.num.max(args.len(), 3) { steps.push(args[i].clone()) }
+        let fonts = font_folder(home)
+        let r = ui.app.Runner.open<Win, bloodmark.app.Msg>()
+        defer r.close()
+        put_faces(mut r, fonts)
+        // The vault asked for, or else the one used last, as long as it is there.
+        let vault = if args.len() > 0 { if args[0] == WELCOME { "" } else { bare_folder(args[0]) } } else if !own.is_empty() && bloodmark.app.is_there(own[0]) { own[0].clone() } else { "" }
+        if vault.is_empty() {
+            let hello = bloodmark.app.State.new("")
+            bloodmark.app.list_vaults(mut hello, own, theirs)
+            if args.is_empty() && !own.is_empty() { bloodmark.app.say(mut hello, "can't find ${own[0]}") }
+            vault = welcome(mut r, mut hello, home, shot, steps)
+            if vault.is_empty() { return 0 }
+            steps = []
+        }
+        let s = bloodmark.app.State.new(vault)
+        bloodmark.app.list_vaults(mut s, own, theirs)
+        if !home.is_empty() {
+            s.safety = "$library/bloodmark/recovery"
+            s.past = "$library/bloodmark/history"
+        }
+        s.dates = bloodmark.core.date_order(locale())
+        s.fonts = move fonts
+        bloodmark.app.recover(mut s)
+        // A screenshot starts clean and leaves nothing behind, unless it is about just that.
+        if !home.is_empty() && (shot.is_empty() || steps.contains("remember")) { s.memory_path = bloodmark.app.memory_file("$library/bloodmark", s.vault) }
+        if shot.is_empty() {
+            try { let (now, _) = bloodmark.app.clock()?; bloodmark.app.tidy_versions(s, now)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Old versions couldn't be tidied away") }
+        }
+        let memory = bloodmark.app.recall(mut s)
+        let asks = std.sync.Channel.new<bloodmark.app.Ask>(0)
+        let sights = std.sync.Channel.new<bloodmark.app.Sight>(0)
+        let news = News.new()
+        let errands = std.sync.Channel.new<bloodmark.app.Errand>(1)
+        let back = std.sync.Channel.new<bloodmark.app.Fetched>(1)
+        // Pages and sounds made for showing go here and are deleted again; never in the vault.
+        let folder = s.vault.clone()
+        let room = "$home/Library/Caches/bloodmark"
+        std.sys.Fs.make_dir_all(room) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("PDFs can't be shown: $room can't be made") }
+        let mark = "${std.time.wall_ns()}"
+        s.room = room.clone()
+        let code: u8 = 0
+        scope {
+            let reader = fork { keep_reading(folder, asks, sights, news) }
+            let helper = fork { help(errands, back, folder, room, mark) }
+            code = window(mut r, mut s, asks, sights, news, errands, back, shot, steps, memory)
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(errands)
+            reader.join_ok()
+            helper.join_ok()
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move sights)
+        std.sync.Channel.release(move errands)
+        std.sync.Channel.release(move back)
+        bloodmark.app.clear_away("$room/$mark-cut.wav")
+        code
+    }
+}

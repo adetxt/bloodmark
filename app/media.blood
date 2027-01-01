@@ -1,0 +1,435 @@
+/// Files that aren't notes: pictures, PDFs, sound and video. macOS draws a PDF's pages and a
+/// video's still, and plays sound; that work is done beside the window, one errand at a time.
+namespace bloodmark.app
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind { Picture, Paper, Sound, Film }
+
+pub fn media_kind(path: str) -> Option<MediaKind> {
+    if is_picture(path) { return .Some(.Picture) }
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".pdf") { return .Some(.Paper) }
+    for end in [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".3gp", ".aac", ".aiff"] { if low.ends_with(end) { return .Some(.Sound) } }
+    for end in [".mp4", ".mov", ".webm", ".mkv", ".ogv", ".m4v"] { if low.ends_with(end) { return .Some(.Film) } }
+    .None
+}
+
+/// What is known about a PDF, sound or video.
+pub struct MediaFacts {
+    /// Pages in a PDF; one for a video.
+    pub pages: u64 = 0
+    /// How long a sound is, in seconds.
+    pub length: f64 = 0.0
+    /// Why it can't be shown, or empty.
+    pub trouble: str = ""
+}
+
+/// A sound being played, or stopped partway.
+pub struct Tune {
+    pub path: str = ""
+    pub on: bool = false
+    /// Seconds from its start, now and when it was last started.
+    pub at: f64 = 0.0
+    pub from: f64 = 0.0
+    /// Counts each start and stop, so the player notices.
+    pub turn: u64 = 0
+    /// The file to play from `from` on, once it is there.
+    pub file: str = ""
+}
+
+@derive(Eq, Show)
+pub enum MediaMsg {
+    /// To a place in pages: 2.5 is halfway down the third.
+    Scroll(f32)
+    Zoom(f32)
+    Play(str)
+    Seek { path: str, at: f64 }
+    /// Opens the file in the app macOS uses for it.
+    Outside(str)
+}
+
+/// Work for the helper beside the window.
+pub enum Errand {
+    Page { path: str, page: u64 }
+    Facts { path: str }
+    /// The web page at `url`.
+    Site { url: str }
+    /// A sound from `from` seconds on, as a file of its own.
+    Cut { path: str, from: f64 }
+}
+
+pub struct Fetched {
+    pub path: str
+    pub page: u64 = 0
+    pub facts: MediaFacts = MediaFacts {}
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub rgba: Vec<u8> = []
+    pub cut: str = ""
+}
+
+/// Under what name a page's picture is kept. No vault path holds a line break.
+pub fn page_key(path: str, page: u64) -> str { "$path\n$page" }
+
+/// The page `page=3` in a link's `sub` leads to, from zero.
+pub fn page_in(sub: str) -> u64 {
+    let at = (bloodmark.core.find_at(sub, "page=", 0) ?? return 0) + 5
+    let z = at
+    while z < sub.len() && z < at + 6 && sub.byte(z) >= '0' && sub.byte(z) <= '9' { z += 1 }
+    let n = std.num.parse_u64(bloodmark.core.cut(sub, at, z)) catch { std.Malformed { .. } => 1, std.Overflow { .. } => 1 }
+    if n > 0 { n - 1 } else { 0 }
+}
+
+/// Whether tab `tab` shows a file that isn't text, which is never written to.
+pub fn State.media_tab(s: State, tab: u64) -> bool { !s.tabs[tab].path.is_empty() && !bloodmark.core.is_text_path(s.tabs[tab].path) }
+
+pub fn State.on_media(s: State) -> bool { s.media_tab(s.active) }
+
+/// Height over width of a page. One not drawn yet is taken to be like the first.
+pub fn State.page_ratio(s: State, path: str, page: u64) -> f32 {
+    if s.page_sizes.lookup(page_key(path, page)) is .Some(r) { return r }
+    s.page_sizes.lookup(page_key(path, 0)) ?? 1.414
+}
+
+const PAGE_GAP: f32 = 12.0
+
+/// The place `dy` points below `at`, for pages `width` wide.
+pub fn State.page_step(s: State, path: str, at: f32, dy: f32, width: f32, pages: u64) -> f32 {
+    if pages == 0 { return 0.0 }
+    let n = std.num.min(std.f32.floor(std.num.max<f32>(at, 0.0)).to_u64(), pages - 1)
+    let tall = s.page_ratio(path, n) * width + PAGE_GAP
+    let y = std.num.min<f32>(at - n.to_f32(), 1.0) * tall + dy
+    while y < 0.0 && n > 0 { n -= 1; tall = s.page_ratio(path, n) * width + PAGE_GAP; y += tall }
+    while y >= tall && n + 1 < pages { y -= tall; n += 1; tall = s.page_ratio(path, n) * width + PAGE_GAP }
+    n.to_f32() + std.num.clamp<f32>(y / tall, 0.0, 0.9999)
+}
+
+/// The furthest place that still fills a pane `h` tall.
+pub fn State.page_end(s: State, path: str, h: f32, width: f32, pages: u64) -> f32 { s.page_step(path, pages.to_f32(), -h, width, pages) }
+
+/// Pages of PDFs and stills of videos on screen, by file and page.
+pub fn State.pages_on_screen(s: State) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for n in s.visible() {
+        let path: view str = s.tabs[n].path
+        if s.media_tab(n) {
+            if media_kind(path) is .Some(.Film) { out.push((path.to_owned(), 0)) }
+            if media_kind(path) is .Some(.Paper) {
+                let more = std.f32.ceil(2.0 / (s.media_zoom.lookup(path) ?? 1.0)).to_u64() + 1
+                let pages = std.num.max(if s.facts.get_view(path) is .Some(f) { f.pages } else { 1 }, 1)
+                // The file may have got shorter since its place was kept.
+                let first = std.num.min(std.f32.floor(s.tabs[n].scroll).to_u64(), pages - 1)
+                let last = std.num.min(first + more, pages)
+                for p in first..last { out.push((path.to_owned(), p)) }
+            }
+        } else if s.canvas_tab(n) {
+            if s.desk_of(n) is .Some(d) { if s.prefs.web { for c in d.board.cards { if c.kind == .Link && bloodmark.core.is_web(c.body) { out.push((c.body.clone(), 0)) } } }; for b in d.bodies { if b.picture && !is_picture(b.path) { out.push((b.path.clone(), b.page)) } } }
+        }
+    }
+    for o in s.on_screen() {
+        if !o.0.contains("![") { continue }
+        for r in bloodmark.core.parse_note(o.0).refs {
+            if !r.link.embed { continue }
+            let kind = media_kind(r.link.target)
+            if !(kind is .Some(.Paper)) && !(kind is .Some(.Film)) { continue }
+            if s.index.resolve(r.link.target, o.1) is .Some(f) { out.push((s.index.files[f].path.clone(), page_in(r.link.sub))) }
+        }
+    }
+    out
+}
+
+/// The next thing to have done, or `None` when all is there.
+pub fn State.errand(s: State) -> Option<Errand> {
+    if s.tune.on && s.tune.file.is_empty() { return .Some(.Cut { path: s.tune.path.clone(), from: s.tune.from }) }
+    for p in s.pages_on_screen() {
+        if s.pictures.contains(page_key(p.0, p.1)) { continue }
+        // Past the end, or known not to work.
+        if s.facts.get_view(p.0) is .Some(f) { if p.1 >= f.pages { continue } }
+        return .Some(if bloodmark.core.is_web(p.0) { Errand.Site { url: p.0.clone() } } else { .Page { path: p.0.clone(), page: p.1 } })
+    }
+    for n in s.visible() { let p: view str = s.tabs[n].path; if media_kind(p) is .Some(.Sound) && !s.facts.contains(p) { return .Some(.Facts { path: p.to_owned() }) } }
+    for n in s.visible() {
+        if !s.canvas_tab(n) { continue }
+        if s.desk_of(n) is .Some(d) { for b in d.bodies { if b.sounds() && !s.facts.contains(b.path) { return .Some(.Facts { path: b.path.clone() }) } } }
+    }
+    for o in s.on_screen() {
+        if !o.0.contains("![") { continue }
+        for r in bloodmark.core.parse_note(o.0).refs {
+            if !r.link.embed || !(media_kind(r.link.target) is .Some(.Sound)) { continue }
+            let .Some(f) = s.index.resolve(r.link.target, o.1) else { continue }
+            if !s.facts.contains(s.index.files[f].path) { return .Some(.Facts { path: s.index.files[f].path.clone() }) }
+        }
+    }
+    .None
+}
+
+/// Takes in what an errand brought back, all but the picture itself.
+pub fn State.fetched(mut s: State, f: Fetched) {
+    if !f.cut.is_empty() {
+        // The sound may have been stopped or moved on since.
+        if s.tune.on && s.tune.path == f.path && s.tune.file.is_empty() { s.tune.file = f.cut.clone(); s.tune.turn += 1 }
+        return
+    }
+    if !f.facts.trouble.is_empty() && !s.facts.contains(f.path) { say(mut s, f.facts.trouble) }
+    if s.tune.on && s.tune.path == f.path && !f.facts.trouble.is_empty() { s.tune.on = false; s.tune.turn += 1 }
+    if f.w > 0 { s.page_sizes.insert(page_key(f.path, f.page), f.h.to_f32() / f.w.to_f32()) }
+    s.facts.insert(f.path.clone(), MediaFacts { pages: f.facts.pages, length: f.facts.length, trouble: f.facts.trouble.clone() })
+}
+
+fn on_media_msg(mut s: State, move what: MediaMsg) {
+    match move what {
+        .Scroll(to) => { let t = s.active; if s.media_tab(t) { s.tabs[t].scroll = to } }
+        .Zoom(by) => {
+            let path = s.tabs[s.active].path.clone()
+            let was = s.media_zoom.lookup(path) ?? 1.0
+            s.media_zoom.insert(move path, std.num.clamp<f32>(was * by, 0.4, 3.0))
+        }
+        .Play(path) => {
+            let same = s.tune.path == path
+            if same && s.tune.on { s.tune = Tune { path: move path, at: s.tune.at, from: s.tune.at, turn: s.tune.turn + 1 }; return }
+            play_from(mut s, path, if same { s.tune.at } else { 0.0 })
+        }
+        .Seek { path, at } => play_from(mut s, path, at)
+        .Outside(path) => s.jobs.push(.Outside { path: move path })
+    }
+}
+
+priv fn play_from(mut s: State, path: str, to: f64) {
+    let at = to
+    if s.facts.get_view(path) is .Some(f) {
+        if !f.trouble.is_empty() { let why = f.trouble.clone(); say(mut s, why); return }
+        if f.length > 0.0 && at >= f.length - 0.2 { at = 0.0 }
+    }
+    s.tune = Tune { path: path.clone(), on: true, at, from: at, turn: s.tune.turn + 1 }
+}
+
+/// Seconds as minutes and seconds.
+pub fn play_time(x: f64) -> str {
+    let n = std.num.max<f64>(x, 0.0).to_u64()
+    let (h, m, sec) = (n / 3600, n / 60 % 60, n % 60)
+    let tail = if sec < 10 { "0$sec" } else { "$sec" }
+    if h > 0 { "$h:${if m < 10 { "0" } else { "" }}$m:$tail" } else { "$m:$tail" }
+}
+
+/// The PDF the helper worked on last, so that its pages aren't looked up again for each one.
+pub struct OpenPaper {
+    pub path: str = ""
+    pub changed: i64 = 0
+    pub data: Vec<u8> = []
+    pub doc: Option<pdf.Doc> = .None
+    pub pages: Vec<pdf.PageInfo> = []
+    /// Counts what was drawn. macOS remembers pictures by file name, so no name is used twice.
+    pub turn: u64 = 0
+}
+
+/// Does one errand for the vault in folder `vault`. What it makes goes in folder `room`, under
+/// names starting with `mark`.
+pub fn fetch(errand: Errand, vault: str, room: str, mark: str, mut last: OpenPaper) -> Fetched needs { std.sys.Fs, std.sys.Process } {
+    match errand {
+        .Page { path, page } => {
+            let out = Fetched { path: path.clone(), page }
+            draw_page(mut out, "$vault/$path", "$room/$mark", mut last) catch {
+                std.sys.IoError { .. } => out.facts.trouble = "macOS couldn't draw ${bloodmark.core.base_name(path)}"
+                std.sys.Nonzero { .. } => out.facts.trouble = "macOS couldn't draw ${bloodmark.core.base_name(path)}"
+                image.Error.Malformed => out.facts.trouble = "macOS couldn't draw ${bloodmark.core.base_name(path)}"
+                image.Error.Unsupported => out.facts.trouble = "macOS couldn't draw ${bloodmark.core.base_name(path)}"
+                image.Error.PixelLimit { .. } => out.facts.trouble = "${bloodmark.core.base_name(path)} is too large to show"
+            }
+            out
+        }
+        .Site { url } => {
+            let out = Fetched { path: url.clone() }
+            draw_site(mut out, url, "$room/$mark", mut last) catch {
+                std.sys.IoError { .. } => out.facts.trouble = "Couldn't load $url"
+                std.sys.Nonzero { .. } => out.facts.trouble = "Couldn't load $url"
+                image.Error.Malformed => out.facts.trouble = "macOS couldn't draw $url"
+                image.Error.Unsupported => out.facts.trouble = "macOS couldn't draw $url"
+                image.Error.PixelLimit { .. } => out.facts.trouble = "$url is too large to show"
+            }
+            out
+        }
+        .Facts { path } => {
+            let out = Fetched { path: path.clone() }
+            let ask = std.sys.command("/usr/bin/afinfo")
+            ask.args = ["$vault/$path"]
+            ask.timeout_ns = 10_000_000_000
+            let words = ""
+            try { words = std.sys.Process.run(ask)?.stdout.clone() } catch { std.sys.IoError { .. } => words = "", std.sys.Nonzero { .. } => words = "" }
+            out.facts.length = length_in(words)
+            if out.facts.length <= 0.0 { out.facts.trouble = "macOS can't play ${bloodmark.core.base_name(path)}" }
+            out
+        }
+        .Cut { path, from } => {
+            let out = Fetched { path: path.clone() }
+            out.cut = "$vault/$path"
+            if from > 0.0 {
+                cut_sound("$vault/$path", "$room/$mark", from, mut out.cut) catch {
+                    std.sys.IoError { .. } => out.facts.trouble = "Couldn't move in ${bloodmark.core.base_name(path)}"
+                    std.sys.Nonzero { .. } => out.facts.trouble = "Couldn't move in ${bloodmark.core.base_name(path)}"
+                }
+                if !out.facts.trouble.is_empty() { out.cut = "" }
+            }
+            out
+        }
+    }
+}
+
+/// `estimated duration: 6.000000 sec` in what `afinfo` says.
+fn length_in(words: str) -> f64 {
+    let at = (bloodmark.core.find_at(words, "estimated duration:", 0) ?? return 0.0) + 19
+    let end = bloodmark.core.find_at(words, "sec", at) ?? words.len()
+    std.num.parse_f64(bloodmark.core.cut(words, at, end).trim()) catch { std.Malformed { .. } => 0.0 }
+}
+
+/// Writes a sound from `from` seconds on. It is plain mono sound, so that it can be cut anywhere.
+priv fn cut_sound(full: str, stem: str, from: f64, mut to: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let whole = "$stem-whole.wav"
+    defer clear_away(whole)
+    let ask = std.sys.command("/usr/bin/afconvert")
+    ask.args = ["-f", "WAVE", "-d", "LEI16@24000", "-c", "1", full.clone(), whole.clone()]
+    ask.timeout_ns = 60_000_000_000
+    let _ = std.sys.Process.run(ask)?
+    let data = std.sys.Fs.read(whole)?
+    to = "$stem-cut.wav"
+    std.sys.Fs.write(to, wav_from(data, from))?
+}
+
+/// The same 16-bit mono WAV at 24,000 samples a second, starting `from` seconds in.
+fn wav_from(data: Vec<u8>, from: f64) -> Vec<u8> {
+    // Blocks follow the first 12 bytes: a name, a length, and that many bytes.
+    let at: u64 = 12
+    let (start, end): (u64, u64) = (data.len(), data.len())
+    while at + 8 <= data.len() {
+        let size = data[at + 4].to_u64() + (data[at + 5].to_u64() << 8) + (data[at + 6].to_u64() << 16) + (data[at + 7].to_u64() << 24)
+        if data[at] == 'd' && data[at + 1] == 'a' && data[at + 2] == 't' && data[at + 3] == 'a' { start = at + 8; end = std.num.min(start + size, data.len()); break }
+        at += 8 + size + size % 2
+    }
+    let skip = std.num.min((std.num.max<f64>(from, 0.0) * 24000.0).to_u64() * 2, end - start)
+    let body = data.view_of()[start + skip..end]
+    let out = std.bytes.Bytes.with_capacity(body.len() + 44)
+    out.push_str("RIFF")
+    out.push_u32_le((body.len() + 36).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(24000)
+    out.push_u32_le(48000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deletes a file made here, if it was made.
+pub fn clear_away(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return } }
+
+/// Draws a page of a PDF, or a video's still.
+priv fn draw_page(mut out: Fetched, full: str, stem: str, mut last: OpenPaper)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, image.Error } {
+    let from = full.clone()
+    last.turn += 1
+    let single = "$stem-${last.turn}.pdf"
+    out.facts.pages = 1
+    if media_kind(full) is .Some(.Paper) {
+        let changed = std.sys.Fs.stat(full)?.modified.ns
+        if last.path != full || last.changed != changed {
+            last = OpenPaper { turn: last.turn, path: full.clone(), changed, data: std.sys.Fs.read(full)? }
+            // One this can't take apart still has its first page drawn by macOS.
+            if (try take_apart(last.data)).ok() is .Some(got) {
+                let (doc, pages) = move got
+                last.doc = .Some(move doc)
+                last.pages = move pages
+            }
+        }
+        if !last.pages.is_empty() { out.facts.pages = last.pages.len() }
+        if out.page >= out.facts.pages { return }
+        if last.pages.len() > 1 {
+            let one = one_page(mut last, out.page)
+            if !one.is_empty() { std.sys.Fs.write(single, one)?; from = single.clone() } else if out.page > 0 { return }
+        }
+    }
+    defer clear_away(single)
+    preview(mut out, from, stem)?
+}
+
+/// Has macOS draw the file `from`.
+priv fn preview(mut out: Fetched, from: str, stem: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, image.Error } {
+    let ask = std.sys.command("/usr/bin/qlmanage")
+    ask.args = ["-t", "-s", "1800", "-o", bloodmark.core.folder_of(stem), from.clone()]
+    ask.timeout_ns = 15_000_000_000
+    let _ = std.sys.Process.run(ask)?
+    let made = "${bloodmark.core.folder_of(stem)}/${bloodmark.core.base_name(from)}.png"
+    defer clear_away(made)
+    let img = image.decode(std.sys.Fs.read(made)?, image.Caps.default())?
+    out.w = img.w.to_u64()
+    out.h = img.h.to_u64()
+    out.rgba = img.pixels.view_of().to_vec()
+}
+
+/// Files loaded for one web page, at most.
+const SITE_SHEETS: u64 = 10
+const SITE_PICS: u64 = 16
+
+/// Loads `urls` into files named `stem` and their place. Only the web can be reached, and nothing
+/// is sent along that says who asks. Returns where the last one was found in the end.
+priv fn load_web(urls: Vec<str>, stem: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let ask = std.sys.command("/usr/bin/curl")
+    ask.args = ["-q", "-sL", "--globoff", "--compressed", "--proto", "=http,https", "--proto-redir", "=http,https", "--connect-timeout", "5", "--max-time", "10", "--max-filesize", "6000000", "-A", "Mozilla/5.0", "--parallel", "-w", "%{url_effective}"]
+    for i in 0..urls.len() { ask.args.push("-o"); ask.args.push("$stem$i"); ask.args.push(urls[i].clone()) }
+    ask.timeout_ns = 14_000_000_000
+    std.sys.Process.run(ask)?.stdout.clone()
+}
+
+/// Draws the top of a web page. macOS draws it from a file that needs nothing more, so no script of
+/// the page runs.
+priv fn draw_site(mut out: Fetched, url: str, stem: str, mut last: OpenPaper) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, image.Error } {
+    if !bloodmark.core.is_web(url) { return }
+    last.turn += 1
+    let name = "$stem-${last.turn}"
+    defer for i in 0..SITE_SHEETS + SITE_PICS { clear_away("$name-$i") }
+    let found = load_web([url.clone()], "$name-")?
+    let base = if bloodmark.core.is_web(found) { found } else { url.clone() }
+    let html = std.text.from_utf8_lossy(std.sys.Fs.read("$name-0")?.view_of())
+    let needs = bloodmark.core.page_needs(html, base, SITE_SHEETS, SITE_PICS)
+    clear_away("$name-0")
+    let got: Map<str, str> = Map.new()
+    if !needs.is_empty() {
+        // A style or picture that doesn't come is done without.
+        let _ = (try load_web([n.url.clone() for n in needs], "$name-")).ok()
+        for i in 0..needs.len() {
+            let data = (try std.sys.Fs.read("$name-$i")).ok() ?? []
+            if data.is_empty() { continue }
+            if needs[i].sheet { got.insert(needs[i].url.clone(), std.text.from_utf8_lossy(data.view_of())) }
+            else if bloodmark.core.picture_type(data.view_of()) is .Some(kind) { got.insert(needs[i].url.clone(), "data:$kind;base64,${std.enc.base64_str(data.view_of(), .Standard)}") }
+        }
+    }
+    let page = "$name.html"
+    defer clear_away(page)
+    std.sys.Fs.write(page, std.bytes.of_str(bloodmark.core.page_whole(html, base, got)))?
+    out.facts.pages = 1
+    preview(mut out, page, stem)?
+}
+
+priv fn take_apart(data: Vec<u8>) -> (pdf.Doc, Vec<pdf.PageInfo>) fails { pdf.Error } {
+    let doc = pdf.parse_doc(data.view_of())?
+    let pages = pdf.collect_pages(data.view_of(), mut doc)?
+    (move doc, move pages)
+}
+
+/// Page `page` as a PDF of its own, or nothing if it can't be taken out.
+fn one_page(mut last: OpenPaper, page: u64) -> Vec<u8> {
+    let .Some(doc) = std.mem.take(mut last.doc) else { return [] }
+    let out = (try write_page(last, mut doc, page)).ok() ?? []
+    last.doc = .Some(move doc)
+    out
+}
+
+priv fn write_page(last: OpenPaper, mut doc: pdf.Doc, page: u64) -> Vec<u8> fails { pdf.Error } {
+    let w = pdf.Writer.new(65536)
+    pdf.append_doc_pages(mut w, last.data.view_of(), mut doc, last.pages.view_of(), [page])?
+    pdf.finish_pdf(mut w)?
+    w.out.view_of().to_vec()
+}

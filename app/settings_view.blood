@@ -1,0 +1,169 @@
+/// The settings dialog. What it changes is kept by bloodmark, and Obsidian's own files stay as they are.
+namespace bloodmark.app
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab { General, Notes, Hotkeys }
+
+@derive(Eq, Show)
+pub enum SettingsMsg {
+    Tab(SettingsTab)
+    /// Sets one of `Prefs` by name.
+    Set { name: str, to: str }
+    /// Sets one of `PLACES`, or goes back to the vault's own.
+    Place { name: str, to: Option<str> }
+    /// Waits for a key for a command, or stops waiting.
+    Listen(Option<u64>)
+    Pressed(str)
+    Unbind { at: u64, chord: str }
+    Restore(u64)
+}
+
+fn on_settings(mut s: State, move what: SettingsMsg) {
+    match move what {
+        .Tab(to) => { s.settings = to; s.listening = .None; s.query = "" }
+        .Set { name, to } => {
+            match name {
+                "theme" => turn_to(mut s, to != "light")
+                "title" => s.prefs.title = move to
+                "props" => s.prefs.props = move to
+                "slash" => s.prefs.slash = move to
+                "pinch" => s.prefs.pinch = move to
+                "css" => { s.prefs.css = move to; s.jobs.push(.Theme) }
+                "zoom" => s.prefs.zoom = std.num.parse_u64(to) catch { std.Malformed { .. } => 100, std.Overflow { .. } => 100 }
+                "text" => {
+                    s.prefs.text = std.num.clamp<u64>(std.num.parse_u64(to) catch { std.Malformed { .. } => 16, std.Overflow { .. } => 16 }, 10, 30)
+                    // Laid out again at the new size.
+                    s.sums = Map.new()
+                    s.widths_seen = []
+                    s.charts_seen = ("", s.dark)
+                }
+                "history" => s.prefs.history = to == "on"
+                "web" => s.prefs.web = to == "on"
+                "narrow" => s.prefs.narrow = to == "on"
+                _ => {}
+            }
+            apply_prefs(mut s)
+        }
+        .Place { name, to } => { pick_place(mut s, name, move to); apply_prefs(mut s) }
+        .Listen(at) => s.listening = at
+        .Pressed(chord) => { if s.listening is .Some(at) { give_chord(mut s, at, chord); s.listening = .None } }
+        .Unbind { at, chord } => { let kept: Vec<str> = [c.clone() for c in s.chords(at) if c != chord]; set_chords(mut s, at, .Some(move kept)) }
+        .Restore(at) => set_chords(mut s, at, .None)
+    }
+}
+
+pub fn listen_id() -> ui.Id { ui.key("window").child("modal").child("card").child("listen") }
+
+priv fn pill(mut v: ui.View<Msg>, look: Look, key: str, words: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { look.fill } else { look.hover }), color: .Some(if on { look.on_fill } else { look.text }), radius: 2.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.0, FACE_TEXT) })
+    v.button_styled(key, words, st, move msg)
+}
+
+/// One of a few choices, the one taken inked under.
+priv fn choice(mut v: ui.View<Msg>, look: Look, key: str, words: str, on: bool, move msg: Msg) {
+    let wide = v.measure_text(words, ui.Font.sized(12.0, FACE_MED)) + 12.0
+    let st = v.style(ui.Style { hover_bg: .Some(look.hover), radius: 2.0 })
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        underline(mut v, look, 6.0, 23.0, wide - 12.0, on)
+        label(mut v, "t", words, 12.0, FACE_MED, if on { look.text } else { look.faint })
+    }
+    v.describe_click_label(words)
+}
+
+/// A setting: its name and what it does on the left, its choices on the right.
+priv fn setting(mut v: ui.View<Msg>, look: Look, key: str, name: str, about: str, now: str, choices: Vec<(str, str)>) {
+    v.row(key, ui.Box { w: .Fixed(536.0), h: .Fixed(54.0), align: .Center, gap: 6.0 }) { mut v =>
+        v.col("what", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            label(mut v, "name", soft(name), 13.5, FACE_TEXT, look.text)
+            label(mut v, "about", soft(about), 11.5, FACE_TEXT, look.faint)
+        }
+        v.space()
+        for i in 0..choices.len() { let c = choices[i]; choice(mut v, look, "c$i", soft(c.1), c.0 == now, .Settings(.Set { name: key.clone(), to: c.0.clone() })) }
+    }
+}
+
+/// The box for one of `PLACES`.
+pub fn place_id(name: str) -> ui.Id { ui.key("window").child("modal").child("card").child("notes").child(name).child("to") }
+
+priv fn place_row(s: State, mut v: ui.View<Msg>, look: Look, name: str, title: str, about: str) {
+    v.row(name, ui.Box { w: .Fixed(536.0), h: .Fixed(54.0), align: .Center, gap: 6.0 }) { mut v =>
+        let trouble = s.place_trouble(name)
+        v.col("what", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            label(mut v, "name", soft(title), 13.5, FACE_TEXT, look.text)
+            label(mut v, "about", if trouble.is_empty() { soft(about) } else { soft(trouble) }, 11.5, FACE_TEXT, if trouble.is_empty() { look.faint } else { look.bad })
+        }
+        v.space()
+        let picked = s.picked_place(name)
+        if picked is .Some(_) { icon_button(mut v, look, "undo", "undo-2", "Use what the vault has", false, .Settings(.Place { name: name.clone(), to: .None })) }
+        let now = picked ?? s.config.place(name)
+        let spec = field_style(mut v, look, now.is_empty())
+        spec.w = .Fixed(200.0)
+        v.field("to", "none", now, spec) { move q => .Settings(.Place { name: name.clone(), to: .Some(move q) }) }
+        v.on_key(.Escape, ui.Mods {}, .Dismiss)
+    }
+}
+
+fn settings_card(s: State, mut v: ui.View<Msg>, look: Look, tall: f32) {
+    v.row("tabs", ui.Box { gap: 6.0, h: .Fixed(32.0), align: .Center }) { mut v =>
+        word_tab(mut v, look, "general", "General", s.settings == .General, .Settings(.Tab(.General)))
+        word_tab(mut v, look, "notes", "Notes", s.settings == .Notes, .Settings(.Tab(.Notes)))
+        word_tab(mut v, look, "hotkeys", "Hotkeys", s.settings == .Hotkeys, .Settings(.Tab(.Hotkeys)))
+    }
+    if s.settings == .General {
+        // A small or zoomed window shows part of the list.
+        v.scroll("general", ui.Box { w: .Fixed(536.0), h: .Fixed(std.num.clamp<f32>(v.vp().h - 224.0, 190.0, 612.0)), gap: 8.0 }) { mut v =>
+            setting(mut v, look, "css", "Colors", "Blood, or the theme this vault has in Obsidian.", s.prefs.css, [("", "Blood"), (VAULT_THEME.clone(), "The vault's")])
+            setting(mut v, look, "theme", "Light or dark", "Used each time you open this vault.", if s.aims_dark() { "dark" } else { "light" }, [("dark", "Dark"), ("light", "Light")])
+            setting(mut v, look, "zoom", "Zoom", "⌘+ and ⌘− do the same.", "${s.prefs.zoom}", [("90", "90%"), ("100", "100%"), ("125", "125%"), ("150", "150%")])
+            setting(mut v, look, "text", "Text size", "The text of notes, in points.", "${s.prefs.text}", [("14", "14"), ("16", "16"), ("18", "18"), ("20", "20"), ("24", "24")])
+            setting(mut v, look, "pinch", "Pinch to size text", "Two fingers on a note change its text size.", if s.config.pinch { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+            setting(mut v, look, "narrow", "Readable line length", "Keeps lines from running across a wide window.", if s.prefs.narrow { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+            setting(mut v, look, "title", "Show the name in the page", "The note's name stands above its text.", if s.config.title { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+            setting(mut v, look, "props", "Properties in the page", "As a list, not at all, or as they are written.", s.config.props, [("visible", "Shown"), ("hidden", "Hidden"), ("source", "Source")])
+            setting(mut v, look, "slash", "Slash commands", "Typing / in a note offers commands.", if s.config.slash { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+            setting(mut v, look, "history", "Version history", "Earlier versions are kept for 7 days.", if s.prefs.history { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+            setting(mut v, look, "web", "Web pages on a canvas", "Loads the pages of link cards from the internet.", if s.prefs.web { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
+        }
+        label(mut v, "note", "these belong to bloodmark. your vault's Obsidian settings are never changed.", 11.5, FACE_TEXT, look.faint)
+        return
+    }
+    if s.settings == .Notes {
+        v.scroll("notes", ui.Box { w: .Fixed(536.0), h: .Fixed(std.num.clamp<f32>(v.vp().h - 224.0, 190.0, 302.0)), gap: 8.0 }) { mut v => for p in PLACES { place_row(s, mut v, look, p.0, p.1, p.2) } }
+        label(mut v, "note", "one you haven't changed follows the vault's Obsidian settings, if it has any.", 11.5, FACE_TEXT, look.faint)
+        return
+    }
+    if s.listening is .Some(at) {
+        let box_st = v.style(ui.Style { bg: .Some(look.bg), radius: 2.0, border_w: 1.0, border: .Some(look.accent) })
+        v.row("listen", ui.Box { w: .Fixed(536.0), h: .Fixed(44.0), align: .Center, style: box_st, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => label(mut v, "t", "press the new keys for \"${soft(COMMANDS[at].0)}\", or escape to stop", 12.0, FACE_TEXT, look.text) }
+        v.describe_label("Waiting for keys")
+        v.on_input { move e =>
+            if e.kind is .Key { key, .. } {
+                if key == .Escape { return .Send(.Settings(.Listen(.None))) }
+                if chord_of(key, e.mods) is .Some(c) { return .Send(.Settings(.Pressed(c.clone()))) }
+                return .Take
+            }
+            .Pass
+        }
+    } else {
+        let spec = field_style(mut v, look, s.query.is_empty())
+        v.field("query", "find a command", s.query, spec) { move q => .Query(move q) }
+        v.on_key(.Escape, ui.Mods {}, .Dismiss)
+    }
+    let want = std.text.ascii_lower_str(s.query.trim())
+    v.scroll("list", ui.Box { w: .Fixed(536.0), h: .Fixed(tall), gap: 1.0 }) { mut v =>
+        for i in 0..COMMANDS.len() {
+            if !want.is_empty() && !std.text.ascii_lower_str(COMMANDS[i].0).contains(want) { continue }
+            let chords = s.chords(i)
+            v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                label(mut v, "name", soft(COMMANDS[i].0), 12.5, FACE_TEXT, look.text)
+                v.space()
+                for c in 0..chords.len() { pill(mut v, look, "k$c", "${chord_words(chords[c])}  ×", false, .Settings(.Unbind { at: i, chord: chords[c].clone() })) }
+                let changed = false
+                for k in s.prefs.keys { if k.id == COMMANDS[i].1 { changed = true } }
+                if changed { icon_button(mut v, look, "undo", "undo-2", "Use the keys this vault had", false, .Settings(.Restore(i))) }
+                icon_button(mut v, look, "add", "plus", "Add keys", false, .Settings(.Listen(.Some(i))))
+            }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+/// Remembered layout, hotkeys and the settings dialog.
+namespace bloodmark.app
+
+priv fn keys_from(text: str) -> Vec<KeyChoice> { read_hotkeys(std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }) }
+
+priv fn runs(s: State, chord: str) -> str {
+    for b in s.bindings() { if b.0 == chord { return COMMANDS[b.1].0.clone() } }
+    ""
+}
+
+test "every command has its own id, readable keys and something to run" {
+    let ids: Set<str> = Set.new()
+    let used: Set<str> = Set.new()
+    for c in COMMANDS {
+        assert ids.insert(c.1.clone())
+        if c.2.is_empty() { continue }
+        assert used.insert(c.2.clone())
+        match chord_keys(c.2) { .Some(k) => { assert chord_of(k.0, k.1) == .Some(c.2.clone()) }, .None => { assert false } }
+    }
+    assert chord_words("cmd shift f") == "⌘ ⇧ F" && chord_words("cmd opt left") == "⌘ ⌥ ←" && chord_words("f2") == "F2"
+}
+
+test "keys from Obsidian replace the usual ones" {
+    let s = State.new("/v")
+    s.config.keys = keys_from("{\"switcher:open\":[],\"omnisearch:show-modal\":[{\"modifiers\":[\"Mod\"],\"key\":\"O\"}],\"vault-search:open-search\":[{\"modifiers\":[\"Mod\"],\"key\":\"K\"}],\"workspace:split-vertical\":[{\"modifiers\":[\"Alt\",\"Mod\"],\"key\":\"ArrowDown\"}],\"broken\":[{\"key\":\"\"}],\"odd\":3}")
+    assert runs(s, "cmd o") == "Search everything" && runs(s, "cmd k") == "Search everything" && runs(s, "cmd shift f") == "Search in all files"
+    assert runs(s, "cmd opt down") == "Split right"
+    // Without them the keys are Obsidian's own.
+    let plain = State.new("/v")
+    assert runs(plain, "cmd o") == "Open quick switcher" && runs(plain, "cmd k") == "Insert Markdown link"
+    assert s.chords(0).is_empty() && runs(s, "cmd n") == "Create new note"
+    assert keys_from("not json").is_empty() && keys_from("[1]").is_empty()
+}
+
+test "keys changed in settings win, move between commands and can be put back" {
+    let s = State.new("/v")
+    s.config.keys = keys_from("{\"switcher:open\":[{\"modifiers\":[\"Mod\"],\"key\":\"J\"}]}")
+    assert runs(s, "cmd j") == "Open quick switcher" && runs(s, "cmd o") == ""
+    let at: u64 = 0
+    for i in 0..COMMANDS.len() { if COMMANDS[i].0 == "Split right" { at = i } }
+    update(mut s, .Settings(.Listen(.Some(at))))
+    update(mut s, .Settings(.Pressed("cmd j")))
+    assert runs(s, "cmd j") == "Split right" && s.chords(0).is_empty() && s.listening is .None
+    update(mut s, .Settings(.Unbind { at, chord: "cmd j" }))
+    assert runs(s, "cmd j") == ""
+    update(mut s, .Settings(.Restore(0)))
+    assert runs(s, "cmd j") == "Open quick switcher"
+}
+
+test "a plain letter is never a shortcut" {
+    assert chord_of(.Char { ch: 'a' }, ui.Mods {}) is .None && chord_of(.Char { ch: 'a' }, ui.Mods { shift: true }) is .None
+    assert chord_of(.Char { ch: 'A' }, ui.Mods { cmd: true }) == .Some("cmd a")
+    assert chord_keys("cmd") is .None && chord_keys("f99") is .None && chord_keys("cmd nonsense") is .None
+}
+
+fn Rig.press(mut r: Rig, id: ui.Id) {
+    let at = r.w.rect_of(id) ?? ui.Rect.new(-50.0, -50.0, 0.0, 0.0)
+    r.click(at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+test "shortcuts and new keys work from the keyboard" {
+    let r = rig("x")
+    r.key(.Char { ch: ',' }, ui.Mods { cmd: true })
+    assert r.s.modal == .Settings && r.s.settings == .General
+    let card = ui.key("window").child("modal").child("card")
+    r.press(card.child("tabs").child("hotkeys"))
+    assert r.s.settings == .Hotkeys && r.w.focused() == query_id()
+    r.press(card.child("list").index(0).child("add"))
+    assert r.s.listening == .Some(0) && r.w.focused() == listen_id()
+    r.key(.Char { ch: 'j' }, ui.Mods { cmd: true })
+    assert r.s.listening is .None && r.s.chords(0) == ["cmd o", "cmd j"]
+    r.press(card.child("list").index(1).child("add"))
+    assert r.s.listening == .Some(1)
+    r.key(.Escape, ui.Mods {})
+    assert r.s.listening is .None && r.s.modal == .Settings
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None
+    r.key(.Char { ch: 'j' }, ui.Mods { cmd: true })
+    assert r.s.modal == .Switcher
+}
+
+test "settings stand over Obsidian's and leave its files alone" {
+    let s = State.new("/v")
+    s.config.title = true
+    update(mut s, .Settings(.Set { name: "title", to: "off" }))
+    update(mut s, .Settings(.Set { name: "theme", to: "light" }))
+    assert !s.config.title && !s.dark
+    absorb(mut s, Sight { epoch: 0, files: [], folders: [], trouble: "", failed: false, config: .Some(Config {}) })
+    assert !s.config.title && !s.config.dark && s.jobs.is_empty()
+}
+
+priv fn vault_with_notes() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    std.sys.Fs.write_atomic("/v/A.md", std.bytes.of_str("# One\nunder\n# Two"))?
+    std.sys.Fs.write_atomic("/v/B.md", std.bytes.of_str("b"))?
+    let s = State.new("/v")
+    s.memory_path = memory_file("/home", "/v")
+    let _ = scan(mut s)?
+    s.ready = true
+    s
+}
+
+test "panes, tabs, folds and settings come back on the next start" {
+    provide { std.sys.MemFs } {
+        let s = vault_with_notes()?
+        update(mut s, .Open { path: "A.md", tab: false })
+        update(mut s, .Fold(0))
+        s.tabs[0].buf.place(17, false)
+        update(mut s, .Split(.Right))
+        update(mut s, .Open { path: "B.md", tab: true })
+        update(mut s, .ShowRight(.Outline))
+        s.right = true
+        s.left = false
+        update(mut s, .Settings(.Set { name: "narrow", to: "off" }))
+        let _ = s.open_folders.insert("Works")
+        remember(mut s)
+        assert std.sys.Fs.list("/v")?.len() == 2
+        let next = vault_with_notes()?
+        match recall(mut next) {
+            .Some(m) => reopen(mut next, m)
+            .None => { assert false }
+        }
+        assert next.tabs.len() == 3 && next.cols.len() == 2 && next.tabs[next.active].path == "B.md" && next.pane() == s.pane()
+        assert next.tabs[0].buf.caret == 17 && next.is_folded("A.md", next.tabs[0].buf.text, 0, false)
+        assert !next.left && next.right_pane == .Outline && !next.prefs.narrow && next.open_folders.contains("Works")
+        assert next.next_pane > next.pane() && next.jobs.is_empty()
+        assert next.memory() == s.memory()
+    }
+}
+
+test "notes that are gone and files that make no sense are left out" {
+    provide { std.sys.MemFs } {
+        let s = vault_with_notes()?
+        update(mut s, .Open { path: "A.md", tab: false })
+        update(mut s, .Fold(0))
+        update(mut s, .Split(.Right))
+        update(mut s, .Open { path: "B.md", tab: false })
+        remember(mut s)
+        let m = s.memory()
+        std.sys.Fs.write_atomic("/v/A.md", std.bytes.of_str("Other # One\nunder"))?
+        std.sys.Fs.remove("/v/B.md")?
+        let next = State.new("/v")
+        let _ = scan(mut next)?
+        reopen(mut next, m)
+        assert next.tabs.len() == 1 && next.tabs[0].path == "A.md" && next.cols.len() == 1 && next.folds.is_empty()
+        for bad in ["", "{", "[]", "{\"vault\":\"/other\"}", "{\"vault\":\"/v\",\"tabs\":[{\"path\":\"A.md\",\"pane\":9,\"caret\":999}],\"active\":50}"] {
+            std.sys.Fs.make_dir_all("/home/vaults")?
+            std.sys.Fs.write_atomic(memory_file("/home", "/v"), std.bytes.of_str(bad))?
+            let again = State.new("/v")
+            again.memory_path = memory_file("/home", "/v")
+            let _ = scan(mut again)?
+            if recall(mut again) is .Some(got) { reopen(mut again, got) }
+            assert again.tabs.len() == 1 && again.active == 0
+        }
+    }
+}
+
+test "nothing is written while nothing changes, or without a place for it" {
+    provide { std.sys.MemFs } {
+        let s = vault_with_notes()?
+        remember(mut s)
+        std.sys.Fs.remove(s.memory_path)?
+        remember(mut s)
+        assert !std.sys.Fs.exists(s.memory_path)?
+        s.memory_path = ""
+        update(mut s, .Open { path: "A.md", tab: false })
+        remember(mut s)
+        assert !std.sys.Fs.exists(memory_file("/home", "/v"))?
+    }
+}

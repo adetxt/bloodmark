@@ -1,0 +1,87 @@
+# Checks, tests and builds the app on every push and pull request.
+# A push to main whose version in package.blood has no release yet is released too.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A release under way is left to finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Keep this at the version package.lock was made with.
+  BLOOD_VERSION: 0.0.28
+
+jobs:
+  build:
+    # The oldest macOS the app runs on. Blood builds for Apple silicon only.
+    runs-on: macos-15
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build the app
+        run: ./bundle.sh
+
+      - name: Package
+        id: package
+        run: |
+          version=$(plutil -extract CFBundleShortVersionString raw build/bloodmark.app/Contents/Info.plist)
+          zip="bloodmark-$version-macos-arm64.zip"
+          mkdir dist
+          ditto -c -k --keepParent build/bloodmark.app "dist/$zip"
+          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bloodmark
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bloodmark
+          path: dist
+
+      - name: Release this version, unless it is out already
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is out already. Raise the version in package.blood to release again."
+            exit 0
+          fi
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "bloodmark $TAG" --generate-notes

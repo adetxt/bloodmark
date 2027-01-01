@@ -1,0 +1,373 @@
+namespace bloodmark.app
+
+fn put(vault: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$vault/${bloodmark.core.folder_of(path)}")?
+    std.sys.Fs.write_atomic("$vault/$path", std.bytes.of_str(text))?
+}
+
+priv fn open_vault() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v", "Home.md", "See [[Plan]] and [[Plan#Goals|goals]]")?
+    put("/v", "Works/Plan.md", "# Goals\nBack [[Home]]")?
+    put("/v", ".obsidian/daily-notes.json", "{\"folder\": \"Journal\", \"template\": \"Templates/Day\"}")?
+    put("/v", "Templates/Day.md", "# {{title}}\n{{date:YYYY}} {{other}}")?
+    let s = State.new("/v")
+    let _ = scan(mut s)?
+    s
+}
+
+test "scanning skips hidden folders and links notes" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        assert s.index.files.len() == 3
+        assert s.index.find_path("Works/Plan.md") is .Some(_)
+        assert s.index.edges.len() == 3
+        assert scan(mut s)? == 0
+    }
+}
+
+test "typing then waiting saves the note" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Open { path: "Home.md", tab: false })
+        update(mut s, .Edit { act: .Insert("Hi. "), scroll: 0.0 })
+        update(mut s, .Tick)
+        assert s.jobs.len() == 0
+        update(mut s, .Tick)
+        assert s.jobs.len() == 1
+        let .Save { path, text, base } = s.jobs[0].clone() else { assert false; return }
+        save(mut s, path, text, base)?
+        assert std.sys.Fs.read_text("/v/Home.md")? == "Hi. See [[Plan]] and [[Plan#Goals|goals]]"
+    }
+}
+
+test "a file changed elsewhere is never overwritten" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Open { path: "Home.md", tab: false })
+        let base = s.tabs[0].base.clone()
+        put("/v", "Home.md", "from Obsidian")?
+        save(mut s, "Home.md", "from bloodmark", base)?
+        assert std.sys.Fs.read_text("/v/Home.md")? == "from Obsidian"
+        assert std.sys.Fs.read_text("/v/Home (bloodmark conflict).md")? == "from bloodmark"
+        assert s.tabs[0].buf.text == "from Obsidian"
+    }
+}
+
+test "renaming updates links and open tabs" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Open { path: "Works/Plan.md", tab: false })
+        rename(mut s, "Works/Plan.md", "Works/Roadmap.md")?
+        assert std.sys.Fs.read_text("/v/Home.md")? == "See [[Roadmap]] and [[Roadmap#Goals|goals]]"
+        assert !std.sys.Fs.exists("/v/Works/Plan.md")?
+        assert s.tabs[0].path == "Works/Roadmap.md"
+        assert s.index.backlinks(s.index.find_path("Works/Roadmap.md") ?? 99).len() == 2
+    }
+}
+
+test "renaming a note keeps the canvas cards that show it" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        let board = "{\"nodes\":[{\"id\":\"a\",\"type\":\"file\",\"file\":\"Works/Plan.md\",\"x\":0,\"y\":0,\"width\":100,\"height\":100}],\"edges\":[]}"
+        create(mut s, "Shut.canvas", board)?
+        create(mut s, "Open.canvas", board)?
+        assert s.tabs[s.active].path == "Open.canvas" && s.on_canvas()
+        rename(mut s, "Works/Plan.md", "Works/Roadmap.md")?
+        for path in ["Shut.canvas", "Open.canvas"] { assert std.sys.Fs.read_text("/v/$path")?.contains("\"file\":\"Works/Roadmap.md\"") }
+        assert s.tabs[s.active].buf.text.contains("Works/Roadmap.md") && !s.tabs[s.active].dirty()
+    }
+}
+
+test "deleting moves to the trash" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        trash(mut s, "Home.md")?
+        assert std.sys.Fs.exists("/v/.trash/Home.md")?
+        assert s.index.find_path("Home.md") is .None
+    }
+}
+
+test "templates and dates" {
+    let d = std.time.utc(std.time.Timestamp { ns: 1_767_225_600_000_000_000 })
+    assert bloodmark.core.format_date(d, "YYYY-MM-DD") == "2026-01-01"
+    assert bloodmark.core.format_date(d, "dddd, MMMM D [at] HH:mm") == "Thursday, January 1 at 00:00"
+    assert bloodmark.core.format_date(d, "YY/M/DD H") == "26/1/01 0"
+    assert fill_template("{{title}} {{date}} {{x}} {{", "T", d) == "T 2026-01-01 {{x}} {{"
+}
+
+test "opening, history and following links" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Open { path: "Home.md", tab: false })
+        update(mut s, .Follow { target: "Plan", sub: "Goals", tab: false })
+        assert s.tabs.len() == 1 && s.tabs[0].path == "Works/Plan.md" && s.tabs[0].buf.caret == 2
+        update(mut s, .Back)
+        assert s.tabs[0].path == "Home.md"
+        update(mut s, .Forward)
+        assert s.tabs[0].path == "Works/Plan.md"
+        update(mut s, .Follow { target: "New Idea", sub: "", tab: false })
+        assert s.jobs[0] == Job.Create { path: "New Idea.md", text: "" }
+    }
+}
+
+test "the switcher ranks and opens" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Show(.Switcher))
+        update(mut s, .Query("plan"))
+        assert s.choices()[0].1 == "Works/Plan.md"
+        update(mut s, .Accept)
+        assert s.tabs[s.active].path == "Works/Plan.md" && s.modal == .None
+    }
+}
+
+test "every command in the palette does something known" {
+    for c in COMMANDS {
+        let s = State.new("/v")
+        let _ = s.index.put("A.md", "a", 1)
+        update(mut s, .Open { path: "A.md", tab: false })
+        s.modal = .Palette
+        s.query = c.0.clone()
+        assert s.choices()[0].0 == c.0
+        update(mut s, .Accept)
+        assert s.modal != .Palette || c.0 == "Open command palette"
+    }
+}
+
+test "graph links notes once and stays finite" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Graph)
+        assert s.graph.nodes.len() == 3 && s.graph.links.len() == 1
+        for n in s.graph.nodes { assert std.f32.is_finite(n.x) && std.f32.is_finite(n.y) }
+    }
+}
+
+test "a scan that began before a save can be told from a current one" {
+    provide { std.sys.MemFs } {
+        put("/v", "A.md", "old")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        let slow = look(s.ask(false))
+        save(mut s, "A.md", "new", "old")?
+        assert slow.epoch != s.epoch
+        assert look(s.ask(false)).epoch == s.epoch
+    }
+}
+
+test "a note deleted elsewhere keeps typing that isn't saved yet" {
+    provide { std.sys.MemFs } {
+        put("/v", "A.md", "old")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        update(mut s, .Open { path: "A.md", tab: false })
+        update(mut s, .Edit { act: .Insert("typed "), scroll: 0.0 })
+        std.sys.Fs.remove("/v/A.md")?
+        let _ = scan(mut s)?
+        assert s.tabs[0].path == "A.md" && s.tabs[0].buf.text == "typed old"
+    }
+}
+
+test "an unreadable vault keeps the notes already loaded" {
+    provide { std.sys.MemFs } {
+        put("/v", "A.md", "old")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        s.vault = "/gone"
+        let seen = look(s.ask(true))
+        assert seen.failed
+        let _ = absorb(mut s, move seen)
+        assert s.index.files.len() == 1 && !s.notice.is_empty()
+    }
+}
+
+/// A folder that answers with permission denied for the paths it names.
+priv layer Unreadable: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.ends_with("/Shy.md") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path.ends_with("/Deny.md") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/Locked") { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "one file or folder that can't be read is skipped, and the vault still loads" {
+    provide { std.sys.MemFs, Unreadable } {
+        put("/v", "Ok.md", "fine")?
+        put("/v", "Deny.md", "no")?
+        std.sys.Fs.make_dir_all("/v/Locked")?
+        std.sys.Fs.write("/v/Locked/Inner.md", std.bytes.of_str("no"))?
+        std.sys.Fs.write("/v/Shy.md", std.bytes.of_str("no"))?
+        let s = State.new("/v")
+        let seen = look(s.ask(true))
+        assert !seen.failed && seen.config is .Some(_)
+        assert seen.trouble.contains("Couldn't read")
+        let paths: Vec<str> = [f.path.clone() for f in seen.files]
+        assert paths == ["Ok.md"]
+        let _ = absorb(mut s, move seen)
+        assert s.index.find_path("Ok.md") is .Some(_) && s.index.files.len() == 1
+        assert !s.notice.is_empty()
+    }
+}
+
+test "bloodmark is dark and red until the vault's own theme is asked for" {
+    provide { std.sys.MemFs } {
+        put("/v", ".obsidian/appearance.json", "{\"theme\":\"moonstone\",\"accentColor\":\"#00ff00\"}")?
+        let s = State.new("/v")
+        absorb(mut s, Sight { epoch: 0, files: [], folders: [], trouble: "", failed: false, config: .Some(read_config("/v")) })
+        load_theme(mut s)
+        assert s.config.dark && s.blood() && s.looks is .None
+        assert s.look().accent == rgb(0xf4475f)
+        s.prefs.css = VAULT_THEME.clone()
+        absorb(mut s, Sight { epoch: 0, files: [], folders: [], trouble: "", failed: false, config: .Some(read_config("/v")) })
+        load_theme(mut s)
+        assert !s.config.dark && !s.blood() && s.look().accent == rgb(0x00ff00)
+    }
+}
+
+test "settings come from Obsidian's own files" {
+    provide { std.sys.MemFs } {
+        put("/v", ".obsidian/appearance.json", "{\"theme\":\"moonstone\"}")?
+        put("/v", ".obsidian/daily-notes.json", "{\"folder\":\"J\",\"format\":\"\"}")?
+        put("/v", ".obsidian/community-plugins.json", "[\"homepage\",\"dataview\"]")?
+        put("/v", ".obsidian/plugins/homepage/manifest.json", "{\"name\":\"Homepage\"}")?
+        put("/v", ".obsidian/plugins/homepage/data.json", "{\"homepages\":{\"Main\":{\"value\":\"Home.md\",\"kind\":\"File\",\"openOnStartup\":true}}}")?
+        put("/v", ".bloodmark/plugins/Hi.lua", "bloodmark.command('Hi', function() end)")?
+        let c = read_config("/v")
+        assert !c.dark && c.daily_folder == "J" && c.daily_format == "YYYY-MM-DD" && c.homepage == "Home.md"
+        assert c.theirs == [("homepage", "Homepage"), ("dataview", "dataview")]
+        assert c.ours.len() == 1 && c.ours[0].commands == ["Hi"]
+    }
+}
+
+test "saving shorter text leaves nothing of the old text behind" {
+    provide { std.sys.MemFs } {
+        put("/v", "A.md", "a long first version")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        save(mut s, "A.md", "short", "a long first version")?
+        assert std.sys.Fs.read_text("/v/A.md")? == "short"
+        save(mut s, "A.md", "", "short")?
+        assert std.sys.Fs.read_text("/v/A.md")? == ""
+    }
+}
+
+test "a note whose save fails stays unsaved, even after its tab is closed" {
+    provide { std.sys.MemFs } {
+        put("/v", "A.md", "old")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        update(mut s, .Open { path: "A.md", tab: false })
+        update(mut s, .Edit { act: .Insert("new "), scroll: 0.0 })
+        s.flush_all()
+        assert !s.tabs[0].dirty()
+        s.jobs = []
+        // A folder where the note should be makes both reading and writing fail.
+        std.sys.Fs.remove("/v/A.md")?
+        std.sys.Fs.make_dir_all("/v/A.md")?
+        let first: Option<()> = try save(mut s, "A.md", "new old", "old")
+        assert first is .None && s.tabs[0].dirty()
+        s.tabs[0] = Tab.empty()
+        let again: Option<()> = try save(mut s, "A.md", "new old", "old")
+        assert again is .None
+        assert s.tabs[1].path == "A.md" && s.tabs[1].buf.text == "new old" && s.tabs[1].dirty()
+    }
+}
+
+test "moving a folder carries its notes, tabs and links" {
+    provide { std.sys.MemFs } {
+        put("/v", "Home.md", "[[Works/Plan]] and [[Plan#Goals|goals]] and ![[Works/pic.png]] [p](Works/Plan.md)")?
+        put("/v", "Works/Plan.md", "Back [[Home]] and [[Works/Deep/Note]]")?
+        put("/v", "Works/Deep/Note.md", "x")?
+        put("/v", "Works/pic.png", "png")?
+        put("/v", "Workshop/Other.md", "y")?
+        let s = State.new("/v")
+        let _ = scan(mut s)?
+        update(mut s, .Open { path: "Works/Plan.md", tab: false })
+        rename(mut s, "Works", "Old/Jobs")?
+        assert std.sys.Fs.read_text("/v/Home.md")? == "[[Plan]] and [[Plan#Goals|goals]] and ![[pic.png]] [p](Plan.md)"
+        assert std.sys.Fs.read_text("/v/Old/Jobs/Plan.md")? == "Back [[Home]] and [[Note]]"
+        assert std.sys.Fs.exists("/v/Workshop/Other.md")? && !std.sys.Fs.exists("/v/Works")?
+        assert s.tabs[0].path == "Old/Jobs/Plan.md" && !s.tabs[0].dirty()
+        assert s.index.missing.is_empty()
+    }
+}
+
+test "moving a note leaves links that still work alone" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        rename(mut s, "Works/Plan.md", "Plan.md")?
+        assert std.sys.Fs.read_text("/v/Home.md")? == "See [[Plan]] and [[Plan#Goals|goals]]"
+        rename(mut s, "Home.md", "Works")?
+        assert std.sys.Fs.exists("/v/Works")?
+    }
+}
+
+test "new folders show up empty, and copies never overwrite" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        new_folder(mut s, "Works/Empty")?
+        assert s.folders.contains("Works/Empty") && s.open_folders.contains("Works")
+        let names: Vec<str> = [r.name.clone() for r in tree(s)]
+        assert names.contains("Empty")
+        duplicate(mut s, "Home.md")?
+        duplicate(mut s, "Home.md")?
+        assert std.sys.Fs.read_text("/v/Home 2.md")? == std.sys.Fs.read_text("/v/Home.md")?
+        trash(mut s, "Works")?
+        assert std.sys.Fs.exists("/v/.trash/Works/Plan.md")? && s.index.find_path("Works/Plan.md") is .None
+        assert !s.folders.contains("Works")
+    }
+}
+
+test "nothing is deleted while it has text that couldn't be saved" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Open { path: "Works/Plan.md", tab: false })
+        update(mut s, .Edit { act: .Insert("new "), scroll: 0.0 })
+        trash(mut s, "Works")?
+        assert std.sys.Fs.exists("/v/Works/Plan.md")? && s.tabs[0].dirty()
+    }
+}
+
+test "the move dialog offers every folder but its own" {
+    provide { std.sys.MemFs } {
+        let s = open_vault()?
+        update(mut s, .Ask { modal: .Move, path: "Works/Plan.md" })
+        assert s.choices() == [("Vault top folder", ""), ("Templates", "Templates")]
+        update(mut s, .Choose(1))
+        assert s.jobs.contains(Job.Rename { source: "Works/Plan.md", target: "Templates/Plan.md" })
+    }
+}
+
+test "a vault that is listened to is scanned when something changes, and now and then" {
+    let s = State.new("/v")
+    assert s.scan_due()
+    s.ready = true
+    // Nobody tells of changes: a scan every three ticks.
+    s.retry = 3
+    s.ticks = 2
+    assert !s.scan_due()
+    s.ticks = 3
+    assert s.scan_due()
+    s.watched = true
+    assert !s.scan_due()
+    s.stirred = true
+    assert s.scan_due()
+    // A change heard during a scan waits for it to end.
+    s.reading = true
+    assert !s.scan_due()
+    s.reading = false
+    assert s.scan_due()
+    s.stirred = false
+    s.ticks = s.retry + SWEEP - 1
+    assert !s.scan_due()
+    s.ticks += 1
+    assert s.scan_due()
+}

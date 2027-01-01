@@ -1,0 +1,214 @@
+/// Draws the graph and its settings panel, and turns the pointer into graph messages.
+namespace bloodmark.app
+
+const PANEL_W: f32 = 250.0
+const TRACK_W: f32 = 214.0
+
+/// What the dots and lines of the graph are drawn in.
+struct Ink {
+    line: ui.Color
+    note: ui.Color
+    tag: ui.Color
+    file: ui.Color
+    missing: ui.Color
+}
+
+priv fn Ink.of(dark: bool, blood: bool) -> Ink {
+    if blood && dark {
+        Ink { line: rgb(0x3a3a3a), note: rgb(0xd6d6d6), tag: rgb(0xe62a45), file: rgb(0xd8c58e), missing: rgb(0x5c5c5c) }
+    } else if blood {
+        Ink { line: rgb(0xc9c7c0), note: rgb(0x3a3936), tag: rgb(0xc4162e), file: rgb(0x9a7418), missing: rgb(0xa8a69f) }
+    } else if dark {
+        Ink { line: rgb(0x3f3f3f), note: rgb(0xb3b3b3), tag: rgb(0x44cf6e), file: rgb(0xe0de71), missing: rgb(0x666666) }
+    } else {
+        Ink { line: rgb(0xd4d4d4), note: rgb(0x5c5c5c), tag: rgb(0x08b94e), file: rgb(0xe0ac00), missing: rgb(0xababab) }
+    }
+}
+
+/// How strongly labels show at this zoom; far out they fade away.
+priv fn label_alpha(g: Graph) -> f32 { std.num.clamp<f32>(std.f32.log2(g.scale) + 2.0 - g.options.fade, 0.0, 1.0) }
+
+pub fn draw_graph(s: State, local: bool, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let g: view Graph = if local { s.local } else { s.graph }
+    let ink = Ink.of(s.dark, s.blood())
+    let (mx, my) = (w / 2.0, h / 2.0)
+    // The small one is part of the margin, not a page.
+    let under = if local { look.side } else { look.bg }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(under) })
+    // Links in view, with those of the highlighted note last so they are drawn on top.
+    let plain: Vec<u64> = []
+    let lit: Vec<u64> = []
+    for i in 0..g.links.len() {
+        let (ax, ay) = g.at(g.links[i].0)
+        let (bx, by) = g.at(g.links[i].1)
+        let out = std.num.max<f32>(ax, bx) < 0.0 - mx || std.num.min<f32>(ax, bx) > mx || std.num.max<f32>(ay, by) < 0.0 - my || std.num.min<f32>(ay, by) > my
+        if out { continue }
+        if g.touches(g.links[i]) { lit.push(i) } else { plain.push(i) }
+    }
+    for i in lit { plain.push(i) }
+    v.stack("graph", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.stack("field", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+            // One canvas holds 256 strokes and 128 triangles; a link may need two arrowheads.
+            let page: u64 = if g.options.arrows { 60 } else { 250 }
+            for k in 0..(plain.len() + page - 1) / page {
+                v.stack_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                    v.canvas_static("lines", ui.Size.new(w, h)) { mut c =>
+                        for n in k * page..std.num.min((k + 1) * page, plain.len()) { draw_link(mut c, g, plain[n], ink, look, mx, my) }
+                    }
+                }
+            }
+            v.stack("dots", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                for i in 0..g.nodes.len() {
+                    let (x, y) = g.at(i)
+                    let r = g.radius(i)
+                    if x.abs() > mx + r || y.abs() > my + r { continue }
+                    let n = g.nodes[i]
+                    let base = if n.tint != 0 { ui.Color.from_rgb(n.tint, 1.0) } else { match n.kind { .Note => ink.note, .Tag => ink.tag, .Attachment => ink.file, .Missing => ink.missing } }
+                    let at = ui.Rect.new(mx + x - r, my + y - r, r * 2.0, r * 2.0)
+                    // A dimmed dot covers the lines beneath it, so they never show through.
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: under, radius: r })
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.with_alpha(base, 0.2 + 0.8 * n.glow), radius: r })
+                    // The note a local graph is about always stands out.
+                    if local && g.names[i] == g.focus { let _ = v.paint_rect(ui.PaintRect { at, fill: look.accent, radius: r }) }
+                    if i == g.lit { let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.with_alpha(look.accent, g.lift), radius: r }) }
+                }
+            }
+            v.stack("names", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                let shown = label_alpha(g)
+                for i in 0..g.nodes.len() {
+                    let on = i == g.lit
+                    let alpha = if on { std.num.max<f32>(shown, g.lift) } else { shown * (0.15 + 0.85 * g.nodes[i].glow) }
+                    let (x, y) = g.at(i)
+                    if alpha < 0.02 || x.abs() > mx + 200.0 || y.abs() > my + 30.0 { continue }
+                    let font = ui.Font.sized(12.0, if on { FACE_STRONG } else { FACE_TEXT })
+                    let name = node_label(g, i)
+                    let tw = v.measure_text(name, font)
+                    let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(mx + x - tw / 2.0, my + y + g.radius(i) + 4.0, tw + 4.0, 16.0), color: ui.Color.with_alpha(look.text, alpha), font })
+                }
+            }
+        }
+        v.describe_label("Graph view")
+        v.on_input { move e =>
+            let x = e.x - mx
+            let y = e.y - my
+            match e.kind {
+                .Down { button, .. } => if button == .Left { .Send(.In { local, what: .Down { x, y } }) } else { .Pass }
+                .Move => if g.held != NOBODY || g.panning || g.pick(x, y) != g.hover { .Send(.In { local, what: .Move { x, y } }) } else { .Take }
+                .Up { .. } | .Cancel => .Send(.In { local, what: .Up })
+                .Leave => .Send(.In { local, what: .Leave })
+                .Wheel { dy, .. } => .Send(.In { local, what: .Wheel { x, y, k: zoom_by(dy) } })
+                _ => .Pass
+            }
+        }
+        if g.nodes.is_empty() && s.ready && g.film is .None {
+            v.col("none", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => label(mut v, "t", if local { "Open a note to see its links." } else { "No notes match these graph settings." }, 14.0, FACE_TEXT, look.faint) }
+        }
+        v.col("tools", ui.Box { pad: ui.Insets { left: w - PANEL_W - 12.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => panel(g, local, h, mut v, look) }
+    }
+}
+
+priv fn draw_link(mut c: ui.canvas.Ctx, g: Graph, at: u64, ink: Ink, look: Look, mx: f32, my: f32) {
+    let l = g.links[at]
+    let (ax, ay) = g.at(l.0)
+    let (bx, by) = g.at(l.1)
+    let glow = std.num.min<f32>(g.nodes[l.0].glow, g.nodes[l.1].glow)
+    let on = g.touches(l)
+    let color = if on { ui.Color.mix_srgb(ink.line, look.accent, g.lift) } else { ui.Color.with_alpha(ink.line, 0.25 + 0.75 * glow) }
+    let (dx, dy) = (bx - ax, by - ay)
+    let d = std.num.max<f32>(std.f32.sqrt(dx * dx + dy * dy), 0.01)
+    c.line(ui.canvas.Pt.new(mx + ax, my + ay), ui.canvas.Pt.new(mx + bx, my + by), ui.canvas.StrokeStyle { width: g.options.line_size, ink: color })
+    if g.options.arrows && d > 20.0 {
+        let (ux, uy) = (dx / d, dy / d)
+        arrow(mut c, mx + bx, my + by, ux, uy, g.radius(l.1), color)
+        if g.mutual[at] { arrow(mut c, mx + ax, my + ay, 0.0 - ux, 0.0 - uy, g.radius(l.0), color) }
+    }
+}
+
+/// An arrowhead pointing along (`ux`, `uy`) at the edge of a dot.
+priv fn arrow(mut c: ui.canvas.Ctx, x: f32, y: f32, ux: f32, uy: f32, r: f32, color: ui.Color) {
+    let (tx, ty) = (x - ux * (r + 1.0), y - uy * (r + 1.0))
+    let (qx, qy) = (tx - ux * 7.0, ty - uy * 7.0)
+    c.tri_solid(ui.canvas.Pt.new(tx, ty), ui.canvas.Pt.new(qx - uy * 3.0, qy + ux * 3.0), ui.canvas.Pt.new(qx + uy * 3.0, qy - ux * 3.0), color, 0)
+}
+
+priv fn node_label(g: Graph, i: u64) -> str {
+    match g.nodes[i].kind {
+        .Tag | .Missing => g.names[i].clone()
+        _ => bloodmark.core.strip_md(bloodmark.core.base_name(g.names[i]))
+    }
+}
+
+/// Obsidian's Filters, Display and Forces, for this session. Its own settings file is only read.
+priv fn panel(g: Graph, local: bool, h: f32, mut v: ui.View<Msg>, look: Look) {
+    if !g.panel {
+        v.row("closed", ui.Box { w: .Fixed(PANEL_W), justify: .End, gap: 4.0 }) { mut v =>
+            if !local {
+                let on = g.film is .Some(_)
+                icon_button(mut v, look, "film", if on { "square" } else { "wand" }, if on { "Skip to the end" } else { "Start time-lapse" }, on, .In { local, what: .Film })
+            }
+            icon_button(mut v, look, "gear", "settings", "Open graph settings", false, .In { local, what: .Panel })
+        }
+        return
+    }
+    let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line) })
+    // Whole and local graphs share most settings; each list is in the order Obsidian shows them.
+    let filters: Vec<u64> = if local { [0, 1, 2, 5, 6, 7] } else { [0, 1, 2, 3] }
+    let tall = 480.0 + filters.len().to_f32() * 27.0
+    v.scroll("open", ui.Box { w: .Fixed(PANEL_W), h: .Fixed(std.num.min<f32>(tall, h - 20.0)), gap: 3.0, style: card, pad: ui.Insets.all(10.0) }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            label(mut v, "t", "FILTERS", 13.0, FACE_LABEL, look.text)
+            v.space()
+            icon_button(mut v, look, "x", "x", "Close graph settings", false, .In { local, what: .Panel })
+        }
+        let spec = field_style(mut v, look, g.options.search.is_empty())
+        v.field("q", "search files", g.options.search, spec) { move q => .In { local, what: .Search(move q) } }
+        if local { slider_row(g, local, mut v, look, 7) }
+        for i in filters { toggle_row(g, local, mut v, look, i) }
+        section(mut v, look, "display", "Display")
+        toggle_row(g, local, mut v, look, 4)
+        for i in 0..3 { slider_row(g, local, mut v, look, i) }
+        section(mut v, look, "forces", "Forces")
+        for i in 3..7 { slider_row(g, local, mut v, look, i) }
+    }
+}
+
+priv fn toggle_row(g: Graph, local: bool, mut v: ui.View<Msg>, look: Look, i: u64) {
+    v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+        v.on_click(.In { local, what: .Toggle(i) })
+        label(mut v, "t", soft(TOGGLES[i]), 12.0, FACE_TEXT, look.muted)
+        v.space()
+        let on = g.options.toggle(i)
+        v.stack("switch", ui.Box { w: .Fixed(30.0), h: .Fixed(18.0) }) { mut v =>
+            if on { stamp(mut v, 0.0, 1.0, 30.0, 16.0, look.fill) } else { paint_box(mut v, 0.0, 1.0, 30.0, 16.0, look.line, 1.0) }
+            paint_box(mut v, if on { 17.0 } else { 3.0 }, 4.0, 10.0, 10.0, if on { look.on_fill } else { look.text }, 1.0)
+        }
+    }
+    v.describe_click_label(TOGGLES[i])
+}
+
+priv fn slider_row(g: Graph, local: bool, mut v: ui.View<Msg>, look: Look, i: u64) {
+    let (name, low, high) = SLIDERS[i]
+    let part = std.num.clamp<f32>((g.options.slider(i) - low) / (high - low), 0.0, 1.0)
+    v.col_ix(100 + i, ui.Box { gap: 0.0 }) { mut v =>
+        label(mut v, "t", if i == 7 { "${soft(name)}: ${g.options.depth}" } else { soft(name) }, 12.0, FACE_TEXT, look.muted)
+        v.stack("track", ui.Box { w: .Fixed(TRACK_W + 14.0), h: .Fixed(18.0) }) { mut v =>
+            paint_box(mut v, 7.0, 8.5, TRACK_W, 1.0, look.faint, 0.0)
+            stamp(mut v, 7.0, 7.0, TRACK_W * part, 4.0, look.fill)
+            paint_box(mut v, TRACK_W * part + 4.0, 2.0, 6.0, 14.0, look.text, 1.0)
+        }
+        v.describe_label(name)
+        v.on_input { move e =>
+            let to = (e.x - 7.0) / TRACK_W
+            match e.kind {
+                .Down { .. } => .Send(.In { local, what: .Slide { which: i, part: to } })
+                .Move => if g.sliding == i { .Send(.In { local, what: .Slide { which: i, part: to } }) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(.In { local, what: .Slid })
+                _ => .Pass
+            }
+        }
+    }
+}
+
+priv fn section(mut v: ui.View<Msg>, look: Look, key: str, name: str) {
+    v.row(key, ui.Box { h: .Fixed(26.0), align: .End }) { mut v => label(mut v, "t", caps(name), 13.0, FACE_LABEL, look.text) }
+}

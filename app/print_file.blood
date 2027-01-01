@@ -1,0 +1,341 @@
+/// Turns drawn pages into a PDF file: words with the glyphs they need, shapes, pictures, links.
+namespace bloodmark.app
+
+priv fn n2(x: f32, y: f32) -> str { "${bloodmark.core.pdf_num(x)} ${bloodmark.core.pdf_num(y)}" }
+
+/// What the pages use, gathered while they are written: for each face its glyphs with a letter
+/// each stands for, the emoji, pictures and strengths of ink.
+struct Used {
+    glyphs: Vec<Map<u32, u32>>
+    emoji: Vec<u32>
+    images: Set<u32>
+    alphas: Set<u64>
+    /// Letters no loaded font has.
+    lacking: bool = false
+}
+
+priv fn ink_ops(mut u: Used, r: u8, g: u8, b: u8, a: f32, sign: str) -> str {
+    let k = std.f32.round(std.num.clamp<f32>(a, 0.0, 1.0) * 100.0).to_u64()
+    let _ = u.alphas.insert(k)
+    "/A$k gs ${bloodmark.core.pdf_num(r.to_f32() / 255.0)} ${n2(g.to_f32() / 255.0, b.to_f32() / 255.0)} $sign "
+}
+
+priv fn color_ops(mut u: Used, c: (f32, f32, f32, f32), sign: str) -> str { ink_ops(mut u, color.to_srgb_u8(c.0), color.to_srgb_u8(c.1), color.to_srgb_u8(c.2), c.3, sign) }
+
+priv fn ui_ops(mut u: Used, c: ui.Color, sign: str) -> str { color_ops(mut u, (c.r, c.g, c.b, c.a), sign) }
+
+/// A box with corners rounded by `r`.
+priv fn box_path(at: ui.Rect, r: f32) -> str {
+    let r = std.num.clamp<f32>(r, 0.0, std.num.min<f32>(at.w, at.h) / 2.0)
+    if r < 0.2 { return "${n2(at.x, at.y)} ${n2(at.w, at.h)} re " }
+    let (x0, y0, x1, y1) = (at.x, at.y, at.x + at.w, at.y + at.h)
+    // How far the control points of a quarter circle stand from its corner.
+    let c = r * 0.4477
+    let out = "${n2(x0 + r, y0)} m ${n2(x1 - r, y0)} l ${n2(x1 - c, y0)} ${n2(x1, y0 + c)} ${n2(x1, y0 + r)} c "
+    out.push("${n2(x1, y1 - r)} l ${n2(x1, y1 - c)} ${n2(x1 - c, y1)} ${n2(x1 - r, y1)} c ")
+    out.push("${n2(x0 + r, y1)} l ${n2(x0 + c, y1)} ${n2(x0, y1 - c)} ${n2(x0, y1 - r)} c ")
+    out.push("${n2(x0, y0 + r)} l ${n2(x0, y0 + c)} ${n2(x0 + c, y0)} ${n2(x0 + r, y0)} c h ")
+    out
+}
+
+priv fn along(pts: Vec<(f32, f32)>) -> str {
+    let out = ""
+    for i in 0..pts.len() { out.push("${n2(pts[i].0, pts[i].1)} ${if i == 0 { "m" } else { "l" }} ") }
+    out
+}
+
+/// Words whose baseline starts at (`x`, `y`).
+priv fn word_ops(p: Press, mut u: Used, words: str, face: u8, size: f32, x: f32, y: f32, mut out: str) {
+    let slot = press_slot(face)
+    let at = x
+    // Glyphs of one face are written together, from `from` on.
+    let (run, run_slot, from): (str, u64, f32) = ("", slot, x)
+    for c in words.chars() {
+        let code: u32 = c
+        if silent(code) { continue }
+        let found = p.find(slot, code)
+        if found is .None { u.lacking = true }
+        let (on, raw) = found ?? (slot, 0u32)
+        if on != run_slot || on == EMOJI {
+            if !run.is_empty() { out.push("BT /F$run_slot ${bloodmark.core.pdf_num(size)} Tf 1 0 0 -1 ${n2(from, y)} Tm <$run> Tj ET ") }
+            run = ""
+            run_slot = on
+            from = at
+        }
+        let wide = p.advance(on, raw) * size
+        if on == EMOJI {
+            if !u.emoji.contains(raw) { u.emoji.push(raw) }
+            let _ = u.alphas.insert(100)
+            out.push("q /A100 gs ${bloodmark.core.pdf_num(wide)} 0 0 ${bloodmark.core.pdf_num(0.0 - wide)} ${n2(at, y + wide * 0.2)} cm /E$raw Do Q ")
+        } else {
+            if !u.glyphs[on].contains(raw) { u.glyphs[on].insert(raw, code) }
+            run.push(bloodmark.core.hex4(raw))
+        }
+        at += wide
+    }
+    if !run.is_empty() { out.push("BT /F$run_slot ${bloodmark.core.pdf_num(size)} Tf 1 0 0 -1 ${n2(from, y)} Tm <$run> Tj ET ") }
+}
+
+/// How far the baseline of the first line stands below the top, per point of size.
+priv fn rise_of(p: Press, face: u8) -> f32 {
+    if face == FACE_MATH { return MATH_ASCENT }
+    if p.faces[press_slot(face)] is .Some(id) { if p.store.face(id) is .Some(f) { let m = f.metrics(); return m.ascent.to_f32() / m.units_per_em.to_f32() } }
+    TEXT_ASCENT
+}
+
+priv fn page_ops(p: Press, mut u: Used, stamps: Vec<Stamp>, h: f32) -> str {
+    let k = bloodmark.core.pdf_num(PRINT_K)
+    // Down is up on paper. Everything after this counts as on screen.
+    let out = "$k 0 0 -$k 0 ${bloodmark.core.pdf_num(h)} cm 1 J 1 j q "
+    for s in stamps {
+        match s {
+            .Clip { at } => {
+                out.push("Q q ")
+                if at is .Some(r) { out.push("${box_path(r, 0.0)}W n ") }
+            }
+            .Box { at, r, fill, edge, ink } => {
+                if at.w <= 0.0 || at.h <= 0.0 { continue }
+                if fill.a > 0.0 { out.push(ui_ops(mut u, fill, "rg")); out.push(box_path(at, r)); out.push("f ") }
+                if edge > 0.0 && ink.a > 0.0 {
+                    out.push(ui_ops(mut u, ink, "RG"))
+                    out.push("${bloodmark.core.pdf_num(edge)} w ${box_path(ui.Rect.new(at.x + edge / 2.0, at.y + edge / 2.0, at.w - edge, at.h - edge), r - edge / 2.0)}S ")
+                }
+            }
+            .Words { x, y, size, face, text, r, g, b, a } => {
+                out.push(ink_ops(mut u, r, g, b, a, "rg"))
+                word_ops(p, mut u, text, face, size, x, y + rise_of(p, face) * size, mut out)
+            }
+            .Line { pts, width, dash, duty, ink } => {
+                if ink.3 <= 0.0 || pts.len() < 2 { continue }
+                out.push(color_ops(mut u, ink, "RG"))
+                if dash > 0.0 && duty < 0.99 { out.push("[${n2(dash * duty, dash * (1.0 - duty))}] 0 d ") }
+                out.push("${bloodmark.core.pdf_num(width)} w ${along(pts)}S ")
+                if dash > 0.0 && duty < 0.99 { out.push("[] 0 d ") }
+            }
+            .Fill { pts, ink } => { if ink.3 > 0.0 { out.push(color_ops(mut u, ink, "rg")); out.push("${along(pts)}h f ") } }
+            .Picture { at, image } => {
+                let _ = u.images.insert(image)
+                let _ = u.alphas.insert(100)
+                out.push("q /A100 gs ${bloodmark.core.pdf_num(at.w)} 0 0 ${bloodmark.core.pdf_num(0.0 - at.h)} ${n2(at.x, at.y + at.h)} cm /P$image Do Q ")
+            }
+        }
+    }
+    out.push("Q")
+    out
+}
+
+/// The glyphs in `used` and those they are put together from.
+priv fn with_parts(used: Map<u32, u32>, glyf: [u8], place: |u32| -> (u64, u64)) -> Set<u32> {
+    let all: Set<u32> = Set.new()
+    let todo: Vec<u32> = [0]
+    for g in used.keys_view() { todo.push(g) }
+    while !todo.is_empty() {
+        let g = (try todo.pop()).ok() ?? 0u32
+        if !all.insert(g) { continue }
+        let (a, z) = place(g)
+        // Below zero outlines means it is made of other glyphs.
+        if z < a + 12 || z > glyf.len() || bloodmark.core.u16_at(glyf, a) < 32768 { continue }
+        let at = a + 10
+        loop {
+            if at + 4 > z { break }
+            let flags = bloodmark.core.u16_at(glyf, at)
+            todo.push(bloodmark.core.u16_at(glyf, at + 2))
+            if (flags & 32u32) == 0 { break }
+            at += 4 + (if (flags & 1u32) != 0 { 4 } else { 2 }) + (if (flags & 8u32) != 0 { 2 } else if (flags & 64u32) != 0 { 4 } else if (flags & 128u32) != 0 { 8 } else { 0 })
+        }
+    }
+    all
+}
+
+/// A font file with only the outlines of `used`; every glyph keeps its number.
+fn thin_font(f: text.font.Face, used: Map<u32, u32>) -> Vec<u8> {
+    let head = (f.table_bytes(text.font.Tag.from_bytes([104, 101, 97, 100])) ?? []).to_vec()
+    let loca: [u8] = f.table_bytes(text.font.Tag.from_bytes([108, 111, 99, 97])) ?? []
+    let glyf: [u8] = f.table_bytes(text.font.Tag.from_bytes([103, 108, 121, 102])) ?? []
+    if head.len() < 54 || loca.is_empty() || glyf.is_empty() { return [] }
+    let long = bloodmark.core.u16_at(head, 50) != 0
+    let keep = with_parts(used, glyf, { g => if long { (bloodmark.core.u32_at(loca, g.to_u64() * 4).to_u64(), bloodmark.core.u32_at(loca, g.to_u64() * 4 + 4).to_u64()) } else { (bloodmark.core.u16_at(loca, g.to_u64() * 2).to_u64() * 2, bloodmark.core.u16_at(loca, g.to_u64() * 2 + 2).to_u64() * 2) } })
+    let (shapes, places) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for n in 0..f.glyph_count().to_u32() {
+        places.push_u32_be(shapes.len().to_u32())
+        if !keep.contains(n) { continue }
+        let g = n.to_u64()
+        let (a, z) = if long { (bloodmark.core.u32_at(loca, g * 4).to_u64(), bloodmark.core.u32_at(loca, g * 4 + 4).to_u64()) } else { (bloodmark.core.u16_at(loca, g * 2).to_u64() * 2, bloodmark.core.u16_at(loca, g * 2 + 2).to_u64() * 2) }
+        if z > a && z <= glyf.len() { shapes.push_bytes(glyf[a..z]) }
+        while shapes.len() % 4 != 0 { shapes.push_byte(0) }
+    }
+    places.push_u32_be(shapes.len().to_u32())
+    head[50] = 0
+    head[51] = 1
+    // Tables stand in the order of their names.
+    let tables: Vec<([u8; 4], Vec<u8>)> = []
+    let plain: Vec<[u8; 4]> = [[99, 118, 116, 32], [102, 112, 103, 109], [103, 108, 121, 102], [104, 101, 97, 100], [104, 104, 101, 97], [104, 109, 116, 120], [108, 111, 99, 97], [109, 97, 120, 112], [112, 114, 101, 112]]
+    for i in 0..plain.len() {
+        let data: Vec<u8> = if i == 2 { shapes.view_of().to_vec() } else if i == 3 { head.clone() } else if i == 6 { places.view_of().to_vec() } else { (f.table_bytes(text.font.Tag.from_bytes(plain[i])) ?? []).to_vec() }
+        if !data.is_empty() { tables.push((plain[i], move data)) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(65536)
+    out.push_u16_be(tables.len().to_u16())
+    let (span, power): (u64, u64) = (16, 0)
+    while span * 2 <= tables.len() * 16 { span *= 2; power += 1 }
+    out.push_u16_be(span.to_u16())
+    out.push_u16_be(power.to_u16())
+    out.push_u16_be((tables.len() * 16 - span).to_u16())
+    let at = 12 + tables.len() * 16
+    for t in tables {
+        out.push_bytes(t.0)
+        let sum: u64 = 0
+        for w in 0..(t.1.len() + 3) / 4 {
+            for b in 0..4 { let i = w * 4 + b; if i < t.1.len() { sum += t.1[i].to_u64() << (24 - b.to_u32() * 8) } }
+        }
+        out.push_u32_be((sum & 0xFFFFFFFF).to_u32())
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(t.1.len().to_u32())
+        at += (t.1.len() + 3) / 4 * 4
+    }
+    for t in tables {
+        out.push_bytes(t.1)
+        while out.len() % 4 != 0 { out.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Where the list at `at` of a CFF font keeps its first item, how wide its offsets are, how many
+/// items it has, and where it ends.
+priv fn cff_list(b: [u8], at: u64) -> (u64, u64, u64, u64) {
+    let count = bloodmark.core.u16_at(b, at).to_u64()
+    if count == 0 || at + 3 > b.len() { return (at + 2, 1, 0, at + 2) }
+    let size = b[at + 2].to_u64()
+    let base = at + 3 + (count + 1) * size - 1
+    (base, size, count, base + cff_offset(b, at + 3 + count * size, size))
+}
+
+priv fn cff_offset(b: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..size { if at + i < b.len() { n = n * 256 + b[at + i].to_u64() } }
+    n
+}
+
+/// The same CFF outlines with every glyph blank that isn't in `used`. Nothing moves, so nothing
+/// else in the font has to change; blank glyphs pack to almost nothing.
+fn thin_curves(b: [u8], used: Map<u32, u32>) -> Vec<u8> {
+    let out = b.to_vec()
+    if b.len() < 8 { return out }
+    let names = cff_list(b, b[2].to_u64())
+    let tops = cff_list(b, names.3)
+    // The font's own settings: numbers, each group followed by what they are for.
+    let (at, last, shapes): (u64, u64, u64) = (tops.0 + 1, 0, 0)
+    while at < tops.3 && at + 4 < b.len() {
+        let c = b[at].to_u64()
+        if c <= 21 { if c == 17 { shapes = last }; at += if c == 12 { 2 } else { 1 } }
+        else if c == 28 { last = bloodmark.core.u16_at(b, at + 1).to_u64(); at += 3 }
+        else if c == 29 { last = bloodmark.core.u32_at(b, at + 1).to_u64(); at += 5 }
+        else if c == 30 { at += 1; while at < tops.3 && (b[at] & 15u8) != 15 { at += 1 }; at += 1 }
+        else if c >= 247 && c <= 250 { last = (c - 247) * 256 + b[at + 1].to_u64() + 108; at += 2 }
+        else if c >= 251 { last = 0; at += 2 }
+        else { last = if c >= 139 { c - 139 } else { 0 }; at += 1 }
+    }
+    if shapes == 0 { return out }
+    let all = cff_list(b, shapes)
+    for g in 1..all.2 {
+        if used.contains(g.to_u32()) { continue }
+        let a = all.0 + cff_offset(b, shapes + 3 + g * all.1, all.1)
+        let z = all.0 + cff_offset(b, shapes + 3 + (g + 1) * all.1, all.1)
+        // 14 ends a glyph.
+        for i in a..std.num.min(z, out.len()) { out[i] = 14 }
+    }
+    out
+}
+
+/// Puts the face at `slot` into `f` and returns its number.
+priv fn put_font(mut f: bloodmark.core.PdfFile, p: Press, slot: u64, used: Map<u32, u32>) -> u64 {
+    let .Some(id) = p.faces[slot] else { return f.add("null") }
+    let .Some(face) = p.store.face(id) else { return f.add("null") }
+    let m = face.metrics()
+    let k = 1000.0 / m.units_per_em.to_f32()
+    // The font for formulas keeps its outlines in another form than the others.
+    let curves: [u8] = face.table_bytes(text.font.Tag.from_bytes([67, 70, 70, 32])) ?? []
+    let thin = if curves.is_empty() { thin_font(face, used) } else { thin_curves(curves, used) }
+    let data = f.stream(if curves.is_empty() { "/Length1 ${thin.len()}" } else { "/Subtype /CIDFontType0C" }, thin)
+    let (hold, sort) = if curves.is_empty() { ("FontFile2", "CIDFontType2") } else { ("FontFile3", "CIDFontType0") }
+    // The letters before the plus sign say that the font isn't whole.
+    let name = "BMARK${bloodmark.core.cut("ABCDEFGHIJ", slot, slot + 1)}+${face.postscript_name() ?? PRESS_NAMES[slot]}"
+    let slant = if slot == 3 || slot == 4 { "-12" } else { "0" }
+    let b = face.bounds()
+    let kind: u64 = if slot == 5 { 5 } else { 4 }
+    let about = f.add("<< /Type /FontDescriptor /FontName /$name /Flags $kind /FontBBox [${n2(b.x_min.to_f32() * k, b.y_min.to_f32() * k)} ${n2(b.x_max.to_f32() * k, b.y_max.to_f32() * k)}] /ItalicAngle $slant /Ascent ${bloodmark.core.pdf_num(m.ascent.to_f32() * k)} /Descent ${bloodmark.core.pdf_num(m.descent.to_f32() * k)} /CapHeight 714 /StemV 80 /$hold $data 0 R >>")
+    let (wide, names, count): (str, str, u64) = ("", "", 0)
+    let blocks: Vec<str> = []
+    for g in used.keys_view() {
+        wide.push("$g [${bloodmark.core.pdf_num(p.advance(slot, g) * 1000.0)}] ")
+        let letter = ""
+        letter.push_char(std.text.Char(used.lookup(g) ?? 32u32))
+        names.push("<${bloodmark.core.hex4(g)}> <${bloodmark.core.hex16(letter)}>\n")
+        count += 1
+        // A block may hold a hundred.
+        if count == 100 { blocks.push("100 beginbfchar\n${names}endbfchar\n"); names = ""; count = 0 }
+    }
+    if count > 0 { blocks.push("$count beginbfchar\n${names}endbfchar\n") }
+    let map = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n${std.text.join(blocks, "")}endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+    let said = f.stream("", std.bytes.of_str(map))
+    let inner = f.add("<< /Type /Font /Subtype /$sort /BaseFont /$name /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor $about 0 R /DW 600 /W [$wide] ${if curves.is_empty() { "/CIDToGIDMap /Identity" } else { "" }} >>")
+    f.add("<< /Type /Font /Subtype /Type0 /BaseFont /$name /Encoding /Identity-H /DescendantFonts [$inner 0 R] /ToUnicode $said 0 R >>")
+}
+
+priv fn put_plate(mut f: bloodmark.core.PdfFile, p: Plate) -> u64 {
+    let size = "/Type /XObject /Subtype /Image /Width ${p.w} /Height ${p.h} /BitsPerComponent 8"
+    if !p.jpeg.is_empty() { return f.stream("$size /ColorSpace /DeviceRGB /Filter /DCTDecode", p.jpeg, true) }
+    let mask = if p.alpha.is_empty() { "" } else { "/SMask ${f.stream("$size /ColorSpace /DeviceGray", p.alpha)} 0 R" }
+    f.stream("$size /ColorSpace /DeviceRGB $mask", p.rgb)
+}
+
+/// The largest picture of emoji `raw`, if the font has one.
+priv fn emoji_plate(p: Press, raw: u32) -> Option<Plate> {
+    let id = p.faces[EMOJI]?
+    let f = p.store.face(id)?
+    let t: [u8] = f.table_bytes(text.font.Tag.from_bytes([115, 98, 105, 120]))?
+    let best: Option<(u64, u64)> = .None
+    for n in 0..bloodmark.core.u32_at(t, 4).to_u64() {
+        let strike = bloodmark.core.u32_at(t, 8 + n * 4).to_u64()
+        // Larger than this is more than print needs.
+        if bloodmark.core.u16_at(t, strike) > 96 && best is .Some(_) { continue }
+        let at = strike + 4 + raw.to_u64() * 4
+        let (a, z) = (strike + bloodmark.core.u32_at(t, at).to_u64(), strike + bloodmark.core.u32_at(t, at + 4).to_u64())
+        if z > a + 8 && z <= t.len() && t[a + 4] == 'p' && t[a + 5] == 'n' { best = .Some((a + 8, z)) }
+    }
+    let (a, z) = best?
+    let img = (try image.decode(t[a..z], image.Caps.default())).ok()?
+    .Some(Plate.of(img.pixels, img.w.to_u64(), img.h.to_u64()))
+}
+
+/// The file for pages `d`, or `None` when it needs letters from fonts that aren't open yet.
+fn write_pdf(d: Printed, p: Press, plates: Vec<Plate>, title: str) -> Option<Vec<u8>> {
+    let u = Used { glyphs: Vec.filled(EMOJI, Map.new()), emoji: [], images: Set.new(), alphas: Set.new() }
+    let pages: Vec<str> = []
+    for stamps in d.pages { pages.push(page_ops(p, mut u, stamps, d.h)) }
+    if u.lacking && p.loaded < PRESS_FILES.len() { return .None }
+    let f = bloodmark.core.PdfFile.new()
+    let (root, tree, kit) = (f.reserve(), f.reserve(), f.reserve())
+    let (fonts, things, inks) = ("", "", "")
+    for slot in 0..u.glyphs.len() { if u.glyphs[slot].len() > 0 { fonts.push("/F$slot ${put_font(mut f, p, slot, u.glyphs[slot])} 0 R ") } }
+    for i in u.images.items_view() { if i > 0 && i.to_u64() <= plates.len() { things.push("/P$i ${put_plate(mut f, plates[i.to_u64() - 1])} 0 R ") } }
+    for g in u.emoji { if emoji_plate(p, g) is .Some(pic) { things.push("/E$g ${put_plate(mut f, pic)} 0 R ") } }
+    for a in u.alphas.items_view() { let k = bloodmark.core.pdf_num(a.to_f32() / 100.0); inks.push("/A$a << /ca $k /CA $k >> ") }
+    f.put(kit, "<< /Font << $fonts>> /XObject << $things>> /ExtGState << $inks>> >>")
+    let kids = ""
+    for n in 0..pages.len() {
+        let links = ""
+        for l in d.links {
+            if l.0 != n { continue }
+            let (x, y) = (l.1.x * PRINT_K, d.h - l.1.y * PRINT_K)
+            links.push("${f.add("<< /Type /Annot /Subtype /Link /Border [0 0 0] /Rect [${n2(x, y - l.1.h * PRINT_K)} ${n2(x + l.1.w * PRINT_K, y)}] /A << /S /URI /URI ${bloodmark.core.pdf_text(l.2)} >> >>")} 0 R ")
+        }
+        let words = f.stream("", std.bytes.of_str(pages[n]))
+        kids.push("${f.add("<< /Type /Page /Parent $tree 0 R /MediaBox [0 0 ${n2(d.w, d.h)}] /Resources $kit 0 R /Contents $words 0 R /Annots [$links] >>")} 0 R ")
+    }
+    f.put(tree, "<< /Type /Pages /Count ${pages.len()} /Kids [$kids] >>")
+    f.put(root, "<< /Type /Catalog /Pages $tree 0 R >>")
+    let info = f.add("<< /Title <FEFF${bloodmark.core.hex16(title)}> /Producer (bloodmark) >>")
+    .Some(f.finish(root, info))
+}

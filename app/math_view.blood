@@ -1,0 +1,98 @@
+/// LaTeX between dollar signs: laid out once per formula, then painted symbol by symbol.
+namespace bloodmark.app
+
+/// Registered by `main`.
+pub const FACE_MATH: u8 = 18
+/// How far the first line of text and of math stands below the top of its box, per point.
+const TEXT_ASCENT: f32 = 0.95
+const MATH_ASCENT: f32 = 0.762
+
+/// A formula, or why it can't be shown.
+pub struct Sum {
+    pub area: math.tex.MathBox
+    pub trouble: str
+}
+
+fn sum_key(display: bool, src: str) -> str { "$display:${src.trim()}" }
+
+fn make_sum(display: bool, src: str, z: f32 = 1.0) -> Sum {
+    let none = math.tex.MathBox { width: 0.0, height: 0.0, depth: 0.0, axis: 0.0, items: [], text: "" }
+    if src.trim().is_empty() { return Sum { area: move none, trouble: "This formula is empty." } }
+    let how = if display { math.tex.LayoutOptions.display(BODY_PT * 1.1 * z) } else { math.tex.LayoutOptions.inline(BODY_PT * 1.05 * z) }
+    let area = math.tex.typeset(src.trim(), how) catch {
+        math.tex.Error.Parse { .. } => return Sum { area: move none, trouble: "This formula has a mistake in it, or a command bloodmark doesn't know." }
+        math.tex.Error.Layout { .. } => return Sum { area: move none, trouble: "This formula is too large to show." }
+    }
+    Sum { area: move area, trouble: "" }
+}
+
+/// The formula between `$$` signs that starts on line `at`, and the line after it.
+fn sum_at(text: str, note: bloodmark.core.Note, at: u64) -> Option<(str, u64)> {
+    let ln = note.lines[at]
+    if !(ln.kind is .Math) { return .None }
+    let open = bloodmark.core.find_at(text, "$$$$", ln.start) ?? ln.end
+    if open + 2 > ln.end { return .None }
+    let close = bloodmark.core.find_at(text, "$$$$", open + 2) ?? text.len()
+    let end = at + 1
+    while end < note.lines.len() && note.lines[end].kind is .Math && note.lines[end].start <= close { end += 1 }
+    .Some((bloodmark.core.cut(text, open + 2, close), end))
+}
+
+/// Every formula in a note, and whether it stands on lines of its own.
+fn sums_in(text: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    if !text.contains("$$") { return out }
+    let note = bloodmark.core.parse_note(text)
+    let skip: u64 = 0
+    for i in 0..note.lines.len() {
+        if i < skip { continue }
+        let ln = note.lines[i]
+        if ln.kind is .Math {
+            if sum_at(text, note, i) is .Some(m) { out.push((true, m.0.clone())); skip = m.1 }
+            continue
+        }
+        if ln.kind is .Code || ln.kind is .Fence || ln.kind is .Front { continue }
+        let body = bloodmark.core.cut(text, ln.text, ln.end)
+        if !body.contains("$$") { continue }
+        for r in bloodmark.core.parse_inline(body).runs {
+            if (r.flags & bloodmark.core.MATH) != 0 && (r.flags & bloodmark.core.MARKER) == 0 { out.push((false, bloodmark.core.cut(body, r.start, r.end))) }
+        }
+    }
+    out
+}
+
+/// Lays out the formulas on screen that are new.
+fn State.sync_sums(mut s: State, texts: Vec<str>) {
+    for text in texts {
+        for m in sums_in(text) {
+            let key = sum_key(m.0, m.1)
+            if s.sums.contains(key) { continue }
+            // Every edit of a formula adds one, so start over now and then.
+            if s.sums.len() > 2000 { s.sums = Map.new() }
+            let z = s.text_k()
+            s.sums.insert(move key, make_sum(m.0, m.1, z))
+        }
+    }
+}
+
+/// Paints a formula whose baseline starts at (`x`, `base`). Slanted lines go to `slants`, because
+/// they need a canvas of their own.
+fn paint_sum(mut v: ui.View<Msg>, m: math.tex.MathBox, x: f32, base: f32, k: f32, ink: ui.Color, mut slants: Vec<(f32, f32, f32, f32, f32)>) {
+    for item in m.items {
+        match item {
+            .Glyph { x: gx, y: gy, size, codepoint, .. } => {
+                let sign = ""
+                if codepoint >= 1114112 || (codepoint >= 55296 && codepoint <= 57343) { continue }
+                let c = std.text.Char(codepoint)
+                sign.push_char(c)
+                paint_words(mut v, sign, x + gx * k, base - (gy + size * MATH_ASCENT) * k, size * 2.0 * k, size * 1.3 * k, ui.Font.sized(size * k, FACE_MATH), ink)
+            }
+            .Text { x: tx, y: ty, size, byte_off, byte_len } => {
+                let words = bloodmark.core.cut(m.text, byte_off.to_u64(), byte_off.to_u64() + byte_len.to_u64())
+                paint_words(mut v, words, x + tx * k, base - (ty + size * MATH_ASCENT) * k, m.width * k, size * 1.3 * k, ui.Font.sized(size * k, FACE_MATH), ink)
+            }
+            .Rule { x: rx, y: ry, width, height } => paint_box(mut v, x + rx * k, base - (ry + height) * k, width * k, std.num.max<f32>(height * k, 1.0), ink, 0.0)
+            .Line { x0, y0, x1, y1, thickness } => slants.push((x + x0 * k, base - y0 * k, x + x1 * k, base - y1 * k, std.num.max<f32>(thickness * k, 1.0)))
+        }
+    }
+}

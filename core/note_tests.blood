@@ -1,0 +1,61 @@
+namespace bloodmark.core
+
+const SAMPLE: str = "---\ntags: [work, \"#home\"]\naliases:\n  - Nick\nparent: \"[[Up]]\"\nage: 3\n---\n# Title\n\nHello #inline [[Other|o]]\n- one\n  - [x] done\n1. two\n> quote\n> [!note] Hey\n```blood\n# not a heading [[no]]\n```\n---\n| a | b |\n"
+
+test "lines are classified in order" {
+    let n = parse_note(SAMPLE)
+    let l = n.lines
+    assert l[0].kind == LineKind.Front && l[6].kind == LineKind.Front
+    assert l[7].kind == LineKind.Heading(1)
+    assert l[8].kind == LineKind.Blank
+    assert l[9].kind == LineKind.Para
+    assert l[10].kind == LineKind.Bullet
+    assert l[11].kind == LineKind.Task(true) && l[11].indent == 2
+    assert l[12].kind == LineKind.Ordered
+    assert l[13].kind == LineKind.Quote
+    assert l[14].kind == LineKind.Callout
+    assert l[15].kind == LineKind.Fence && l[16].kind == LineKind.Code && l[17].kind == LineKind.Fence
+    assert l[18].kind == LineKind.Rule
+    assert l[19].kind == LineKind.Table
+    assert l[20].kind == LineKind.Blank && l.len() == 21
+}
+
+test "properties feed tags, aliases and links" {
+    let n = parse_note(SAMPLE)
+    assert std.text.join(n.tags, ",") == "inline,work,home"
+    assert std.text.join(n.aliases, ",") == "Nick"
+    assert n.props.len() == 4
+    assert n.props[3].key == "age" && n.props[3].values[0] == "3"
+    assert n.refs.len() == 2
+    assert n.refs[0].link.target == "Up" && n.refs[0].line == 4 && n.refs[1].link.target == "Other"
+    assert n.headings.len() == 1 && n.headings[0].text == "Title" && n.headings[0].line == 7
+}
+
+test "an unclosed frontmatter is a rule" {
+    assert scan_lines("---\nhello")[0].kind == LineKind.Rule
+    assert scan_lines("").len() == 1
+}
+
+test "windows line endings stay out of the text" {
+    let l = scan_lines("a\r\nb")
+    assert l[0].end == 1 && l[1].start == 3
+}
+
+test "bad yaml gives no properties" {
+    assert parse_props("a: [1, 2").len() == 0
+}
+
+test "properties end at the first line of just three dashes" {
+    assert front_of("---\na: 1\n---\nBody") == .Some(Front { open: 4, close: 9, end: 13 })
+    assert front_of("---\r\na: 1\r\n---  \r\nBody") is .Some(_)
+    assert front_of("---\n---") == .Some(Front { open: 4, close: 4, end: 7 })
+    // A longer rule further down is only a rule, and the words before it are the note's own.
+    for text in ["---\nhello\n-----\nmore", "--- \na: 1\n---\n", "---", "a\n---\n---\n"] { assert front_of(text) is .None }
+    assert parse_note("---\nhello\n-----\nmore").words == 2
+    assert parse_note("---\na: [1\n---\n").broken && !parse_note("---\n\n---\n").broken
+}
+
+test "nested properties are shown and marked" {
+    let p = parse_props("a:\n  b: 1\n  c: [x, y]\nd:\n  - e: 2\n  - f\ng: [h]\n")
+    assert p[0].odd == "{\"b\": \"1\", \"c\": [\"x\", \"y\"]}" && p[1].odd == "[{\"e\": \"2\"}, \"f\"]" && p[2].odd.is_empty()
+}

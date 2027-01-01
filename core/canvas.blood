@@ -1,0 +1,299 @@
+/// JSON Canvas files. Every card and arrow keeps its fields exactly as written, and an edit
+/// replaces only the ones it changes, so nothing another app stored is lost.
+namespace bloodmark.core
+
+@derive(Copy, Eq, Show)
+pub enum Side { Top, Right, Bottom, Left }
+
+@derive(Copy, Eq, Show)
+pub enum CardKind { File, Text, Link, Group, Other }
+
+pub struct Card {
+    pub id: str
+    pub kind: CardKind
+    /// The vault path, Markdown text, address or group name.
+    pub body: str
+    /// The `#heading` a file card is narrowed to, or empty.
+    pub sub: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// `1` to `6`, `#rrggbb`, or empty.
+    pub color: str
+    priv fields: Vec<(str, str)>
+}
+
+pub struct Arrow {
+    pub id: str
+    pub source: str
+    pub target: str
+    pub source_side: Option<Side>
+    pub target_side: Option<Side>
+    pub label: str
+    pub color: str
+    /// Arrowheads at each end.
+    pub tail: bool
+    pub head: bool
+    priv fields: Vec<(str, str)>
+}
+
+pub struct Canvas {
+    pub cards: Vec<Card>
+    pub arrows: Vec<Arrow>
+    /// The file's top-level members in order; those of `nodes` and `edges` are left empty.
+    priv parts: Vec<(str, str)>
+}
+
+pub fn is_canvas_path(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".canvas") }
+
+pub fn Canvas.new() -> Canvas { Canvas { cards: [], arrows: [], parts: [("nodes", ""), ("edges", "")] } }
+
+priv fn side_name(s: Side) -> str { match s { .Top => "top", .Right => "right", .Bottom => "bottom", .Left => "left" } }
+
+priv fn side_of(name: str) -> Option<Side> {
+    match name { "top" => .Some(.Top), "right" => .Some(.Right), "bottom" => .Some(.Bottom), "left" => .Some(.Left), _ => .None }
+}
+
+/// The members of an object, each value as its own source text.
+priv fn members(c: std.json.Cursor) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<(str, str)> = []
+    let at = c
+    while at.next_field()? is .Some(f) { out.push((std.text.from_utf8_slice(f.key_raw)?, std.text.from_utf8_slice(f.value.raw()?)?)) }
+    out
+}
+
+priv fn word(fields: Vec<(str, str)>, key: str) -> str {
+    for f in fields {
+        if f.0 != key { continue }
+        // A number where a word belongs is kept in the file and read as no word at all.
+        return (std.json.Value.parse(f.1) catch { std.json.Bad { .. } => .Null }).as_str() ?? ""
+    }
+    ""
+}
+
+priv fn number(fields: Vec<(str, str)>, key: str) -> f32 {
+    for f in fields { if f.0 == key { return std.num.parse_f64(f.1.trim()).to_f32() catch { std.Malformed { .. } => 0.0 } } }
+    0.0
+}
+
+priv fn put(mut fields: Vec<(str, str)>, key: str, move raw: str) {
+    for i in 0..fields.len() { if fields[i].0 == key { fields[i].1 = move raw; return } }
+    fields.push((key.clone(), move raw))
+}
+
+priv fn put_word(mut fields: Vec<(str, str)>, key: str, value: str) {
+    if !value.is_empty() { put(mut fields, key, std.json.encode<str>(value)); return }
+    let kept: Vec<(str, str)> = []
+    for f in fields { if f.0 != key { kept.push(f.clone()) } }
+    fields = move kept
+}
+
+priv fn whole(x: f32) -> str { "${std.f32.round(x).to_i64()}" }
+
+priv fn card_of(move fields: Vec<(str, str)>) -> Card {
+    let (kind, body): (CardKind, str) = match word(fields, "type") {
+        "file" => (.File, word(fields, "file"))
+        "text" => (.Text, word(fields, "text"))
+        "link" => (.Link, word(fields, "url"))
+        "group" => (.Group, word(fields, "label"))
+        _ => (.Other, "")
+    }
+    Card {
+        id: word(fields, "id"), kind, body: move body, sub: word(fields, "subpath")
+        x: number(fields, "x"), y: number(fields, "y"), w: number(fields, "width"), h: number(fields, "height"), color: word(fields, "color"), fields: move fields
+    }
+}
+
+priv fn arrow_of(move fields: Vec<(str, str)>) -> Arrow {
+    Arrow {
+        id: word(fields, "id"), source: word(fields, "fromNode"), target: word(fields, "toNode")
+        source_side: side_of(word(fields, "fromSide")), target_side: side_of(word(fields, "toSide")), label: word(fields, "label"), color: word(fields, "color")
+        tail: word(fields, "fromEnd") == "arrow", head: word(fields, "toEnd") != "none", fields: move fields
+    }
+}
+
+priv fn read(text: str) -> Canvas fails { std.json.Bad, std.Malformed } {
+    let out = Canvas { cards: [], arrows: [], parts: [] }
+    let bytes = std.bytes.of_str(text)
+    let top = std.json.Cursor.new(bytes)
+    while top.next_field()? is .Some(f) {
+        let key = std.text.from_utf8_slice(f.key_raw)?
+        let list = f.value
+        match key {
+            "nodes" => { while list.next_elem()? is .Some(c) { out.cards.push(card_of(members(c)?)) } }
+            "edges" => { while list.next_elem()? is .Some(c) { out.arrows.push(arrow_of(members(c)?)) } }
+            _ => { out.parts.push((move key, std.text.from_utf8_slice(f.value.raw()?)?)); continue }
+        }
+        out.parts.push((move key, ""))
+    }
+    for need in ["nodes", "edges"] {
+        let has = false
+        for p in out.parts { if p.0 == need { has = true } }
+        if !has { out.parts.push((need.clone(), "")) }
+    }
+    out
+}
+
+/// Reads a canvas file, or `None` when it isn't one. An empty file is an empty canvas.
+pub fn parse_canvas(text: str) -> Option<Canvas> {
+    if text.trim().is_empty() { return .Some(Canvas.new()) }
+    // The reader skips what it doesn't need, so check the whole text first.
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !doc.is_object() { return .None }
+    try { .Some(read(text)?) } catch { std.json.Bad { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn object(fields: Vec<(str, str)>) -> str { "{${std.text.join(["\"${f.0}\":${f.1}" for f in fields], ",")}}" }
+
+priv fn list_text(items: Vec<str>) -> str { if items.is_empty() { "[]" } else { "[\n\t\t${std.text.join(items, ",\n\t\t")}\n\t]" } }
+
+/// The file as Obsidian lays it out: one card or arrow to a line.
+pub fn Canvas.text(c: Canvas) -> str {
+    let lines: Vec<str> = []
+    for p in c.parts {
+        let value = match p.0 {
+            "nodes" => list_text([object(n.fields) for n in c.cards])
+            "edges" => list_text([object(a.fields) for a in c.arrows])
+            _ => p.1.clone()
+        }
+        lines.push("\t\"${p.0}\":$value")
+    }
+    "{\n${std.text.join(lines, ",\n")}\n}"
+}
+
+pub fn Canvas.find(c: Canvas, id: str) -> Option<u64> {
+    for i in 0..c.cards.len() { if c.cards[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Canvas.find_arrow(c: Canvas, id: str) -> Option<u64> {
+    for i in 0..c.arrows.len() { if c.arrows[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Sixteen hex digits, as Obsidian names cards, that this canvas doesn't use.
+priv fn Canvas.fresh_id(c: Canvas) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for n in c.cards { for i in 0..n.id.len() { h = (h ^ n.id.byte(i).to_u64()).wrapping_mul(0x100000001b3) } }
+    for a in c.arrows { for i in 0..a.id.len() { h = (h ^ a.id.byte(i).to_u64()).wrapping_mul(0x100000001b3) } }
+    loop {
+        h = (h ^ (h >> 29)).wrapping_mul(0xbf58476d1ce4e5b9)
+        h = h ^ (h >> 32)
+        let id = ""
+        for k in 0..16 { id.push(cut("0123456789abcdef", (h >> (k * 4)) & 15, ((h >> (k * 4)) & 15) + 1)) }
+        if c.find(id) is .None && c.find_arrow(id) is .None { return id }
+    }
+}
+
+pub fn Canvas.place(mut c: Canvas, at: u64, x: f32, y: f32, w: f32, h: f32) {
+    let n = c.cards[at].clone_card()
+    n.x = std.f32.round(x)
+    n.y = std.f32.round(y)
+    n.w = std.f32.round(w)
+    n.h = std.f32.round(h)
+    put(mut n.fields, "x", whole(x))
+    put(mut n.fields, "y", whole(y))
+    put(mut n.fields, "width", whole(w))
+    put(mut n.fields, "height", whole(h))
+    c.cards[at] = move n
+}
+
+priv fn Card.clone_card(n: Card) -> Card {
+    Card { id: n.id.clone(), kind: n.kind, body: n.body.clone(), sub: n.sub.clone(), x: n.x, y: n.y, w: n.w, h: n.h, color: n.color.clone(), fields: n.fields.clone() }
+}
+
+priv fn body_key(kind: CardKind) -> str { match kind { .File => "file", .Text => "text", .Link => "url", .Group | .Other => "label" } }
+
+pub fn Canvas.set_body(mut c: Canvas, at: u64, body: str) {
+    let key = body_key(c.cards[at].kind)
+    if c.cards[at].kind == .Group { put_word(mut c.cards[at].fields, key, body) } else { put(mut c.cards[at].fields, key, std.json.encode<str>(body)) }
+    c.cards[at].body = body.clone()
+}
+
+/// Colours a card or an arrow; empty takes the colour away.
+pub fn Canvas.paint(mut c: Canvas, id: str, color: str) {
+    if c.find(id) is .Some(i) {
+        put_word(mut c.cards[i].fields, "color", color)
+        c.cards[i].color = color.clone()
+    }
+    if c.find_arrow(id) is .Some(i) {
+        put_word(mut c.arrows[i].fields, "color", color)
+        c.arrows[i].color = color.clone()
+    }
+}
+
+pub fn Canvas.set_label(mut c: Canvas, at: u64, label: str) {
+    put_word(mut c.arrows[at].fields, "label", label)
+    c.arrows[at].label = label.clone()
+}
+
+/// Adds a card and returns its id. A group goes behind everything else.
+pub fn Canvas.add(mut c: Canvas, kind: CardKind, body: str, x: f32, y: f32, w: f32, h: f32) -> str {
+    let id = c.fresh_id()
+    let name = match kind { .File => "file", .Text => "text", .Link => "link", .Group | .Other => "group" }
+    let fields: Vec<(str, str)> = [("id", std.json.encode<str>(id)), ("type", std.json.encode<str>(name))]
+    if kind == .Group { put_word(mut fields, "label", body) } else { put(mut fields, body_key(kind), std.json.encode<str>(body)) }
+    put(mut fields, "x", whole(x))
+    put(mut fields, "y", whole(y))
+    put(mut fields, "width", whole(w))
+    put(mut fields, "height", whole(h))
+    let made = card_of(move fields)
+    if kind == .Group {
+        let all: Vec<Card> = [move made]
+        for n in c.cards { all.push(n.clone_card()) }
+        c.cards = move all
+    } else { c.cards.push(move made) }
+    id
+}
+
+/// Joins two cards, unless the same arrow is there already.
+pub fn Canvas.join(mut c: Canvas, source: str, source_side: Side, target: str, target_side: Side) -> Option<str> {
+    if source == target { return .None }
+    for a in c.arrows { if a.source == source && a.target == target && a.source_side == .Some(source_side) && a.target_side == .Some(target_side) { return .None } }
+    let id = c.fresh_id()
+    let fields: Vec<(str, str)> = []
+    for p in [("id", id.clone()), ("fromNode", source.clone()), ("fromSide", side_name(source_side)), ("toNode", target.clone()), ("toSide", side_name(target_side))] {
+        fields.push((p.0.clone(), std.json.encode<str>(p.1)))
+    }
+    c.arrows.push(arrow_of(move fields))
+    .Some(move id)
+}
+
+/// Removes cards and arrows by id, with every arrow that would lose an end.
+pub fn Canvas.remove(mut c: Canvas, gone: Set<str>) {
+    let cards: Vec<Card> = []
+    for n in c.cards { if !gone.contains(n.id) { cards.push(n.clone_card()) } }
+    let arrows: Vec<Arrow> = []
+    for a in c.arrows {
+        if gone.contains(a.id) || gone.contains(a.source) || gone.contains(a.target) { continue }
+        arrows.push(arrow_of(a.fields.clone()))
+    }
+    c.cards = move cards
+    c.arrows = move arrows
+}
+
+/// The cards that lie wholly inside group `at`, which move with it.
+pub fn Canvas.held(c: Canvas, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let g = c.cards[at]
+    if g.kind != .Group { return out }
+    for i in 0..c.cards.len() {
+        let n = c.cards[i]
+        if i != at && n.x >= g.x && n.y >= g.y && n.x + n.w <= g.x + g.w && n.y + n.h <= g.y + g.h { out.push(i) }
+    }
+    out
+}
+
+/// The canvas text with file cards under `source` pointed at `target`, or `None` if there are none.
+pub fn repoint(text: str, source: str, target: str) -> Option<str> {
+    let .Some(c) = parse_canvas(text) else { return .None }
+    let any = false
+    for i in 0..c.cards.len() {
+        if c.cards[i].kind != .File || !inside(c.cards[i].body, source) { continue }
+        let to = "$target${cut(c.cards[i].body, source.len(), c.cards[i].body.len())}"
+        c.set_body(i, to)
+        any = true
+    }
+    if any { .Some(c.text()) } else { .None }
+}

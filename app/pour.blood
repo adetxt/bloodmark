@@ -1,0 +1,114 @@
+/// Going from dark to light and back: ink runs down the window until it covers it, the colours
+/// change behind it, and it runs off at the bottom.
+namespace bloodmark.app
+
+@derive(Copy)
+pub struct Pour {
+    /// Whether it goes to dark. Changing your mind halfway changes this.
+    pub to: bool
+    /// How far along it is, from 0 to 1.
+    pub at: f32 = 0.0
+    /// The time of the frame before, or 0 ahead of the first.
+    pub clock: u64 = 0
+    /// The colours have changed.
+    pub turned: bool = false
+    /// One red from start to end, though the two looks have their own.
+    pub ink: ui.Color
+}
+
+const POUR_NS: f32 = 950_000_000.0
+/// The window is covered at this point.
+const COVERED: f32 = 0.46
+/// A slow frame, as when diagrams are drawn anew, holds the ink up instead of making it jump.
+const LONGEST_NS: u64 = 34_000_000
+/// How much of the way the last drip lets the first one go ahead.
+const LAG: f32 = 0.42
+
+/// Changes to dark or light: with ink where the window can show it, else at once.
+fn turn_to(mut s: State, dark: bool) {
+    s.prefs.theme = if dark { "dark" } else { "light" }
+    if !s.pours { s.dark = dark; return }
+    if s.pour is .Some(p) { s.pour = .Some(Pour { to: dark, ..p }); return }
+    if dark != s.dark { s.pour = .Some(Pour { to: dark, ink: pour_ink(s) }) }
+}
+
+/// Whether it is dark, or will be once the ink has run off.
+pub fn State.aims_dark(s: State) -> bool { if s.pour is .Some(p) { p.to } else { s.dark } }
+
+/// The red of a stamp, deeper as there is so much of it.
+priv fn pour_ink(s: State) -> ui.Color { ui.Color.over_srgb(s.look().fill, rgb(0x000000), 0.22) }
+
+/// Changes the colours at once and leaves the ink out.
+pub fn skip_pour(mut s: State) {
+    if s.pour is .Some(p) { s.dark = p.to; s.rev += 1 }
+    s.pour = .None
+}
+
+/// Moves the ink on to the time `now`.
+pub fn advance_pour(mut s: State, now: u64) {
+    let .Some(was) = s.pour else { return }
+    let p = was
+    if p.clock > 0 && now > p.clock { p.at += std.num.min(now - p.clock, LONGEST_NS).to_f32() / POUR_NS }
+    p.clock = now
+    if !p.turned && p.at >= COVERED {
+        // One frame always has the window covered.
+        p.at = COVERED
+        p.turned = true
+        s.dark = p.to
+        s.rev += 1
+    }
+    if p.at < 1.0 { s.pour = .Some(p); return }
+    s.pour = .None
+    if p.to != s.dark { turn_to(mut s, p.to) }
+}
+
+/// Holds the ink still at `at`, for a picture of it.
+fn hold_pour(mut s: State, at: f32) {
+    let ink = pour_ink(s)
+    if at >= COVERED { s.dark = !s.dark }
+    s.pour = .Some(Pour { to: if at >= COVERED { s.dark } else { !s.dark }, at, turned: at >= COVERED, ink })
+}
+
+/// How far a drip has come, from 0 to 1, when the slowest has had `part` of its time. It falls
+/// faster as it goes, and all of them arrive.
+priv fn fallen(part: f32, late: f32) -> f32 {
+    let t = std.num.clamp<f32>((part - late * LAG) / (1.0 - LAG), 0.0, 1.0)
+    t * (0.35 + 0.65 * t)
+}
+
+/// How late drip `n` is, from 0 to 1: neighbours keep near each other, with a runaway here and there.
+priv fn lateness(n: u64) -> f32 {
+    let (a, b) = (jitter(n / 5 * 31 + 7), jitter((n / 5 + 1) * 31 + 7))
+    let k = (n % 5).to_f32() / 5.0
+    let near = a + (b - a) * k
+    std.num.clamp<f32>(near * 0.55 + jitter(n * 17 + 3) * 0.45, 0.0, 1.0)
+}
+
+/// The drips over a window of `w` by `h`: where each starts, its width, its top and its bottom.
+fn drips(at: f32, w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    let (down, off) = (std.num.min<f32>(at / COVERED, 1.0), std.num.max<f32>((at - COVERED) / (1.0 - COVERED), 0.0))
+    let x: f32 = 0.0
+    let n: u64 = 0
+    while x < w {
+        let wide = 18.0 + jitter(n * 13 + 5) * 44.0
+        // The round ends are outside the window when it is covered.
+        let bottom = (h + wide) * fallen(down, lateness(n))
+        let top = (h + wide) * fallen(off, lateness(n + 400)) - wide
+        out.push((x, wide, top, bottom))
+        x += wide
+        n += 1
+    }
+    out
+}
+
+fn draw_pour(p: Pour, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    let over = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true })
+    v.stack("pour", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: over }) { mut v =>
+        for d in drips(p.at, size.w, size.h) {
+            // A little wider than its place, so no seam shows between two.
+            if d.3 > 0.0 && d.2 < size.h { paint_box(mut v, d.0 - 0.5, d.2, d.1 + 1.0, d.3 - d.2, p.ink, d.1 / 2.0) }
+        }
+    }
+}

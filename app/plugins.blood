@@ -1,0 +1,136 @@
+/// Lua plugins from `.bloodmark/plugins/*.lua`. A plugin gets the notes as data and answers
+/// with a list of changes. The interpreter has no files, network or clock to reach.
+namespace bloodmark.app
+
+pub struct Plugin {
+    pub name: str
+    pub source: str
+    pub commands: Vec<str>
+    /// Why it failed to load, or empty.
+    pub error: str
+}
+
+const PRELUDE: str = """
+local commands, out = {}, {}
+local function push(op, a, b)
+  out[#out + 1] = { op = op, a = tostring(a or ""), b = tostring(b or "") }
+end
+bloodmark = {
+  command = function(name, run) commands[#commands + 1] = { name = name, run = run } end,
+  insert = function(text) push("insert", text) end,
+  replace = function(text) push("replace", text) end,
+  notice = function(text) push("notice", text) end,
+  open = function(path) push("open", path) end,
+  create = function(path, text) push("create", path, text) end,
+}
+function __names()
+  local names = {}
+  for i, c in ipairs(commands) do names[i] = c.name end
+  return names
+end
+function __run(name, note, notes)
+  for _, c in ipairs(commands) do
+    if c.name == name then c.run(note, notes) end
+  end
+  return out
+end
+"""
+
+priv fn start(source: str) -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.with_limits(lua.Limits { max_steps: 50_000_000, max_mem_bytes: 512_000_000 })?
+    let _ = vm.eval(std.bytes.of_str(PRELUDE))?
+    let _ = vm.eval(std.bytes.of_str(source))?
+    vm
+}
+
+/// The values of a Lua array, in order.
+priv fn items(v: lua.Value) -> Vec<lua.Value> {
+    let out: Vec<lua.Value> = []
+    if v is .Table(entries) {
+        let at: Vec<(i64, u64)> = []
+        for i in 0..entries.len() { if entries[i].key.as_i64() is .Some(k) { at.push((k, i)) } }
+        at.sort_by { a, b => a.0.cmp(b.0) }
+        for a in at { out.push(entries[a.1].value.clone()) }
+    }
+    out
+}
+
+pub fn load_plugin(name: str, source: str) -> Plugin {
+    let p = Plugin { name: name.clone(), source: source.clone(), commands: [], error: "" }
+    try {
+        let vm = start(source)?
+        for v in items(vm.call("__names", [])?) { if v.to_str() is .Some(c) { p.commands.push(c.clone()) } }
+    } catch {
+        lua.Error { message, .. } => p.error = message.clone()
+    }
+    p
+}
+
+priv fn entry(key: str, value: str) -> lua.Entry { lua.Entry { key: lua.Value.from_str(key), value: lua.Value.from_str(value) } }
+
+priv fn text_of(v: lua.Value, key: str) -> str {
+    let .Some(got) = v.get_view(key) else { return "" }
+    got.to_str() ?? ""
+}
+
+/// A note path a plugin may create: inside the vault, visible, and a note.
+priv fn plugin_path(path: str) -> bool {
+    if !path.ends_with(".md") { return false }
+    for part in path.split("/") { if !valid_name(part) { return false } }
+    true
+}
+
+pub fn run_plugin(mut s: State, at: u64, command: str) {
+    let t = s.active
+    let note = lua.Value.Table([
+        entry("path", s.tabs[t].path), entry("title", s.title(t)), entry("text", s.tabs[t].buf.text),
+        entry("selection", s.tabs[t].buf.selected()),
+    ])
+    let all: Vec<lua.Entry> = []
+    for i in 0..s.index.files.len() {
+        if !s.index.files[i].note { continue }
+        let one = lua.Value.Table([entry("path", s.index.files[i].path), entry("name", s.index.files[i].name), entry("text", s.index.texts[i])])
+        all.push(lua.Entry { key: lua.Value.from_i64((all.len() + 1).to_i64()), value: move one })
+    }
+    let name = s.config.ours[at].name.clone()
+    let made: Vec<lua.Value> = []
+    try {
+        let vm = start(s.config.ours[at].source)?
+        made = items(vm.call("__run", [lua.Value.from_str(command), move note, lua.Value.Table(move all)])?)
+    } catch {
+        lua.Error { message, .. } => {
+            say(mut s, "$name stopped: $message")
+            return
+        }
+    }
+    // Nothing is applied until the whole command has finished without an error.
+    for v in made {
+        let a = text_of(v, "a")
+        match text_of(v, "op") {
+            "insert" => { let y = s.tabs[t].scroll; update(mut s, .Edit { act: .Insert(move a), scroll: y }) }
+            "replace" => {
+                if !s.tabs[t].path.is_empty() && s.tabs[t].mode != .Reading {
+                    let end = s.tabs[t].buf.text.len()
+                    s.tabs[t].buf.replace(0, end, a)
+                    s.tabs[t].idle = 0
+                }
+            }
+            "notice" => say(mut s, a)
+            "open" => update(mut s, .Open { path: move a, tab: true })
+            "create" => {
+                if plugin_path(a) { s.jobs.push(.Create { path: move a, text: text_of(v, "b") }) } else { say(mut s, "$name can't create $a") }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What bloodmark offers in place of an Obsidian plugin, by plugin id.
+pub fn plugin_status(id: str) -> str {
+    match id {
+        "omnisearch" => "Built in: Search"
+        "calendar" => "Built in: Calendar pane"
+        "homepage" => "Built in: opens on start"
+        _ => "Needs Obsidian"
+    }
+}

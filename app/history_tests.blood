@@ -1,0 +1,121 @@
+/// Earlier versions of notes.
+namespace bloodmark.app
+
+const MINUTE: i64 = 60_000
+
+priv fn kept_vault() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/v")?
+    std.sys.Fs.write_atomic("/v/A.md", std.bytes.of_str("one"))?
+    let s = State.new("/v")
+    s.past = "/past"
+    s.clock = 1_000 * MINUTE
+    let _ = scan(mut s)?
+    s
+}
+
+test "a version is kept before a save, at most every five minutes" {
+    provide { std.sys.MemFs } {
+        let s = kept_vault()?
+        save(mut s, "A.md", "two", "one")?
+        s.clock += MINUTE
+        save(mut s, "A.md", "three", "two")?
+        s.clock += 5 * MINUTE
+        save(mut s, "A.md", "four", "three")?
+        look_back(mut s, "A.md")
+        assert s.modal == .History && [x.text.clone() for x in s.versions] == ["three", "one"]
+        // Saving what is there already keeps nothing.
+        s.clock += 9 * MINUTE
+        save(mut s, "A.md", "four", "four")?
+        look_back(mut s, "A.md")
+        assert s.versions.len() == 2
+        // Nothing is written into the vault.
+        assert std.sys.Fs.list("/v")?.len() == 1
+    }
+}
+
+test "old versions go, and turning history off keeps none" {
+    provide { std.sys.MemFs } {
+        let s = kept_vault()?
+        save(mut s, "A.md", "two", "one")?
+        s.clock += 8 * 24 * 60 * MINUTE
+        save(mut s, "A.md", "three", "two")?
+        look_back(mut s, "A.md")
+        assert s.versions.len() == 1 && s.versions[0].text == "two"
+        update(mut s, .Dismiss)
+        s.prefs.history = false
+        s.clock += 9 * MINUTE
+        save(mut s, "A.md", "four", "three")?
+        look_back(mut s, "A.md")
+        assert s.versions.len() == 1
+        update(mut s, .Dismiss)
+        look_back(mut s, "B.md")
+        assert s.modal == .History && s.versions.is_empty()
+        // Reading them all again a week later leaves nothing behind.
+        tidy_versions(s, s.clock)?
+        assert std.sys.Fs.list("/past")?.len() == 1
+        tidy_versions(s, s.clock + 8 * 24 * 60 * MINUTE)?
+        assert std.sys.Fs.list("/past")?.is_empty()
+    }
+}
+
+test "restoring brings the text back and keeps what it replaced" {
+    provide { std.sys.MemFs } {
+        let s = kept_vault()?
+        save(mut s, "A.md", "two", "one")?
+        s.clock += MINUTE
+        look_back(mut s, "A.md")
+        update(mut s, .Restore(0))
+        assert s.modal == .None && s.jobs.len() == 1
+        for j in s.jobs.clone() { if j is .Save { path, text, base } { save(mut s, path, text, base)? } }
+        assert std.sys.Fs.read_text("/v/A.md")? == "one"
+        look_back(mut s, "A.md")
+        assert [x.text.clone() for x in s.versions] == ["two", "one"]
+    }
+}
+
+test "versions follow a renamed note" {
+    provide { std.sys.MemFs } {
+        let s = kept_vault()?
+        save(mut s, "A.md", "two", "one")?
+        rename(mut s, "A.md", "Sub/B.md")?
+        look_back(mut s, "Sub/B.md")
+        assert s.versions.len() == 1 && s.versions[0].text == "one"
+        assert std.sys.Fs.list("/past")?.len() == 1
+    }
+}
+
+priv fn look_back(mut s: State, path: str) needs { std.sys.Fs } {
+    update(mut s, .Versions(path.clone()))
+    s.jobs = []
+    show_versions(mut s, path)
+}
+
+test "nothing is typed into the note behind a dialog" {
+    let r = rig("now")
+    let p = r.page()
+    r.click(p.x + 200.0, p.y + LINE_1)
+    r.send(.Commit { text: "A" })
+    let was = r.text()
+    assert was.contains("A")
+    r.key(.Char { ch: ',' }, ui.Mods { cmd: true })
+    assert r.s.modal == .Settings && r.w.focused() == hold_id()
+    r.send(.Commit { text: "X" })
+    r.key(.Enter, ui.Mods {})
+    r.key(.Backspace, ui.Mods {})
+    assert r.text() == was
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None && r.w.focused() == note_id(r.s)
+    // The same from the command list, which leaves its field for the versions.
+    r.key(.Char { ch: 'p' }, ui.Mods { cmd: true })
+    r.send(.Commit { text: "Open version history" })
+    r.key(.Enter, ui.Mods {})
+    assert r.s.modal == .History && r.w.focused() == hold_id()
+    r.s.versions = [Version { at: 60_000, text: "then" }, Version { at: 0, text: "before" }]
+    r.show()
+    r.send(.Commit { text: "X" })
+    r.key(.Down, ui.Mods {})
+    r.key(.Down, ui.Mods {})
+    assert r.s.pick == 1 && r.text() == was
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None && r.text() == was
+}

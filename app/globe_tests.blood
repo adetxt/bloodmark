@@ -1,0 +1,97 @@
+/// Map views in the window.
+namespace bloodmark.app
+
+const ATLAS: str = "views:\n  - type: map\n    name: All\n    filters: location\n    coordinates: location\n    maxZoom: 9\n"
+
+fn atlas() -> Rig {
+    let r = board("Log.base")
+    let _ = r.s.index.put("Rome.md", "---\nlocation: 41.9, 12.5\n---\n", 1)
+    let _ = r.s.index.put("Oslo.md", "---\nlocation: 59.9, 10.75\n---\n", 1)
+    let _ = r.s.index.put("Atlas.base", ATLAS.clone(), 1)
+    let _ = r.s.index.put("Trip.md", "Where:\n\n![[Atlas.base]]\n\nEnd", 1)
+    r.s.index.link()
+    r.tell(.Open { path: "Atlas.base", tab: false })
+    r.s.sync()
+    r.show()
+    r
+}
+
+test "a map shows all its markers and zooms about the pointer" {
+    let r = atlas()
+    let g = r.s.globe(r.s.sheet, 700.0, 600.0)
+    let all = marks_at(r.s.sheet, g, 700.0, 600.0)
+    assert all.len() == 2
+    for m in all { assert m.1 > 40.0 && m.1 < 660.0 && m.2 > 40.0 && m.2 < 560.0 }
+    let (x, y) = (all[0].1, all[0].2)
+    let near = g.zoomed(1.0, x - 350.0, y - 300.0, 0.0, 9.0)
+    let after = marks_at(r.s.sheet, near, 700.0, 600.0)
+    // What is under the pointer stays there.
+    assert (after[0].1 - x).abs() < 0.5 && (after[0].2 - y).abs() < 0.5 && near.zoom == g.zoom + 1.0
+    assert g.zoomed(99.0, 0.0, 0.0, 0.0, 9.0).zoom == 9.0 && map_limits(r.s.sheet).1 == 9.0
+    let far = g.moved(-99999999.0, 0.0)
+    assert far.x == 1.0
+}
+
+test "a map is dragged, let go of, and remembers where it was" {
+    let r = atlas()
+    let g = r.s.globe(r.s.sheet, 700.0, 600.0)
+    r.tell(.Sheet(.Hold { x: 10.0, y: 10.0, at: g }))
+    r.tell(.Sheet(.Look(g.moved(50.0, 0.0))))
+    r.tell(.Sheet(.Drop))
+    assert r.s.sheet.hold is .None && r.s.globe(r.s.sheet, 700.0, 600.0).x < g.x
+    r.tell(.Open { path: "Rome.md", tab: false })
+    r.tell(.Open { path: "Atlas.base", tab: false })
+    r.s.sync()
+    assert r.s.globe(r.s.sheet, 700.0, 600.0).x < g.x
+}
+
+test "only the tiles in view are drawn, and none twice" {
+    let r = atlas()
+    let size = ui.Size.new(1280.0, 820.0)
+    let todo = r.s.missing_tiles(size)
+    assert todo.len() > 3 && todo.len() < 60
+    let ink = map_ink(r.s.look())
+    for t in todo { r.s.pictures.insert(tile_key(t.0, t.1, t.2, ink), Picture { id: ui.ImageId.none(), w: 1.0, h: 1.0 }) }
+    assert r.s.missing_tiles(size).is_empty()
+    r.s.dark = !r.s.dark
+    assert !r.s.missing_tiles(size).is_empty()
+    let (z, all) = tiles_in(Globe { x: 0.0, y: 0.0, zoom: 0.0 }, 5000.0, 5000.0)
+    assert z == 1 && all.len() == 4
+}
+
+test "a map in a note opens notes and zooms" {
+    let r = atlas()
+    r.tell(.Open { path: "Trip.md", tab: false })
+    r.s.sync()
+    r.show()
+    let text = r.s.tabs[r.s.active].buf.text.clone()
+    let l = lay(text, bloodmark.core.parse_note(text), .Reading, (1, 0), 700.0, r.s, "Trip.md", std.f32.MAX, { word, font => word.len().to_f32() * font.size_pt * 0.5 })
+    assert l.insets.len() == 1 && l.insets[0].map is .Some(_)
+    let marks: u64 = 0
+    for p in l.insets[0].spots { if p.1 is .Mark(_) { marks += 1; assert l.insets[0].spot_at(p.0.x + 5.0, p.0.y + 5.0) is .Some(.Mark(_)) } }
+    assert marks == 2 && !r.s.missing_tiles(ui.Size.new(1280.0, 820.0)).is_empty()
+    let key = l.insets[0].key.clone()
+    r.tell(.Inset(.Look { key: move key, to: Globe { x: 0.5, y: 0.5, zoom: 2.0 } }))
+    assert r.s.maps_on_screen(ui.Size.new(1280.0, 820.0))[0].0.zoom == 2.0
+}
+
+test "a map in a note is dragged without marking text" {
+    let r = atlas()
+    r.tell(.Open { path: "Trip.md", tab: false })
+    r.s.sync()
+    r.show()
+    let p = r.page()
+    let was = r.s.tabs[r.s.active].buf.range()
+    let key = r.s.insets.keys_view()[0].clone()
+    let (x, y) = (p.x + p.w / 2.0 + 90.0, p.y + 330.0)
+    r.send(.Down { x, y })
+    assert r.s.map_hold is .Some(_)
+    let from = r.s.map_hold.clone()
+    r.send(.Move { x: x + 40.0, y })
+    r.send(.Up { x: x + 40.0, y })
+    assert r.s.map_hold is .None
+    let went = false
+    if from is .Some(h) { if r.s.insets.get_view(key) is .Some(b) { went = r.s.globe(b, 700.0, 400.0).x < h.at.x } }
+    assert went
+    assert r.s.tabs[r.s.active].buf.range() == was
+}

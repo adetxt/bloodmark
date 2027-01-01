@@ -1,0 +1,366 @@
+/// Draws the open base as a table, cards or a list. Painting notes down each place that can be
+/// pressed, so what is drawn and what the pointer does can't drift apart.
+namespace bloodmark.app
+
+pub fn sheet_id(s: State) -> ui.Id { pane_id(s).child("sheet").child("page") }
+
+pub fn cell_id(s: State) -> ui.Id { pane_id(s).child("sheet").child("cell").child("q") }
+
+const BAR_H: f32 = 44.0
+
+/// A place that can be pressed, and what it does; `alt` is for a press with Command held.
+priv struct Spot {
+    at: ui.Rect
+    msg: Msg
+    alt: Msg
+}
+
+priv fn spot(at: ui.Rect, msg: Msg) -> Spot { Spot { at, msg: msg.clone(), alt: msg.clone() } }
+
+priv fn opens_file(at: ui.Rect, path: str) -> Spot { Spot { at, msg: .Open { path: path.clone(), tab: false }, alt: .Open { path: path.clone(), tab: true } } }
+
+/// The picture a card shows: a link to one in the vault, or its path.
+fn State.card_picture(s: State, b: Board, row: u64) -> Option<str> {
+    let id = b.base.views[b.view].image
+    if id.is_empty() { return .None }
+    let file = b.sheet.rows[row].file
+    let full = bloodmark.core.prop_id(id)
+    let name = if full.starts_with("note.") { bloodmark.core.cut(full, 5, full.len()) } else { return .None }
+    let v = bloodmark.core.prop(s.index, file, name)
+    let target = match v { .Link { target, .. } => target.clone(), .Str(t) => t.clone(), _ => return .None }
+    let .Some(f) = s.index.resolve(target, s.index.files[file].path) else { return .None }
+    if is_picture(s.index.files[f].path) { .Some(s.index.files[f].path.clone()) } else { .None }
+}
+
+pub fn State.sheet_pictures(s: State, b: Board) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.base.views[b.view].kind != "cards" { return out }
+    for i in 0..b.sheet.rows.len() { if s.card_picture(b, i) is .Some(p) { out.push(p.clone()) } }
+    out
+}
+
+fn draw_sheet(s: State, b: Board, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let page_h = h - BAR_H
+    let kind = if b.base.views.is_empty() { "table" } else { b.base.views[b.view].kind.clone() }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.bg) })
+    let spots: Vec<Spot> = []
+    let edges: Vec<(ui.Rect, u64, f32)> = []
+    let size: (f32, f32) = (0.0, 0.0)
+    let cell_at: Option<ui.Rect> = .None
+    let globe = if kind == "map" { s.globe(b, w, page_h) } else { Globe { x: 0.5, y: 0.5, zoom: 0.0 } }
+    let (low, high) = map_limits(b)
+    v.col("sheet_bar", ui.Box { w: .Fixed(w), h: .Fixed(BAR_H) }) { mut v => sheet_bar(b, mut v, look) }
+    v.stack("sheet", ui.Box { w: .Fixed(w), h: .Fixed(page_h) }) { mut v =>
+        // A press is answered by drawing again without the insides of `stack` and `row` blocks, so
+        // everything that notes a spot down is opened by hand.
+        let page = v.open_stack("page", ui.Box { w: .Fixed(w), h: .Fixed(page_h), style: clip })
+        if !b.sheet.trouble.is_empty() {
+            paint_mid(mut v, b.sheet.trouble, 24.0, 16.0, w - 48.0, 24.0, ui.Font.sized(14.0, FACE_TEXT), look.bad)
+        } else if kind == "cards" { size = draw_cards(s, b, mut v, look, w, page_h, mut spots) }
+        else if kind == "map" {
+            for m in marks_at(b, globe, w, page_h) { spots.push(opens_file(ui.Rect.new(m.1 - MARK_R, m.2 - MARK_R, MARK_R * 2.0, MARK_R * 2.0), s.index.files[b.sheet.rows[m.0].file].path)) }
+            draw_map(s, b, mut v, look, 0.0, 0.0, w, page_h, 1.0, b.hover)
+        }
+        else if kind == "list" { size = draw_list(s, b, mut v, look, w, page_h, mut spots) }
+        else { size = draw_table(s, b, mut v, look, w, page_h, mut spots, mut edges, mut cell_at) }
+        v.end(move page)
+        v.describe_label("Base")
+        let most_x = std.num.max<f32>(size.0 - w, 0.0)
+        let most_y = std.num.max<f32>(size.1 - page_h, 0.0)
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button, .. } => {
+                    for g in edges { if button == .Left && holds_point(g.0, e.x, e.y) { return .Send(.Sheet(.Grab { col: g.1, x: e.x, w: g.2 })) } }
+                    // Later spots are painted over earlier ones.
+                    for i in 0..spots.len() {
+                        let p = spots[spots.len() - 1 - i]
+                        if !holds_point(p.at, e.x, e.y) { continue }
+                        if button == .Right {
+                            if p.msg is .Open { path, .. } { return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .File(path.clone()) }) }
+                            continue
+                        }
+                        return .Send(if e.mods.cmd || button == .Middle { p.alt.clone() } else { p.msg.clone() })
+                    }
+                    if kind == "map" && button == .Left { return .Send(.Sheet(.Hold { x: e.x, y: e.y, at: globe })) }
+                    .Send(.Sheet(.Done))
+                }
+                .Move => {
+                    if b.hold is .Some(from) { return .Send(.Sheet(.Look(from.2.moved(e.x - from.0, e.y - from.1)))) }
+                    if kind == "map" {
+                        let on = std.u64.MAX
+                        for m in marks_at(b, globe, w, page_h) { if (m.1 - e.x).abs() <= MARK_R && (m.2 - e.y).abs() <= MARK_R { on = m.0 } }
+                        return if on == b.hover { .Take } else { .Send(.Sheet(.Hover(on))) }
+                    }
+                    if b.grab is .Some(_) { return .Send(.Sheet(.Pull(e.x))) }
+                    if kind != "table" { return .Pass }
+                    let row = row_under(b, e.y - ROW_H + b.y)
+                    if row == b.hover { .Take } else { .Send(.Sheet(.Hover(row))) }
+                }
+                .Up { .. } | .Cancel => if b.grab is .Some(_) || b.hold is .Some(_) { .Send(.Sheet(.Drop)) } else { .Take }
+                .Leave => .Send(.Sheet(.Hover(std.u64.MAX)))
+                .Wheel { dy, .. } if kind == "map" => .Send(.Sheet(.Look(globe.zoomed(std.f32.log2(zoom_by(dy)).to_f64(), e.x - w / 2.0, e.y - page_h / 2.0, low, high))))
+                // A pinch does nothing to a table.
+                .Wheel { .. } if e.mods.ctrl => .Take
+                .Wheel { dx, dy, .. } => .Send(.Sheet(.Scroll { x: std.num.clamp<f32>(b.x + dx, 0.0, most_x), y: std.num.clamp<f32>(b.y + dy, 0.0, most_y) }))
+                _ => .Pass
+            }
+        }
+        if kind == "map" && b.sheet.trouble.is_empty() {
+            let plate = v.style(ui.Style { bg: .Some(look.side), radius: 2.0 })
+            v.col("zoom", ui.Box { w: .Fixed(w), h: .Fixed(page_h), align: .End, gap: 4.0, pad: ui.Insets.xy(10.0, 10.0) }) { mut v =>
+                v.row("near", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: plate }) { mut v => icon_button(mut v, look, "in", "zoom-in", "Zoom in", false, .Sheet(.Look(globe.zoomed(1.0, 0.0, 0.0, low, high)))) }
+                v.row("far", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), style: plate }) { mut v => icon_button(mut v, look, "out", "zoom-out", "Zoom out", false, .Sheet(.Look(globe.zoomed(-1.0, 0.0, 0.0, low, high)))) }
+            }
+        }
+        if b.sheet.trouble.is_empty() && b.sheet.rows.is_empty() && s.ready {
+            v.col("none", ui.Box { w: .Fixed(w), h: .Fixed(page_h), align: .Center, justify: .Center }) { mut v => label(mut v, "t", "No files match this view's filters.", 14.0, FACE_TEXT, look.faint) }
+        }
+        if cell_at is .Some(at) {
+            v.stack("cell", ui.Box { w: .Fixed(w), h: .Fixed(page_h), pad: ui.Insets { left: std.num.max<f32>(at.x, 0.0), top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(look.bg), border_w: 2.0, border: .Some(look.accent), radius: 2.0, color: .Some(look.text), pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.sized(14.0, FACE_TEXT) })
+                v.field("q", "Empty", b.value, ui.FieldSpec { style: st, w: .Fixed(at.w), h: .Fixed(at.h) }) { move q => .Sheet(.Value(move q)) }
+                v.on_key(.Enter, ui.Mods {}, .Sheet(.Done))
+                v.on_key(.Tab, ui.Mods {}, .Sheet(.Done))
+                v.on_key(.Escape, ui.Mods {}, .Sheet(.Cancel))
+            }
+        }
+    }
+}
+
+/// The row `y` points down the page, past the names of the groups above it.
+priv fn row_under(b: Board, y: f32) -> u64 {
+    if y < b.y { return std.u64.MAX }
+    let line = (y / ROW_H).to_u64()
+    if b.sheet.groups.is_empty() { return if line < b.sheet.rows.len() { line } else { std.u64.MAX } }
+    for i in 0..b.sheet.groups.len() {
+        let g = b.sheet.groups[i]
+        let first = g.first + i + 1
+        if line >= first && line < first + g.count { return line - i - 1 }
+    }
+    std.u64.MAX
+}
+
+priv fn holds_point(r: ui.Rect, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// The view names, how many rows there are, and a button for a new note.
+priv fn sheet_bar(b: Board, mut v: ui.View<Msg>, look: Look) {
+    v.row("in", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 4.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        for i in 0..b.base.views.len() {
+            let on = i == b.view
+            let st = v.style(ui.Style { radius: 2.0, bg: if on { .Some(look.hover) } else { .None }, hover_bg: .Some(look.hover) })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                v.on_click(.Sheet(.View(i)))
+                let icon = match b.base.views[i].kind { "cards" => "layout-grid", "list" => "list", "map" => "map", _ => "table" }
+                glyph(mut v, "i", icon, 14.0, if on { look.text } else { look.muted })
+                label(mut v, "t", b.base.views[i].name, 13.0, FACE_TEXT, if on { look.text } else { look.muted })
+            }
+            v.describe_click_label(b.base.views[i].name)
+        }
+        v.space()
+        let n = b.sheet.rows.len()
+        label(mut v, "n", if n == 1 { "1 result" } else { "$n results" }, 12.0, FACE_TEXT, look.faint)
+        icon_button(mut v, look, "new", "plus", "New note in this base", false, .Sheet(.New))
+    }
+}
+
+priv fn draw_table(s: State, b: Board, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, mut spots: Vec<Spot>, mut edges: Vec<(ui.Rect, u64, f32)>, mut cell_at: Option<ui.Rect>) -> (f32, f32) {
+    let n = b.sheet.columns.len()
+    let lefts: Vec<f32> = [0.0]
+    for c in 0..n { lefts.push(lefts[c] + b.width(c)) }
+    let wide = lefts[n]
+    let totals = false
+    for t in b.sheet.totals { if !t.is_empty() { totals = true } }
+    // A group's name takes a line of its own above its rows.
+    let tall = (b.sheet.rows.len() + b.sheet.groups.len()).to_f32() * ROW_H
+    let foot = if totals { ROW_H } else { 0.0 }
+    let x0 = 14.0 - std.num.min<f32>(b.x, std.num.max<f32>(wide + 28.0 - w, 0.0))
+    let sy = std.num.min<f32>(b.y, std.num.max<f32>(tall + ROW_H + foot + 40.0 - h, 0.0))
+    let y = ROW_H - sy
+    let group: u64 = 0
+    let tops: Vec<f32> = []
+    // Lines come first: a node's own painting has to precede the cells inside it.
+    for r in 0..b.sheet.rows.len() {
+        if group < b.sheet.groups.len() && b.sheet.groups[group].first == r {
+            let g = b.sheet.groups[group]
+            if y + ROW_H > 0.0 && y < h { paint_mid(mut v, "${if g.name.is_empty() { "None" } else { g.name.clone() }}  ${g.count}", x0 + 8.0, y + 2.0, wide, ROW_H, ui.Font.sized(14.0, FACE_STRONG), look.muted) }
+            group += 1
+            y += ROW_H
+        }
+        tops.push(y)
+        if y + ROW_H > 0.0 && y < h {
+            if b.hover == r { paint_box(mut v, x0, y, wide, ROW_H, ui.Color.over_srgb(look.bg, look.hover, 0.4), 0.0) }
+            paint_box(mut v, x0, y + ROW_H - 1.0, wide, 1.0, look.line, 0.0)
+            for c in 0..n { paint_box(mut v, x0 + lefts[c + 1] - 1.0, y, 1.0, ROW_H, look.line, 0.0) }
+        }
+        y += ROW_H
+    }
+    for r in 0..tops.len() {
+        let top = tops[r]
+        if top + ROW_H < 0.0 || top > h { continue }
+        for c in 0..n {
+            let at = ui.Rect.new(x0 + lefts[c], top, lefts[c + 1] - lefts[c], ROW_H)
+            if at.x > w || at.x + at.w < 0.0 { continue }
+            if !b.writes(c).is_empty() { spots.push(spot(at, .Sheet(.Edit { row: r, col: c }))) }
+            cell(s, b, mut v, look, r, c, at, r * 1000 + c, mut spots)
+            if b.cell == .Some((r, c)) && top >= 0.0 { cell_at = .Some(ui.Rect.new(at.x, top, std.num.max<f32>(at.w, 120.0), ROW_H)) }
+        }
+    }
+    if totals {
+        let fy = std.num.min<f32>(y, h - ROW_H)
+        v.stack("totals", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            paint_box(mut v, 0.0, fy, w, ROW_H, look.bg, 0.0)
+            for c in 0..n { if !b.sheet.totals[c].is_empty() { paint_mid(mut v, b.sheet.totals[c], x0 + lefts[c] + 8.0, fy, lefts[c + 1] - lefts[c] - 16.0, ROW_H, ui.Font.sized(13.0, FACE_STRONG), look.muted) } }
+        }
+    }
+    // The header stays put while rows pass under it.
+    let header = v.open_stack("header", ui.Box { w: .Fixed(w), h: .Fixed(h) })
+    paint_box(mut v, 0.0, 0.0, w, ROW_H, look.bg, 0.0)
+    paint_box(mut v, x0, 0.0, wide, ROW_H, look.side, 0.0)
+    paint_box(mut v, x0, ROW_H - 1.0, wide, 1.0, look.line, 0.0)
+    for c in 0..n {
+        let at = ui.Rect.new(x0 + lefts[c], 0.0, lefts[c + 1] - lefts[c], ROW_H)
+        let sign = ""
+        for by in b.base.views[b.view].sort { if by.0 == b.sheet.columns[c] { sign = if by.1 { "  ↓" } else { "  ↑" } } }
+        let name = fit(mut v, "${b.base.label(b.sheet.columns[c])}$sign", 13.0, FACE_TEXT, at.w - 18.0)
+        paint_mid(mut v, name, at.x + 8.0, 0.0, at.w - 12.0, ROW_H, ui.Font.sized(13.0, FACE_TEXT), look.muted)
+        paint_box(mut v, at.x + at.w - 1.0, 0.0, 1.0, ROW_H, look.line, 0.0)
+        spots.push(spot(at, .Sheet(.Sort(c))))
+        edges.push((ui.Rect.new(at.x + at.w - 5.0, 0.0, 10.0, ROW_H), c, at.w))
+    }
+    v.end(move header)
+    (wide + 28.0, tall + ROW_H + foot + 40.0)
+}
+
+/// One table cell, clipped to its column.
+priv fn cell(s: State, b: Board, mut v: ui.View<Msg>, look: Look, row: u64, col: u64, at: ui.Rect, key: u64, mut spots: Vec<Spot>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let place = v.open_stack_at("c", key, ui.Box { w: .Fixed(at.x + at.w), h: .Fixed(at.y + at.h), pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } })
+    let inner = v.open_stack("in", ui.Box { w: .Fixed(at.w - 2.0), h: .Fixed(at.h), style: clip })
+    value(s, b, mut v, look, b.sheet.rows[row], col, at, 8.0, mut spots)
+    v.end(move inner)
+    v.end(move place)
+}
+
+/// Paints a value on one line, `at` being where its box sits on the page and `x` where to start.
+priv fn value(s: State, b: Board, mut v: ui.View<Msg>, look: Look, row: bloodmark.core.SheetRow, col: u64, at: ui.Rect, x: f32, mut spots: Vec<Spot>) {
+    let font = ui.Font.sized(14.0, FACE_TEXT)
+    let here = s.index.files[row.file].path.clone()
+    match row.cells[col] {
+        .Bool(on) => {
+            let y = at.h / 2.0 - 8.0
+            if on {
+                stamp(mut v, x, y, 16.0, 16.0, look.fill)
+                paint_mid(mut v, "✓", x + 3.0, y, 14.0, 16.0, ui.Font.sized(12.0, FACE_STRONG), look.on_fill)
+            } else { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, 16.0, 16.0), fill: ui.Color.clear(), radius: 2.0, border_w: 1.5, border_color: look.faint }) }
+        }
+        .List(all) => {
+            let left = x
+            for one in all {
+                if left > at.w { break }
+                let words = one.show(s.index)
+                let tw = v.measure_text(words, ui.Font.sized(13.0, FACE_TEXT))
+                let link = target_of(s, one, here)
+                let tag = words.starts_with("#") || b.sheet.columns[col] == "note.tags"
+                stamp(mut v, left, at.h / 2.0 - 10.0, tw + 14.0, 20.0, if tag { look.tag_bg } else { look.hover })
+                paint_mid(mut v, words, left + 7.0, at.h / 2.0 - 10.0, tw, 20.0, ui.Font.sized(13.0, if tag { FACE_STRONG } else { FACE_TEXT }), if tag { look.tag ?? look.accent } else if link is .Some(_) { look.accent } else { look.text })
+                let place = ui.Rect.new(at.x + left, at.y + at.h / 2.0 - 10.0, std.num.min<f32>(tw + 14.0, at.w - left), 20.0)
+                if link is .Some(path) { spots.push(opens_file(place, path)) }
+                left += tw + 20.0
+            }
+        }
+        one => {
+            let words = one.show(s.index)
+            if words.is_empty() { return }
+            let link = target_of(s, one, here)
+            let shown = words.replace("\n", " ")
+            let tw = v.measure_text(shown, font)
+            let bad = shown.starts_with("⚠ ")
+            paint_mid(mut v, shown, x, 0.0, tw, at.h, font, if bad { look.bad } else if link is .Some(_) { look.accent } else { look.text })
+            if link is .Some(path) { spots.push(opens_file(ui.Rect.new(at.x + x, at.y, std.num.min<f32>(tw, at.w - x), at.h), path)) }
+            else if words.starts_with("https://") || words.starts_with("http://") { spots.push(spot(ui.Rect.new(at.x + x, at.y, std.num.min<f32>(tw, at.w - x), at.h), .Follow { target: words.clone(), sub: "", tab: false })) }
+        }
+    }
+}
+
+fn target_of(s: State, v: bloodmark.core.Val, here: str) -> Option<str> {
+    match v {
+        .File(f) => .Some(s.index.files[f].path.clone())
+        .Link { target, .. } => match s.index.resolve(target, here) { .Some(f) => .Some(s.index.files[f].path.clone()), .None => .None }
+        _ => .None
+    }
+}
+
+priv fn draw_cards(s: State, b: Board, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, mut spots: Vec<Spot>) -> (f32, f32) {
+    let view = b.base.views[b.view]
+    let want = std.num.clamp<f32>(if view.card > 0.0 { view.card } else { 200.0 }, 100.0, 800.0)
+    let gap: f32 = 14.0
+    let across = std.num.max<u64>(((w - 28.0 + gap) / (want + gap)).to_u64(), 1)
+    let cw = (w - 28.0 - gap * (across - 1).to_f32()) / across.to_f32()
+    let top = if view.image.is_empty() { 0.0 } else { std.f32.round(cw * 0.75) }
+    let ch = top + 16.0 + 24.0 + (b.sheet.columns.len() - 1).to_f32() * 38.0 + 6.0
+    let lines = (b.sheet.rows.len() + across - 1) / across
+    let tall = lines.to_f32() * (ch + gap) + 28.0
+    let sy = std.num.min<f32>(b.y, std.num.max<f32>(tall - h, 0.0))
+    let clip = v.style(ui.Style { clip_children: true })
+    for i in 0..b.sheet.rows.len() {
+        let x = 14.0 + (i % across).to_f32() * (cw + gap)
+        let y = 4.0 + (i / across).to_f32() * (ch + gap) - sy
+        if y > h || y + ch < 0.0 { continue }
+        let row = b.sheet.rows[i]
+        spots.push(opens_file(ui.Rect.new(x, y, cw, ch), s.index.files[row.file].path))
+        v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: x + 1.0, top: y + 1.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, cw, ch), fill: look.side, radius: 2.0, border_w: 1.0, border_color: look.line })
+            v.stack("in", ui.Box { w: .Fixed(cw - 2.0), h: .Fixed(ch - 2.0), style: clip }) { mut v =>
+                if s.card_picture(b, i) is .Some(path) {
+                    if s.pictures.lookup(path) is .Some(pic) {
+                        if pic.w > 0.0 {
+                            // Fill the frame and let the edges fall outside it.
+                            let k = std.num.max<f32>((cw - 2.0) / pic.w, top / pic.h)
+                            let frame = v.style(ui.Style { clip_children: true })
+                            v.col("frame", ui.Box { w: .Fixed(cw - 2.0), h: .Fixed(top), style: frame, align: .Center, justify: .Center }) { mut v => v.image("pic", ui.Size.new(pic.w * k, pic.h * k), pic.id) }
+                        }
+                    }
+                }
+                v.stack("words", ui.Box { w: .Fixed(cw - 2.0), h: .Fixed(ch - 2.0) }) { mut v =>
+                    let line = top + 8.0
+                    for c in 0..b.sheet.columns.len() {
+                        if c == 0 {
+                            paint_mid(mut v, row.cells[0].show(s.index), 12.0, line, cw - 24.0, 24.0, ui.Font.sized(14.0, FACE_STRONG), look.text)
+                            line += 28.0
+                            continue
+                        }
+                        paint_mid(mut v, b.base.label(b.sheet.columns[c]), 12.0, line, cw - 24.0, 15.0, ui.Font.sized(11.0, FACE_TEXT), look.faint)
+                        paint_mid(mut v, row.cells[c].show(s.index).replace("\n", " "), 12.0, line + 15.0, cw - 24.0, 19.0, ui.Font.sized(13.0, FACE_TEXT), look.muted)
+                        line += 38.0
+                    }
+                }
+            }
+        }
+    }
+    (w, tall)
+}
+
+priv fn draw_list(s: State, b: Board, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, mut spots: Vec<Spot>) -> (f32, f32) {
+    let line: f32 = 28.0
+    let tall = b.sheet.rows.len().to_f32() * line + 40.0
+    let sy = std.num.min<f32>(b.y, std.num.max<f32>(tall - h, 0.0))
+    for i in 0..b.sheet.rows.len() {
+        let y = 6.0 + i.to_f32() * line - sy
+        if y > h || y + line < 0.0 { continue }
+        let row = b.sheet.rows[i]
+        paint_box(mut v, 24.0, y + line / 2.0 - 2.5, 5.0, 5.0, look.faint, 2.5)
+        let x: f32 = 40.0
+        for c in 0..b.sheet.columns.len() {
+            let words = row.cells[c].show(s.index).replace("\n", " ")
+            if words.is_empty() { continue }
+            if x > 40.0 { words = ", $words" }
+            let tw = v.measure_text(words, ui.Font.sized(15.0, FACE_TEXT))
+            let link = target_of(s, row.cells[c], s.index.files[row.file].path)
+            paint_mid(mut v, words, x, y, tw, line, ui.Font.sized(15.0, FACE_TEXT), if link is .Some(_) { look.accent } else if c == 0 { look.text } else { look.muted })
+            if link is .Some(path) { spots.push(opens_file(ui.Rect.new(x, y, tw, line), path)) }
+            x += tw
+            if x > w { break }
+        }
+    }
+    (w, tall)
+}

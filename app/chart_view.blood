@@ -1,0 +1,157 @@
+/// Mermaid diagrams: which ones a note has, their layout, and drawing them.
+namespace bloodmark.app
+
+/// The source of the diagram whose opening fence is line `at`, and the line after its end.
+fn chart_at(text: str, note: bloodmark.core.Note, at: u64) -> Option<(str, u64)> { fenced(text, note, at, "mermaid") }
+
+/// What the code block that starts on line `at` holds when it is in language `want`, and the line
+/// after the block.
+fn fenced(text: str, note: bloodmark.core.Note, at: u64, want: str) -> Option<(str, u64)> {
+    let ln = note.lines[at]
+    if !(ln.kind is .Fence) { return .None }
+    let lang = bloodmark.core.cut(text, ln.start, ln.end).replace("`", "").replace("~", "").trim()
+    if std.text.ascii_lower_str(lang) != want { return .None }
+    let end = at + 1
+    while end < note.lines.len() && note.lines[end].kind is .Code { end += 1 }
+    let src = if end == at + 1 { "" } else { bloodmark.core.cut(text, note.lines[at + 1].start, note.lines[end - 1].end) }
+    if end < note.lines.len() && note.lines[end].kind is .Fence { end += 1 }
+    .Some((move src, end))
+}
+
+fn charts_in(text: str) -> Vec<str> {
+    let note = bloodmark.core.parse_note(text)
+    let out: Vec<str> = []
+    for i in 0..note.lines.len() { if chart_at(text, note, i) is .Some(c) { out.push(c.0.clone()) } }
+    out
+}
+
+fn chart_key(dark: bool, src: str, blood: bool = true) -> str { "$dark:$blood:$src" }
+
+/// `mermaid` takes linear light; the palette is written in sRGB.
+priv fn lin(hex: u32) -> color.Rgba { color.Rgba.new(to_linear(hex >> 16), to_linear(hex >> 8), to_linear(hex), 1.0) }
+
+priv fn to_linear(part: u32) -> f32 {
+    let c = (part & 255u32).to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn to_srgb(x: f32) -> u8 {
+    let s = if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+    std.f32.round(std.num.clamp<f32>(s, 0.0, 1.0) * 255.0).to_u8()
+}
+
+priv fn screen(c: color.Rgba) -> ui.Color { ui.Color.srgb(to_srgb(c.r), to_srgb(c.g), to_srgb(c.b), c.a) }
+
+priv fn chart_style(dark: bool, blood: bool) -> mermaid.Style {
+    if blood && dark {
+        mermaid.Style {
+            text: lin(0xf2f2f2), muted: lin(0xa8a8a8), surface: lin(0x0a0a0a), surface_border: lin(0x2a2a2a), node_fill: lin(0x141413), node_border: lin(0xe62a45)
+            line: lin(0x8a8a8a), cluster_fill: lin(0x0f0f0f), cluster_border: lin(0x3a3a3a), label_bg: lin(0x0a0a0a), font_pt: 14.0, edge_font_pt: 12.0, title_font_pt: 16.0, max_width: PAGE_W
+        }
+    } else if blood {
+        mermaid.Style {
+            text: lin(0x121212), muted: lin(0x494845), surface: lin(0xf4f3ef), surface_border: lin(0xd3d1ca), node_fill: lin(0xfbfaf8), node_border: lin(0xc4162e)
+            line: lin(0x66645f), cluster_fill: lin(0xefeee9), cluster_border: lin(0xd3d1ca), label_bg: lin(0xf4f3ef), font_pt: 14.0, edge_font_pt: 12.0, title_font_pt: 16.0, max_width: PAGE_W
+        }
+    } else if dark {
+        mermaid.Style {
+            text: lin(0xdadada), muted: lin(0xb3b3b3), surface: lin(0x1e1e1e), surface_border: lin(0x363636), node_fill: lin(0x2a2a2a), node_border: lin(0x8a6fd6)
+            line: lin(0x999999), cluster_fill: lin(0x242424), cluster_border: lin(0x4a4a4a), label_bg: lin(0x1e1e1e), font_pt: 14.0, edge_font_pt: 12.0, title_font_pt: 16.0, max_width: PAGE_W
+        }
+    } else {
+        mermaid.Style {
+            text: lin(0x222222), muted: lin(0x5c5c5c), surface: lin(0xffffff), surface_border: lin(0xe0e0e0), node_fill: lin(0xf6f6f6), node_border: lin(0x9a7bea)
+            line: lin(0x707070), cluster_fill: lin(0xfafafa), cluster_border: lin(0xd0d0d0), label_bg: lin(0xffffff), font_pt: 14.0, edge_font_pt: 12.0, title_font_pt: 16.0, max_width: PAGE_W
+        }
+    }
+}
+
+fn make_chart(src: str, dark: bool, blood: bool = true) -> Chart {
+    let blank = mermaid.Scene {}
+    try {
+        let scene = mermaid.layout_with(mermaid.parse(src)?, chart_style(dark, blood), mermaid.HeadlessMeasure { char_width_ratio: 0.6 })?
+        Chart { scene: move scene, trouble: "" }
+    } catch {
+        mermaid.Error.Empty => Chart { scene: move blank, trouble: "This diagram is empty" }
+        mermaid.Error.UnsupportedDiagram { header, .. } => Chart { scene: move blank, trouble: "bloodmark can't draw this kind of diagram: $header" }
+        mermaid.Error.Syntax { line, message, .. } => Chart { scene: move blank, trouble: "Diagram line $line: $message" }
+        mermaid.Error.LimitExceeded { .. } => Chart { scene: move blank, trouble: "This diagram is too large to draw" }
+    }
+}
+
+/// Draws `c` with its corner at (`x`, `y`) of a `w` by `h` page, `k` times its own size.
+fn draw_chart(s: State, mut v: ui.View<Msg>, ix: u64, c: mermaid.Scene, look: Look, x: f32, y: f32, k: f32, w: f32, h: f32) {
+    let page = ui.Box { w: .Fixed(w), h: .Fixed(h) }
+    v.stack_ix(100_000 + ix, page) { mut v =>
+        v.stack("boxes", page) { mut v =>
+            for layer in 0..4 {
+                for f in c.fills {
+                    if f is .Rect { x: fx, y: fy, w: fw, h: fh, radius, corners, color: ink, layer: on } {
+                        if on.to_u64() != layer { continue }
+                        let r = match corners { .Sharp => 0.0, .Rounded => radius * k, _ => std.num.min<f32>(fw, fh) * k / 2.0 }
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + fx * k, y + fy * k, fw * k, fh * k), fill: screen(ink), radius: r })
+                    }
+                }
+            }
+        }
+        // One canvas holds 128 triangles and 256 strokes.
+        let tris: Vec<(u64, ui.Color)> = []
+        for layer in 0..4 {
+            for f in c.fills {
+                if f is .Tris { from: a, len, color: ink, layer: on } {
+                    if on.to_u64() == layer { for i in a.to_u64()..a.to_u64() + len.to_u64() { tris.push((i, screen(ink))) } }
+                }
+            }
+        }
+        for p in 0..(tris.len() + 119) / 120 {
+            v.stack_ix(p, page) { mut v =>
+                v.canvas_static("tris", ui.Size.new(w, h)) { mut g =>
+                    for i in p * 120..std.num.min((p + 1) * 120, tris.len()) {
+                        let t = c.tris[tris[i].0]
+                        g.tri_solid(ui.canvas.Pt.new(x + t.a.x * k, y + t.a.y * k), ui.canvas.Pt.new(x + t.b.x * k, y + t.b.y * k), ui.canvas.Pt.new(x + t.c.x * k, y + t.c.y * k), tris[i].1, 0)
+                    }
+                }
+            }
+        }
+        let order: Vec<u64> = []
+        for layer in 0..4 { for i in 0..c.strokes.len() { if c.strokes[i].layer.to_u64() == layer { order.push(i) } } }
+        for p in 0..(order.len() + 239) / 240 {
+            v.stack_ix(1000 + p, page) { mut v =>
+                v.canvas_static("lines", ui.Size.new(w, h)) { mut g =>
+                    for i in p * 240..std.num.min((p + 1) * 240, order.len()) { draw_stroke(mut g, c.strokes[order[i]], x, y, k) }
+                }
+            }
+        }
+        v.stack("words", page) { mut v =>
+            for l in c.labels {
+                if l.text.is_empty() { continue }
+                let face = if l.font.weight >= 600 { FACE_STRONG } else { FACE_TEXT }
+                let font = ui.Font.sized(l.font.size_pt * k, face)
+                let wide = s.wide(mut v, l.text, font)
+                // The layout estimated this text's width; if it is wider, shrink it to fit.
+                if wide > l.w * k + 2.0 && l.w > 0.0 {
+                    font = ui.Font.sized(font.size_pt * l.w * k / wide, face)
+                    wide = l.w * k
+                }
+                // Flowchart text is laid out from the left of its estimated width, which is a little
+                // too wide, so it is centred in that width instead.
+                let align: mermaid.TextAlign = if c.kind is .Flowchart || c.kind is .State { .Center } else { l.align }
+                let left = x + l.x * k + (match align { .Left => 0.0, .Center => (l.w * k - wide) / 2.0, .Right => l.w * k - wide })
+                let top = y + l.y * k
+                if l.is_edge_label { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left - 3.0, top, wide + 6.0, l.h * k), fill: look.bg, radius: 3.0 }) }
+                let _ = v.paint_text(l.text, ui.PaintText { at: ui.Rect.new(left, top, wide + 4.0, l.h * k), color: screen(l.color), font })
+            }
+        }
+    }
+}
+
+priv fn draw_stroke(mut g: ui.canvas.Ctx, s: mermaid.Stroke, x: f32, y: f32, k: f32) {
+    let ink = ui.canvas.StrokeStyle { width: s.width * k, ink: screen(s.color), dash_period: s.dash_period * k, dash_duty: if s.dash_period > 0.0 { s.dash_duty } else { 1.0 } }
+    let a = ui.canvas.Pt.new(x + s.p0.x * k, y + s.p0.y * k)
+    match s.kind {
+        .Line => g.line(a, ui.canvas.Pt.new(x + s.p1.x * k, y + s.p1.y * k), ink)
+        .QuadBezier => g.quad_bezier(a, ui.canvas.Pt.new(x + s.ctrl.x * k, y + s.ctrl.y * k), ui.canvas.Pt.new(x + s.p1.x * k, y + s.p1.y * k), ink)
+        // An arc keeps its angles in `ctrl` and its radius in `p1.x`.
+        .Arc => g.arc(a, s.p1.x * k, s.ctrl.x, s.ctrl.y, ink)
+    }
+}

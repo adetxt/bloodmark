@@ -1,0 +1,468 @@
+/// Bases shown inside notes: `![[Name.base]]`, `![[Name.base#View]]` and ```` ```base ```` blocks.
+/// Cells can be written, columns sorted and views switched here too.
+namespace bloodmark.app
+
+/// Words in a base inside a note, placed from the inset's top left corner.
+struct InsetBit {
+    words: str
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    font: ui.Font
+    ink: Tint
+    pill: bool = false
+    /// Where a press leads: a vault path or an address.
+    link: str = ""
+}
+
+@derive(Copy, Eq, Show)
+enum Tint { Text, Muted, Faint, Accent, Bad }
+
+/// Something in the inset that answers a press.
+@derive(Copy, Eq, Show)
+enum InsetSpot { Cell { row: u64, col: u64 }, Head(u64), Views, New, Mark(u64), Nearer, Further }
+
+@derive(Eq, Show)
+pub enum InsetMsg {
+    Edit { key: str, row: u64, col: u64 }
+    Sort { key: str, col: u64 }
+    View { key: str, at: u64 }
+    New(str)
+    /// Shows its map from nearer or further.
+    Look { key: str, to: Globe }
+    /// Takes hold of its map at (`x`, `y`) to drag it.
+    Hold(MapHold)
+    Word(str)
+    Done
+    Cancel
+}
+
+/// A map in a note being dragged: the base it is of, where it was taken hold of, and where it
+/// looked then.
+@derive(Eq, Show)
+pub struct MapHold {
+    pub key: str
+    pub x: f32
+    pub y: f32
+    pub at: Globe
+}
+
+/// A cell being written: the base it is in, the note and property it belongs to, and what it held.
+@derive(Eq, Show)
+pub struct InsetCell {
+    pub key: str
+    pub path: str
+    pub col: u64
+    pub prop: str
+    pub list: bool
+    pub was: str
+}
+
+struct Inset {
+    /// Its place in `State.insets`.
+    key: str
+    spots: Vec<(ui.Rect, InsetSpot)>
+    bits: Vec<InsetBit>
+    /// Thin lines between rows and columns.
+    lines: Vec<ui.Rect>
+    cards: Vec<ui.Rect>
+    ticks: Vec<(f32, f32, bool)>
+    pics: Vec<(str, ui.Rect)>
+    /// Where its map is, if it shows one.
+    map: Option<ui.Rect> = .None
+    height: f32
+}
+
+/// How many rows a base shows inside a note. The rest are one press away.
+const INSET_ROWS: u64 = 50
+
+fn inset_key(path: str, view: str, src: str) -> str { "$path\n$view\n$src" }
+
+/// The text of the base a link embeds, if it is one.
+fn State.based(s: State, l: bloodmark.core.Link, path: str) -> Option<u64> {
+    if !l.embed || l.target.is_empty() || l.target.contains("://") { return .None }
+    let f = s.index.resolve(l.target, path)?
+    if bloodmark.core.is_base_path(s.index.files[f].path) { .Some(f) } else { .None }
+}
+
+/// The base written in the code block that starts on line `at`, and the line after the block.
+fn base_at(text: str, note: bloodmark.core.Note, at: u64) -> Option<(str, u64)> { fenced(text, note, at, "base") }
+
+/// Runs the bases inside the notes on screen, again when the vault or the day has changed.
+fn State.sync_insets(mut s: State) {
+    let day = bloodmark.core.day_of(s.clock)
+    let wanted: Set<str> = Set.new()
+    for o in s.on_screen() {
+        if !o.0.contains(".base") && !o.0.contains("``base") && !o.0.contains("~~base") { continue }
+        let note = bloodmark.core.parse_note(o.0)
+        let found: Vec<(str, str, str)> = []
+        for r in note.refs { if s.based(r.link, o.1) is .Some(f) { found.push((r.link.sub.clone(), s.index.texts[f].clone(), s.index.files[f].path.clone())) } }
+        for i in 0..note.lines.len() { if base_at(o.0, note, i) is .Some(b) { found.push(("", b.0.clone(), "")) } }
+        for b in found {
+            let key = inset_key(o.1, b.0, b.1)
+            if !wanted.insert(key.clone()) { continue }
+            if s.insets.get_view(key) is .Some(had) { if had.version == s.index.version && had.day == day { continue } }
+            let made = Board.empty()
+            made.base = bloodmark.core.parse_base(b.1)
+            made.path = b.2.clone()
+            made.seen = b.1.clone()
+            for i in 0..made.base.views.len() { if made.base.views[i].name == b.0 { made.view = i } }
+            if s.inset_views.lookup(key) is .Some(at) { if at < made.base.views.len() { made.view = at } }
+            made.sheet = bloodmark.core.run_base(made.base, made.view, s.index, bloodmark.core.Setting { me: s.index.find_path(o.1) ?? std.u64.MAX, now: s.clock, shift: s.shift })
+            made.version = s.index.version
+            made.day = day
+            s.insets.insert(move key, move made)
+        }
+    }
+    let old: Vec<str> = [k.clone() for k in s.insets.keys_view() if !wanted.contains(k)]
+    for k in old { let _ = s.insets.remove(k) }
+}
+
+/// `words` cut to `width`, going by how wide all of them are.
+priv fn cut_to(words: str, font: ui.Font, width: f32, ruler: (str, ui.Font) -> f32) -> (str, f32) {
+    let line = words.replace("\n", " ")
+    let w = ruler(line, font)
+    if w <= width || w <= 0.0 { return (move line, w) }
+    let n = std.text.grapheme_count(line)
+    let keep = (n.to_f32() * std.num.max<f32>(width - font.size_pt, 0.0) / w).to_u64()
+    let to: u64 = 0
+    for _i in 0..keep { to = std.text.next_grapheme(line, to) }
+    ("${bloodmark.core.cut(line, 0, to)}…", std.num.max<f32>(width, 1.0))
+}
+
+/// Lays out a base `width` across. `from` is the base's own path, or empty for a code block.
+fn lay_inset(s: State, b: Board, key: str, from: str, width: f32, ruler: (str, ui.Font) -> f32) -> Inset {
+    let out = Inset { key: key.clone(), spots: [], bits: [], lines: [], cards: [], ticks: [], pics: [], height: 0.0 }
+    let z = s.text_k()
+    let font = ui.Font.sized(14.0 * z, FACE_TEXT)
+    let step = std.f32.round(30.0 * z)
+    let view: view bloodmark.core.BaseView = b.base.views[b.view]
+    let many = b.base.views.len() > 1
+    let name = if from.is_empty() { "${view.name}${if many { " ▾" } else { "" }}" } else { bloodmark.core.strip_md(bloodmark.core.base_name(from)).replace(".base", "") }
+    let bold = ui.Font.sized(14.0 * z, FACE_STRONG)
+    let (head, head_w) = cut_to(name, bold, width - 100.0, ruler)
+    out.bits.push(InsetBit { words: move head, x: 0.0, y: 0.0, w: head_w, h: step, font: bold, ink: .Text, link: from.clone() })
+    if from.is_empty() { if many { out.spots.push((ui.Rect.new(0.0, 0.0, head_w, step), .Views)) } } else {
+        let plain = ui.Font.sized(13.0 * z, FACE_TEXT)
+        let (words, w) = cut_to("${view.name}${if many { " ▾" } else { "" }}", plain, std.num.max<f32>(width - head_w - 160.0, 40.0), ruler)
+        out.bits.push(InsetBit { words: move words, x: head_w + 12.0, y: 0.0, w, h: step, font: plain, ink: .Muted })
+        if many { out.spots.push((ui.Rect.new(head_w + 6.0, 0.0, w + 12.0, step), .Views)) }
+    }
+    let count = b.sheet.rows.len()
+    let said = if count == 1 { "1 result" } else { "$count results" }
+    let small = ui.Font.sized(12.0 * z, FACE_TEXT)
+    let said_w = ruler(said, small)
+    out.bits.push(InsetBit { words: move said, x: width - said_w - 2.0, y: 0.0, w: said_w, h: step, font: small, ink: .Faint })
+    let new_w = ruler("+ New", small)
+    out.bits.push(InsetBit { words: "+ New", x: width - said_w - new_w - 18.0, y: 0.0, w: new_w, h: step, font: small, ink: .Muted })
+    out.spots.push((ui.Rect.new(width - said_w - new_w - 24.0, 0.0, new_w + 12.0, step), .New))
+    let y = step + 2.0
+    if !b.sheet.trouble.is_empty() || count == 0 {
+        let bad = !b.sheet.trouble.is_empty()
+        let (words, w) = cut_to(if bad { b.sheet.trouble } else { "No files match this view's filters." }, font, width, ruler)
+        out.bits.push(InsetBit { words: move words, x: 0.0, y, w, h: step, font, ink: if bad { .Bad } else { .Faint } })
+        out.height = y + step
+        return out
+    }
+    let most = std.num.min(count, INSET_ROWS)
+    let n = b.sheet.columns.len()
+    if view.kind == "map" {
+        let at = ui.Rect.new(0.0, y, width, view.map.tall)
+        out.map = .Some(at)
+        for m in marks_at(b, s.globe(b, width, at.h), width, at.h) { out.spots.push((ui.Rect.new(m.1 - MARK_R, y + m.2 - MARK_R, MARK_R * 2.0, MARK_R * 2.0), .Mark(m.0))) }
+        out.spots.push((ui.Rect.new(width - 38.0, y + 10.0, 28.0, 28.0), .Nearer))
+        out.spots.push((ui.Rect.new(width - 38.0, y + 42.0, 28.0, 28.0), .Further))
+        y += at.h + 6.0
+    } else if view.kind == "cards" { y = inset_cards(s, b, mut out, y, most, width, ruler) }
+    else if view.kind == "list" {
+        for r in 0..most {
+            out.cards.push(ui.Rect.new(8.0, y + step / 2.0 - 2.5, 5.0, 5.0))
+            let x: f32 = 22.0
+            for c in 0..n {
+                let one = b.sheet.rows[r].cells[c]
+                let words = one.show(s.index)
+                if words.is_empty() || x > width - 20.0 { continue }
+                if c > 0 && x > 22.0 { words = ", $words" }
+                x += inset_words(s, b, mut out, r, one, words, x, y, width - x, step, font, if c == 0 { .Text } else { .Muted }, ruler) 
+            }
+            y += step
+        }
+    } else {
+        let sum: f32 = 0.0
+        for c in 0..n { sum += b.width(c) }
+        let k = if sum > width { width / sum } else { 1.0 }
+        let lefts: Vec<f32> = [0.0]
+        for c in 0..n { lefts.push(lefts[c] + b.width(c) * k) }
+        let top = y
+        for c in 0..n {
+            let sign = ""
+            for by in view.sort { if by.0 == b.sheet.columns[c] { sign = if by.1 { "  ↓" } else { "  ↑" } } }
+            let (words, w) = cut_to("${b.base.label(b.sheet.columns[c])}$sign", small, lefts[c + 1] - lefts[c] - 14.0, ruler)
+            out.spots.push((ui.Rect.new(lefts[c], y, lefts[c + 1] - lefts[c], step), .Head(c)))
+            out.bits.push(InsetBit { words: move words, x: lefts[c] + 8.0, y, w, h: step, font: small, ink: .Muted })
+        }
+        y += step
+        out.lines.push(ui.Rect.new(0.0, top, lefts[n], 1.0))
+        out.lines.push(ui.Rect.new(0.0, y - 1.0, lefts[n], 1.0))
+        let group: u64 = 0
+        for r in 0..most {
+            if group < b.sheet.groups.len() && b.sheet.groups[group].first == r {
+                let g = b.sheet.groups[group]
+                let (words, w) = cut_to("${if g.name.is_empty() { "None" } else { g.name.clone() }}  ${g.count}", bold, width - 16.0, ruler)
+                out.bits.push(InsetBit { words: move words, x: 8.0, y, w, h: step, font: bold, ink: .Muted })
+                group += 1
+                y += step
+                out.lines.push(ui.Rect.new(0.0, y - 1.0, lefts[n], 1.0))
+            }
+            for c in 0..n {
+                let (x, room) = (lefts[c] + 8.0, std.num.max<f32>(lefts[c + 1] - lefts[c] - 14.0, 1.0))
+                if !b.writes(c).is_empty() && s.index.files[b.sheet.rows[r].file].note { out.spots.push((ui.Rect.new(lefts[c], y, lefts[c + 1] - lefts[c], step), .Cell { row: r, col: c })) }
+                match b.sheet.rows[r].cells[c] {
+                    .Bool(on) => out.ticks.push((x, y + step / 2.0 - 8.0, on))
+                    .List(all) => {
+                        let at = x
+                        for one in all {
+                            if at > x + room - 20.0 { break }
+                            at += inset_words(s, b, mut out, r, one, one.show(s.index), at + 6.0, y, x + room - at - 12.0, step, small, .Text, ruler, true) + 18.0
+                        }
+                    }
+                    one => { let _ = inset_words(s, b, mut out, r, one, one.show(s.index), x, y, room, step, font, .Text, ruler) }
+                }
+            }
+            y += step
+            out.lines.push(ui.Rect.new(0.0, y - 1.0, lefts[n], 1.0))
+        }
+        let totals = false
+        for t in b.sheet.totals { if !t.is_empty() { totals = true } }
+        if totals {
+            for c in 0..n {
+                let (words, w) = cut_to(b.sheet.totals[c], small, lefts[c + 1] - lefts[c] - 14.0, ruler)
+                out.bits.push(InsetBit { words: move words, x: lefts[c] + 8.0, y, w, h: step, font: small, ink: .Muted })
+            }
+            y += step
+        }
+        for c in 0..n + 1 { out.lines.push(ui.Rect.new(std.num.max<f32>(lefts[c] - 1.0, 0.0), top, 1.0, y - top)) }
+    }
+    if count > most {
+        let words = "${count - most} more"
+        out.bits.push(InsetBit { words: words.clone(), x: 8.0, y, w: ruler(words, small), h: step, font: small, ink: if from.is_empty() { .Faint } else { .Accent }, link: from.clone() })
+        y += step
+    }
+    out.height = y
+    out
+}
+
+/// Places one value of row `r` and answers how wide it is.
+priv fn inset_words(s: State, b: Board, mut out: Inset, r: u64, one: bloodmark.core.Val, words: str, x: f32, y: f32, room: f32, h: f32, font: ui.Font, ink: Tint, ruler: (str, ui.Font) -> f32, pill: bool = false) -> f32 {
+    if words.is_empty() { return 0.0 }
+    let (shown, w) = cut_to(words, font, std.num.max<f32>(room, 1.0), ruler)
+    let link = target_of(s, one, s.index.files[b.sheet.rows[r].file].path) ?? (if words.starts_with("https://") || words.starts_with("http://") { words.clone() } else { "" })
+    let tint: Tint = if words.starts_with("⚠ ") { .Bad } else if !link.is_empty() || words.starts_with("#") { .Accent } else { ink }
+    out.bits.push(InsetBit { words: move shown, x, y, w, h, font, ink: tint, pill, link: move link })
+    w
+}
+
+priv fn inset_cards(s: State, b: Board, mut out: Inset, top: f32, most: u64, width: f32, ruler: (str, ui.Font) -> f32) -> f32 {
+    let view: view bloodmark.core.BaseView = b.base.views[b.view]
+    let z = s.text_k()
+    let gap: f32 = 12.0
+    let want = std.num.clamp<f32>(if view.card > 0.0 { view.card } else { 200.0 }, 100.0, 800.0)
+    let across = std.num.max<u64>(((width + gap) / (want + gap)).to_u64(), 1)
+    let cw = (width - gap * (across - 1).to_f32()) / across.to_f32()
+    let cover = if view.image.is_empty() { 0.0 } else { std.f32.round(cw * 0.75) }
+    let (strong, small, font) = (ui.Font.sized(14.0 * z, FACE_STRONG), ui.Font.sized(11.0 * z, FACE_TEXT), ui.Font.sized(13.0 * z, FACE_TEXT))
+    let tall = cover + (24.0 + 28.0) * z + (b.sheet.columns.len() - 1).to_f32() * 36.0 * z
+    for r in 0..most {
+        let x = (r % across).to_f32() * (cw + gap)
+        let y = top + (r / across).to_f32() * (tall + gap)
+        out.cards.push(ui.Rect.new(x, y, cw, tall))
+        if s.card_picture(b, r) is .Some(path) { out.pics.push((path.clone(), ui.Rect.new(x + 1.0, y + 1.0, cw - 2.0, cover))) }
+        let line = y + cover + 8.0 * z
+        let own = s.index.files[b.sheet.rows[r].file].path.clone()
+        for c in 0..b.sheet.columns.len() {
+            let one = b.sheet.rows[r].cells[c]
+            if c == 0 {
+                let (words, w) = cut_to(one.show(s.index), strong, cw - 24.0, ruler)
+                out.bits.push(InsetBit { words: move words, x: x + 12.0, y: line, w, h: 24.0 * z, font: strong, ink: .Text, link: own.clone() })
+                line += 28.0 * z
+                continue
+            }
+            let (name, nw) = cut_to(b.base.label(b.sheet.columns[c]), small, cw - 24.0, ruler)
+            out.bits.push(InsetBit { words: move name, x: x + 12.0, y: line, w: nw, h: 15.0 * z, font: small, ink: .Faint })
+            let _ = inset_words(s, b, mut out, r, one, one.show(s.index), x + 12.0, line + 15.0 * z, cw - 24.0, 19.0 * z, font, .Muted, ruler)
+            line += 36.0 * z
+        }
+    }
+    top + ((most + across - 1) / across).to_f32() * (tall + gap)
+}
+
+/// Where a press at (`x`, `y`) inside the base leads.
+fn Inset.link_at(i: Inset, x: f32, y: f32) -> Option<str> {
+    for b in i.bits { if !b.link.is_empty() && x >= b.x - 4.0 && x < b.x + b.w + 4.0 && y >= b.y && y < b.y + b.h { return .Some(b.link.clone()) } }
+    .None
+}
+
+fn Inset.spot_at(i: Inset, x: f32, y: f32) -> Option<InsetSpot> {
+    for p in i.spots { if p.0.contains(x, y) { return .Some(p.1) } }
+    .None
+}
+
+fn State.inset_tag(s: State) -> str { if s.inset_cell is .Some(c) { "${c.key}\n${c.path}\n${c.col}" } else { "" } }
+
+pub fn inset_id(s: State) -> ui.Id { pane_id(s).child("note").child("inset").child("q") }
+
+/// Saves the cell being written, if it changed.
+fn finish_inset(mut s: State) {
+    let .Some(c) = std.mem.take(mut s.inset_cell) else { return }
+    let typed = s.inset_word.trim()
+    s.inset_word = ""
+    if typed != c.was { write_cell(mut s, c.path, c.prop, typed, c.list) }
+}
+
+fn on_inset(mut s: State, move what: InsetMsg) {
+    match move what {
+        .Edit { key, row, col } => {
+            let cell: Option<InsetCell> = .None
+            let flip: Option<bool> = .None
+            if s.insets.get_view(key) is .Some(b) {
+                if row >= b.sheet.rows.len() || b.writes(col).is_empty() { return }
+                cell = .Some(InsetCell { key: key.clone(), path: s.index.files[b.sheet.rows[row].file].path.clone(), col, prop: b.writes(col), list: is_list(s, b, row, col), was: raw_cell(s, b, row, col) })
+                if b.sheet.rows[row].cells[col] is .Bool(on) { flip = .Some(!on) }
+            }
+            let .Some(c) = cell else { return }
+            if flip is .Some(on) { write_prop(mut s, c.path, c.prop, [if on { "true" } else { "false" }], false); return }
+            s.inset_word = c.was.clone()
+            s.inset_cell = .Some(move c)
+        }
+        .Sort { key, col } => sort_inset(mut s, key, col)
+        .View { key, at } => {
+            s.inset_views.insert(key.clone(), at)
+            // Run again with the other view.
+            let _ = s.insets.remove(key)
+        }
+        .New(key) => {
+            let folder = if s.insets.get_view(key) is .Some(b) { b.base.home(b.view) } else { "" }
+            if folder.is_empty() { folder = bloodmark.core.folder_of(s.tabs[s.active].path) }
+            update(mut s, .NewNoteIn(move folder))
+        }
+        .Word(w) => s.inset_word = move w
+        .Done => {}
+        .Cancel => { s.inset_cell = .None; s.inset_word = "" }
+        .Hold(h) => s.map_hold = .Some(move h)
+        .Look { key, to } => { let .Some(b) = s.insets.get_view(key) else { return }; let name = map_key(b); s.globes.insert(move name, to) }
+    }
+}
+
+/// Changes a view's order in the base's own file, or in the code block it is written in.
+priv fn sort_inset(mut s: State, key: str, col: u64) {
+    let found: Option<(str, str, u64, Vec<str>)> = .None
+    if s.insets.get_view(key) is .Some(b) { if col < b.sheet.columns.len() { found = .Some((b.path.clone(), b.seen.clone(), b.view, next_sort(b, b.sheet.columns[col]))) } }
+    let .Some((base, src, view, body)) = found else { return }
+    let host = s.tabs[s.active].path.clone()
+    let .Some(next) = bloodmark.core.set_view(src, view, "sort", body) else { say(mut s, "bloodmark can't change this base because of how it's laid out"); return }
+    if base.is_empty() {
+        let text = s.tabs[s.active].buf.text.clone()
+        let note = bloodmark.core.parse_note(text)
+        for i in 0..note.lines.len() {
+            let .Some(b) = base_at(text, note, i) else { continue }
+            if b.0 != src || src.is_empty() { continue }
+            let from = note.lines[i + 1].start
+            next = next.trim_end()
+            put_text(mut s, host, .Some("${bloodmark.core.cut(text, 0, from)}$next${bloodmark.core.cut(text, from + src.len(), text.len())}"))
+            break
+        }
+    } else {
+        if s.text_at(base) != src { say(mut s, "This base has just changed. Try again."); return }
+        put_text(mut s, base, .Some(next.clone()))
+    }
+    // The view picked here stays picked under the base's new text.
+    let sub = key.split("\n")[1].clone()
+    if s.inset_views.lookup(key) is .Some(at) { s.inset_views.insert(inset_key(host, sub, next), at) }
+}
+
+/// The box a cell is written in, over the page.
+fn inset_field(s: State, mut v: ui.View<Msg>, look: Look, l: Laid, left: f32, top: f32, w: f32, h: f32) {
+    let .Some(c) = s.inset_cell else { return }
+    let .Some(b) = s.insets.get_view(c.key) else { return }
+    for r in l.rows {
+        if r.inset == 0 { continue }
+        let i: view Inset = l.insets[r.inset - 1]
+        if i.key != c.key { continue }
+        for p in i.spots {
+            let .Cell { row, col } = p.1 else { continue }
+            if col != c.col || s.index.files[b.sheet.rows[row].file].path != c.path { continue }
+            let y = top + r.y + p.0.y
+            if y < 0.0 || y > h { return }
+            let size = 14.0 * s.text_k()
+            v.stack("inset", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: left + p.0.x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(look.bg), border_w: 2.0, border: .Some(look.accent), radius: 2.0, color: .Some(look.text), pad: ui.Insets.xy(6.0, 2.0), font: ui.Font.sized(size, FACE_TEXT) })
+                v.field("q", "Empty", s.inset_word, ui.FieldSpec { style: st, w: .Fixed(std.num.max<f32>(p.0.w, 120.0)), h: .Fixed(p.0.h) }) { move q => .Inset(.Word(move q)) }
+                v.on_key(.Enter, ui.Mods {}, .Inset(.Done))
+                v.on_key(.Tab, ui.Mods {}, .Inset(.Done))
+                v.on_key(.Escape, ui.Mods {}, .Inset(.Cancel))
+            }
+            return
+        }
+    }
+}
+
+/// Paints a base with its corner at (`x`, `y`), leaving out rows past `tall`.
+fn paint_inset(mut v: ui.View<Msg>, look: Look, i: Inset, x: f32, y: f32, k: f32, tall: f32, bare: bool) {
+    for c in i.cards {
+        if y + (c.y + c.h) * k < 0.0 || y + c.y * k > tall { continue }
+        let at = ui.Rect.new(x + c.x * k, y + c.y * k, c.w * k, c.h * k)
+        if c.w < 6.0 { paint_box(mut v, at.x, at.y, at.w, at.h, look.faint, 2.5 * k) } else { let _ = v.paint_rect(ui.PaintRect { at, fill: look.side, radius: 2.0 * k, border_w: 1.0, border_color: look.line }) }
+    }
+    for l in i.lines {
+        if y + (l.y + l.h) * k < 0.0 || y + l.y * k > tall { continue }
+        paint_box(mut v, x + l.x * k, y + l.y * k, std.num.max<f32>(l.w * k, 1.0), std.num.max<f32>(l.h * k, 1.0), look.line, 0.0)
+    }
+    for b in i.bits {
+        // Paper has no buttons.
+        if bare && b.words == "+ New" { continue }
+        let top = y + b.y * k
+        if top + b.h * k < 0.0 || top > tall { continue }
+        let ink = match b.ink { .Text => look.text, .Muted => look.muted, .Faint => look.faint, .Accent => if b.pill { look.tag ?? look.accent } else { look.accent }, .Bad => look.bad }
+        if b.pill { stamp(mut v, x + (b.x - 6.0) * k, top + (b.h / 2.0 - 10.0) * k, (b.w + 12.0) * k, 20.0 * k, if b.ink == .Accent { look.tag_bg } else { look.hover }, k) }
+        paint_mid(mut v, b.words, x + b.x * k, top, b.w * k + 2.0, b.h * k, zoomed(mut v, b.font, k), ink)
+    }
+    for t in i.ticks {
+        let at = ui.Rect.new(x + t.0 * k, y + t.1 * k, 16.0 * k, 16.0 * k)
+        if at.y + at.h < 0.0 || at.y > tall { continue }
+        if t.2 {
+            stamp(mut v, at.x, at.y, at.w, at.h, look.fill, k)
+            paint_mid(mut v, "✓", at.x + 3.0 * k, at.y, 14.0 * k, at.h, ui.Font.sized(12.0 * k, FACE_STRONG), look.on_fill)
+        } else { let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: 2.0 * k, border_w: 1.5, border_color: look.faint }) }
+    }
+}
+
+/// Its map, and the buttons to see it from nearer or further.
+fn draw_inset_map(s: State, mut v: ui.View<Msg>, look: Look, i: Inset, x: f32, y: f32, k: f32, w: f32, h: f32) {
+    let (.Some(at), .Some(b)) = (i.map, s.insets.get_view(i.key)) else { return }
+    if y + at.y * k > h || y + (at.y + at.h) * k < 0.0 { return }
+    draw_map(s, b, mut v, look, x + at.x * k, y + at.y * k, at.w, at.h, k, std.u64.MAX)
+    if !s.press.is_empty() { return }
+    v.stack("knobs", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for top in [10.0f32, 42.0] { paint_box(mut v, x + (at.w - 38.0) * k, y + (at.y + top) * k, 28.0 * k, 28.0 * k, look.side, 6.0 * k) }
+    }
+    v.canvas("signs", ui.Size.new(w, h)) { mut g, _hover =>
+        strokes(mut g, "zoom-in", x + (at.w - 32.0) * k, y + (at.y + 16.0) * k, 16.0 * k, 2.0, look.muted)
+        strokes(mut g, "zoom-out", x + (at.w - 32.0) * k, y + (at.y + 48.0) * k, 16.0 * k, 2.0, look.muted)
+    }
+}
+
+/// The pictures on its cards, which are nodes of their own.
+fn draw_inset_pics(s: State, mut v: ui.View<Msg>, i: Inset, x: f32, y: f32, k: f32, w: f32, h: f32) {
+    for n in 0..i.pics.len() {
+        let (path, r) = i.pics[n]
+        let .Some(pic) = s.pictures.lookup(path) else { continue }
+        if pic.w <= 0.0 || y + (r.y + r.h) * k < 0.0 || y + r.y * k > h { continue }
+        // The picture fills its frame, and its edges fall outside.
+        let size = std.num.max<f32>(r.w / pic.w, r.h / pic.h) * k
+        let frame = v.style(ui.Style { clip_children: true })
+        v.col_ix(n, placed(x + r.x * k, y + r.y * k, r.w * k, r.h * k)) { mut v =>
+            v.col("frame", ui.Box { w: .Fixed(r.w * k), h: .Fixed(r.h * k), style: frame, align: .Center, justify: .Center }) { mut v => v.image("pic", ui.Size.new(pic.w * size, pic.h * size), pic.id) }
+        }
+    }
+}

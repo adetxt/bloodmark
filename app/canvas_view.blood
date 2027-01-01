@@ -1,0 +1,472 @@
+/// Draws the open canvas, and turns the pointer and keys into canvas messages.
+namespace bloodmark.app
+
+pub fn desk_id(s: State) -> ui.Id { pane_id(s).child("desk").child("field") }
+
+/// Below this zoom a card shows only its name, as its words would be too small to read.
+const FAR: f32 = 0.3
+
+/// Obsidian's six canvas colours, or a colour written out as `#rrggbb`.
+fn card_ink(look: Look, dark: bool, color: str) -> ui.Color {
+    let n: u64 = match color { "1" => 0, "2" => 1, "3" => 2, "4" => 3, "5" => 4, "6" => 5, _ => 6 }
+    if n < 6 {
+        let deep: [u32; 6] = [0xfb464c, 0xe9973f, 0xe0de71, 0x44cf6e, 0x53dfdd, 0xa882ff]
+        let pale: [u32; 6] = [0xe93147, 0xec7500, 0xe0ac00, 0x08b94e, 0x00bfbc, 0x7852ee]
+        return rgb(if dark { deep[n] } else { pale[n] })
+    }
+    if color.len() != 7 || !color.starts_with("#") { return look.edge }
+    let hex: u32 = 0
+    for i in 1..7 {
+        let c = color.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return look.edge }
+        hex = hex * 16 + d.to_u32()
+    }
+    rgb(hex)
+}
+
+/// Every picture on screen.
+pub fn State.wanted_pictures(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in s.visible() {
+        if is_picture(s.tabs[n].path) { out.push(s.tabs[n].path.clone()) }
+        if s.base_tab(n) {
+            if s.sheet_of(n) is .Some(b) { for p in s.sheet_pictures(b) { out.push(p.clone()) } }
+        } else if s.canvas_tab(n) {
+            if s.desk_of(n) is .Some(d) { for b in d.bodies { if b.picture && is_picture(b.path) { out.push(b.path.clone()) } } }
+        }
+    }
+    s.insets.for_each { _key, b => for p in s.sheet_pictures(b) { out.push(p.clone()) } }
+    for o in s.on_screen() { if o.0.contains("![") { for p in pictures(s.index, bloodmark.core.parse_note(o.0), o.1) { out.push(p.clone()) } } }
+    out
+}
+
+fn draw_desk(s: State, tab: u64, d: Desk, mut v: ui.View<Msg>, look: Look, w: f32, h: f32) {
+    let front = tab == s.active
+    let cam = d.view_in(w, h)
+    let k = cam.k
+    let (ox, oy) = (w / 2.0 - cam.x * k, h / 2.0 - cam.y * k)
+    let full = ui.Box { w: .Fixed(w), h: .Fixed(h) }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(look.bg) })
+    // The card being written, laid out once for painting and for the pointer.
+    let edit = if d.edit.is_empty() { Option<u64>.None } else { d.board.find(d.edit) }
+    let note = bloodmark.core.parse_note(if edit is .Some(_) { d.buf.text } else { "" })
+    let live = live_lines(d.buf, note)
+    let edit_w = if edit is .Some(i) { std.num.max<f32>(d.board.cards[i].w - CARD_PAD * 2.0, 20.0) } else { 100.0 }
+    let el = lay(if edit is .Some(_) { d.buf.text } else { "" }, note, .Live, live, edit_w, s, d.path, std.f32.MAX, { word, font => s.width_of(word, font) ?? v.measure_text(word, font) })
+    let (caret_row, caret_x) = caret_at(mut v, el, d.buf.text, d.buf.caret)
+    // The names and properties on the cards in view, laid out once for painting and for the pointer.
+    let heads: Vec<Head> = []
+    for i in 0..d.board.cards.len() {
+        let n = d.board.cards[i]
+        let (left, top) = (ox + n.x * k, oy + n.y * k)
+        let seen = k >= FAR && left < w && top < h && left + n.w * k > 0.0 && top + n.h * k > 0.0
+        heads.push(if seen { lay_head(mut v, s, look, n.id, d.bodies[i].title, d.bodies[i].rows, n.w, .None) } else { no_head() })
+    }
+    v.stack("desk", full) { mut v =>
+        v.stack("field", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+            dots(mut v, look, ox, oy, k, w, h)
+            v.stack("groups", full) { mut v =>
+                for n in d.board.cards {
+                    if n.kind != .Group { continue }
+                    let ink = card_ink(look, s.dark, n.color)
+                    let at = ui.Rect.new(ox + n.x * k, oy + n.y * k, n.w * k, n.h * k)
+                    let on = d.picked.contains(n.id)
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.over_srgb(look.bg, ink, 0.08), radius: 2.0 * std.num.min<f32>(k, 1.0), border_w: if on { 2.0 } else { 1.0 }, border_color: if on { look.accent } else { ui.Color.with_alpha(ink, 0.6) } })
+                }
+            }
+            arrows(s, d, mut v, look, ox, oy, k, w, h)
+            for i in 0..d.board.cards.len() {
+                let n = d.board.cards[i]
+                if n.kind == .Group { continue }
+                let at = ui.Rect.new(ox + n.x * k, oy + n.y * k, n.w * k, n.h * k)
+                if at.x > w || at.y > h || at.x + at.w < 0.0 || at.y + at.h < 0.0 { continue }
+                let on = d.picked.contains(n.id)
+                let tint = n.color.is_empty()
+                let ink = if tint { look.edge } else { ui.Color.over_srgb(look.bg, card_ink(look, s.dark, n.color), 0.7) }
+                let radius = 2.0 * std.num.min<f32>(k, 1.0)
+                v.stack_at("card", i, full) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at, fill: if tint { look.bg } else { ui.Color.over_srgb(look.bg, ink, 0.07) }, radius, border_w: if on { 2.0 } else { std.num.max<f32>((if tint { look.edge_w } else { 2.0 }) * k, 1.0) }, border_color: if on { look.accent } else { ink } })
+                    // Inside the border, and clipped to it.
+                    let inner = v.style(ui.Style { clip_children: true })
+                    let (cw, ch) = (std.num.max<f32>(at.w - 2.0, 1.0), std.num.max<f32>(at.h - 2.0, 1.0))
+                    v.col("place", placed(at.x + 1.0, at.y + 1.0, cw, ch)) { mut v =>
+                        v.stack("in", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: inner }) { mut v =>
+                            if edit == .Some(i) {
+                                let page = Page { path: d.path.clone(), mode: .Live, live, sel: d.buf.range(), x: CARD_PAD * k, y: (over_text(d, i, heads[i]) - roll_of(d, n.id) - 12.0) * k, k, width: edit_w, w: cw, h: ch }
+                                paint_note(mut v, s, look, el, d.buf.text, note, page, [])
+                                if caret_row < el.rows.len() { paint_caret(mut v, s, look, el.rows[caret_row], caret_x, page) }
+                                if n.kind == .File { v.stack("head", ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v => paint_head(mut v, look, heads[i], s.minimal(), 0.0, roll_of(d, n.id), cw, ch, k) } }
+                            } else { card_words(s, d, i, heads[i], mut v, look, cw, ch, k) }
+                        }
+                    }
+                }
+            }
+            v.stack("over", full) { mut v => over(s, d, mut v, look, ox, oy, k, w) }
+        }
+        v.describe_label("Canvas")
+        v.on_input { move e => desk_input(s, d, e, cam, w, h, el, note, edit, caret_row, caret_x, heads) }
+        if !d.trouble.is_empty() || d.board.cards.is_empty() {
+            let words = if d.trouble.is_empty() { "Double-click to add a card, or right-click for more." } else { d.trouble.clone() }
+            v.col("none", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v => label(mut v, "t", words, 14.0, FACE_TEXT, if d.trouble.is_empty() { look.faint } else { look.bad }) }
+        }
+        if front && s.prop is .Some(p) {
+            if d.board.find(p.card) is .Some(i) {
+                if heads[i].field is .Some(f) {
+                    let n = d.board.cards[i]
+                    // A row scrolled or hanging out of the card is written at the card's edge.
+                    let y = std.num.clamp<f32>(f.y - roll_of(d, p.card), 0.0, std.num.max<f32>(n.h - f.h, 0.0))
+                    let (left, top) = (std.num.max<f32>(ox + (n.x + f.x) * k, 0.0), std.num.max<f32>(oy + (n.y + y) * k, 0.0))
+                    prop_field(s, mut v, look, f, left, top, k, w, h)
+                    let ideas = s.prop_ideas()
+                    if !ideas.is_empty() { suggest_box(s, mut v, look, ideas, left, top + f.h * k + 4.0) }
+                }
+            }
+        }
+        controls(s, tab, mut v, look, cam, w)
+        let bar = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, shadow_blur: 6.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+        v.col("tools", ui.Box { pad: ui.Insets { left: w / 2.0 - 72.0, top: h - 64.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("bar", ui.Box { w: .Fixed(144.0), h: .Fixed(48.0), style: bar }) { mut v =>
+                desk_button(mut v, look, "card", "sticky-note", "Add card", 48.0, 32.0, look.muted, .Desk { cam, what: .Tool(0) })
+                desk_button(mut v, look, "file", "file-text", "Add note from vault", 48.0, 32.0, look.muted, .Desk { cam, what: .Tool(1) })
+                desk_button(mut v, look, "media", "file-image", "Add media from vault", 48.0, 32.0, look.muted, .Desk { cam, what: .Tool(2) })
+            }
+        }
+    }
+}
+
+const KNOB: f32 = 33.0
+
+/// Obsidian's four boxes of buttons in the top right corner.
+priv fn controls(s: State, tab: u64, mut v: ui.View<Msg>, look: Look, cam: Cam, w: f32) {
+    let t = s.tabs[tab]
+    let (can_undo, can_redo) = (t.buf.can_undo(), t.buf.can_redo())
+    let shell = v.style(ui.Style { bg: .Some(look.bg), radius: 2.0, border_w: 1.0, border: .Some(look.line), clip_children: true })
+    v.col("knobs", ui.Box { gap: 8.0, pad: ui.Insets { left: w - KNOB - 9.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("gear", ui.Box { w: .Fixed(KNOB + 1.0), h: .Fixed(KNOB + 1.0), style: shell }) { mut v => menu_button(mut v, look, "b", "settings", "Canvas settings", KNOB, 16.0, look.muted, .DeskSettings) }
+        v.col("zoom", ui.Box { w: .Fixed(KNOB + 1.0), h: .Fixed(KNOB * 4.0 + 1.0), style: shell }) { mut v =>
+            desk_button(mut v, look, "in", "plus", "Zoom in", KNOB, 16.0, look.muted, .Desk { cam, what: .Zoom { x: cam.x, y: cam.y, by: 1.25 } })
+            desk_button(mut v, look, "full", "rotate-cw", "Reset zoom", KNOB, 16.0, look.muted, .Desk { cam, what: .Actual })
+            desk_button(mut v, look, "fit", "maximize", "Zoom to fit", KNOB, 16.0, look.muted, .Desk { cam, what: .Fit })
+            desk_button(mut v, look, "out", "minus", "Zoom out", KNOB, 16.0, look.muted, .Desk { cam, what: .Zoom { x: cam.x, y: cam.y, by: 0.8 } })
+        }
+        v.col("back", ui.Box { w: .Fixed(KNOB + 1.0), h: .Fixed(KNOB * 2.0 + 1.0), style: shell }) { mut v =>
+            desk_button(mut v, look, "undo", "undo-2", "Undo", KNOB, 16.0, if can_undo { look.muted } else { look.faint }, .Desk { cam, what: .Undo })
+            desk_button(mut v, look, "redo", "redo-2", "Redo", KNOB, 16.0, if can_redo { look.muted } else { look.faint }, .Desk { cam, what: .Redo })
+        }
+        v.col("help", ui.Box { w: .Fixed(KNOB + 1.0), h: .Fixed(KNOB + 1.0), style: shell }) { mut v => menu_button(mut v, look, "b", "circle-question-mark", "Canvas help", KNOB, 16.0, look.muted, .DeskHelp) }
+    }
+}
+
+/// A square button with a line under it, which the last one in a box hides behind its border.
+priv fn desk_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, name: str, side: f32, pt: f32, ink: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style { hover_bg: .Some(look.hover) })
+    v.row(key, ui.Box { w: .Fixed(side), h: .Fixed(side), align: .Center, justify: .Center, style: st }) { mut v =>
+        if side == KNOB { paint_box(mut v, 0.0, side - 1.0, side, 1.0, look.line, 0.0) }
+        v.on_click(move msg)
+        glyph(mut v, "i", symbol, pt, ink)
+    }
+    v.describe_click_label(name)
+}
+
+/// How far below the top of a card being written its text starts.
+priv fn over_text(d: Desk, i: u64, head: Head) -> f32 { if d.board.cards[i].kind == .File { head.height } else { 0.0 } }
+
+priv fn roll_of(d: Desk, id: str) -> f32 { d.rolls.lookup(id) ?? 0.0 }
+
+/// How much labels, arrows and lines are held back from shrinking with the cards.
+priv fn steady(k: f32) -> f32 { std.f32.sqrt(k) }
+
+/// The dotted paper: a dot every 20 units, thinned out as the view moves away. Each row is one
+/// dashed line, as thousands of separate dots would be slow.
+priv fn dots(mut v: ui.View<Msg>, look: Look, ox: f32, oy: f32, k: f32, w: f32, h: f32) {
+    let gap = 20.0 * k
+    while gap < 10.0 { gap *= 2.0 }
+    let size: f32 = 1.3
+    let x = ox - std.f32.ceil(ox / gap) * gap
+    let rows = (h / gap).to_u64() + 2
+    v.stack("dots", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        for part in 0..(rows + 199) / 200 {
+            v.stack_ix(part, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                v.canvas_static("c", ui.Size.new(w, h)) { mut g =>
+                    for i in part * 200..std.num.min((part + 1) * 200, rows) {
+                        let y = oy - std.f32.ceil(oy / gap) * gap + i.to_f32() * gap
+                        g.line(pt(x, y), pt(x + (std.f32.ceil(w / gap) + 2.0) * gap, y), ui.canvas.StrokeStyle { width: size, ink: look.dot, dash_period: gap, dash_duty: size / gap, caps: ui.CAP_DASH })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How far the words in a card can scroll.
+priv fn card_room(s: State, d: Desk, i: u64, head: f32) -> f32 {
+    let n = d.board.cards[i]
+    let b: view Body = d.bodies[i]
+    if d.edit == n.id {
+        let note = bloodmark.core.parse_note(d.buf.text)
+        let l = lay(d.buf.text, note, .Live, live_lines(d.buf, note), std.num.max<f32>(n.w - CARD_PAD * 2.0, 20.0), s, d.path, std.f32.MAX, { word, font => s.width_of(word, font) ?? word.len().to_f32() * font.size_pt * 0.5 })
+        return std.num.max<f32>(l.height + over_text(d, i, no_head()) + d.brow - 200.0 - n.h, 0.0)
+    }
+    if b.text.is_empty() && b.title.is_empty() { return 0.0 }
+    let l = lay(b.text, b.note, .Reading, (0, 0), std.num.max<f32>(n.w - CARD_PAD * 2.0, 20.0), s, b.path, std.f32.MAX, { word, font => s.width_of(word, font) ?? word.len().to_f32() * font.size_pt * 0.5 })
+    // The layout leaves 200 blank below a note, for the editor.
+    std.num.max<f32>(l.height + head - 200.0 - n.h, 0.0)
+}
+
+/// Paints what a card holds.
+priv fn card_words(s: State, d: Desk, i: u64, head: Head, mut v: ui.View<Msg>, look: Look, cw: f32, ch: f32, k: f32) {
+    let n = d.board.cards[i]
+    let b: view Body = d.bodies[i]
+    if b.picture {
+        if s.pictures.lookup(if is_picture(b.path) { b.path.clone() } else { page_key(b.path, b.page) }) is .Some(pic) {
+            if pic.w > 0.0 {
+                let size = std.num.min<f32>(cw / pic.w, ch / pic.h)
+                let (pw, ph) = (pic.w * size, pic.h * size)
+                v.stack("pic", ui.Box { w: .Fixed(cw), h: .Fixed(ch), pad: ui.Insets { left: (cw - pw) / 2.0, top: (ch - ph) / 2.0, right: 0.0, bottom: 0.0 } }) { mut v => v.image("img", ui.Size.new(pw, ph), pic.id) }
+                return
+            }
+        }
+    }
+    if b.sounds() && k >= FAR {
+        let at = card_tune(n)
+        v.stack("sound", ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v => paint_tune(mut v, s, look, b.path, ui.Rect.new(at.x * k, at.y * k, at.w * k, at.h * k), k) }
+        return
+    }
+    if n.kind == .Link && s.prefs.web {
+        // The page is as wide as the card, and the card shows its top.
+        if s.pictures.lookup(page_key(n.body, 0)) is .Some(pic) {
+            if pic.w > 0.0 {
+                paint_box(mut v, 0.0, 0.0, cw, ch, ui.Color.from_rgb(0xffffff, 1.0), 0.0)
+                v.stack("site", ui.Box { w: .Fixed(cw), h: .Fixed(cw * pic.h / pic.w) }) { mut v => v.image("img", ui.Size.new(cw, cw * pic.h / pic.w), pic.id); v.describe_image(n.body) }
+                return
+            }
+        }
+    }
+    let name = match n.kind { .File => bare_name(n.body), .Link => n.body.clone(), .Text => "", _ => "This kind of card can't be shown" }
+    let words = if b.missing { "$name could not be found" } else { move name }
+    if (b.text.trim().is_empty() && b.title.is_empty()) || (k < FAR && n.kind == .File) {
+        middle(mut v, words, cw, ch, std.num.clamp<f32>(16.0 * k, 10.0, 16.0), if b.missing { look.faint } else { look.muted })
+        return
+    }
+    if k < FAR / 2.0 { return }
+    let width = std.num.max<f32>(n.w - CARD_PAD * 2.0, 20.0)
+    let roll = roll_of(d, n.id)
+    let l = lay(b.text, b.note, .Reading, (0, 0), width, s, b.path, roll + n.h + 60.0, { word, font => s.width_of(word, font) ?? v.measure_text(word, font) })
+    // A text card made only of properties has nothing to read.
+    if l.rows.is_empty() && b.title.is_empty() { middle(mut v, words, cw, ch, std.num.clamp<f32>(16.0 * k, 10.0, 16.0), look.muted); return }
+    let page = Page { path: b.path.clone(), mode: .Reading, live: (0, 0), sel: (0, 0), x: CARD_PAD * k, y: (head.height - roll - 12.0) * k, k, width, w: cw, h: ch }
+    v.stack("words", ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v => paint_note(mut v, s, look, l, b.text, b.note, page, []) }
+    if !b.title.is_empty() { v.stack("head", ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v => paint_head(mut v, look, head, s.minimal(), 0.0, roll, cw, ch, k) } }
+}
+
+/// One line of text in the middle of a card, cut to fit.
+priv fn middle(mut v: ui.View<Msg>, words: str, cw: f32, ch: f32, pt: f32, color: ui.Color) {
+    let font = ui.Font.sized(pt, FACE_TEXT)
+    let shown = fit(mut v, words, pt, FACE_TEXT, cw - 12.0)
+    let tw = v.measure_text(shown, font)
+    paint_words(mut v, shown, (cw - tw) / 2.0, ch / 2.0 - pt * 0.75, tw, pt * 1.5, font, color)
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+priv fn arrows(s: State, d: Desk, mut v: ui.View<Msg>, look: Look, ox: f32, oy: f32, k: f32, w: f32, h: f32) {
+    let full = ui.Box { w: .Fixed(w), h: .Fixed(h) }
+    // One canvas holds 128 triangles, and an arrow may need two.
+    let pages = (d.board.arrows.len() + 59) / 60
+    v.stack("arrows", full) { mut v =>
+        for p in 0..pages {
+            v.stack_ix(p, full) { mut v =>
+                v.canvas_static("lines", ui.Size.new(w, h)) { mut g =>
+                    for i in p * 60..std.num.min((p + 1) * 60, d.board.arrows.len()) {
+                        let .Some(q) = d.curve(i) else { continue }
+                        let a = d.board.arrows[i]
+                        let on = d.picked.contains(a.id)
+                        let plain = !on && a.color.is_empty()
+                        let ink = if on { look.accent } else if plain { look.edge } else { card_ink(look, s.dark, a.color) }
+                        arrow_line(mut g, q, ink, if plain { look.tip } else { ink }, a.tail, a.head, if on { 3.0 } else { 2.0 }, ox, oy, k)
+                    }
+                }
+            }
+        }
+        if d.hold is .Wire { card, side, x, y } {
+            v.canvas_static("wire", ui.Size.new(w, h)) { mut g =>
+                let from = anchor(d.board.cards[card], side)
+                let (ux, uy) = outward(side)
+                arrow_line(mut g, bend(from, (ux, uy), (x, y), (0.0 - ux, 0.0 - uy)), look.accent, look.accent, false, true, 2.0, ox, oy, k)
+            }
+        }
+    }
+}
+
+priv fn arrow_line(mut g: ui.canvas.Ctx, q: Curve, ink: ui.Color, point: ui.Color, tail: bool, head: bool, width: f32, ox: f32, oy: f32, k: f32) {
+    let size = 10.4 * steady(k)
+    let (a, b, c, e) = (scaled(q.a, ox, oy, k), scaled(q.b, ox, oy, k), scaled(q.c, ox, oy, k), scaled(q.d, ox, oy, k))
+    let (sa, se) = (if tail { back_from(a, b, size) } else { a }, if head { back_from(e, c, size) } else { e })
+    g.cubic_bezier(pt(sa.0, sa.1), pt(b.0, b.1), pt(c.0, c.1), pt(se.0, se.1), ui.canvas.StrokeStyle { width: std.num.max<f32>(width * steady(k), 1.0), ink })
+    if head { tip(mut g, e, c, size, point) }
+    if tail { tip(mut g, a, b, size, point) }
+}
+
+priv fn scaled(p: (f32, f32), ox: f32, oy: f32, k: f32) -> (f32, f32) { (ox + p.0 * k, oy + p.1 * k) }
+
+/// The unit step from `end` towards the point that bends the curve there.
+priv fn step_back(end: (f32, f32), bent: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (bent.0 - end.0, bent.1 - end.1)
+    let far = std.num.max<f32>(std.f32.sqrt(dx * dx + dy * dy), 0.001)
+    (dx / far, dy / far)
+}
+
+priv fn back_from(end: (f32, f32), bent: (f32, f32), size: f32) -> (f32, f32) {
+    let u = step_back(end, bent)
+    (end.0 + u.0 * size * 0.8, end.1 + u.1 * size * 0.8)
+}
+
+priv fn tip(mut g: ui.canvas.Ctx, end: (f32, f32), bent: (f32, f32), size: f32, ink: ui.Color) {
+    let u = step_back(end, bent)
+    let (bx, by) = (end.0 + u.0 * size, end.1 + u.1 * size)
+    let half = size * 0.625
+    g.tri_solid(pt(end.0, end.1), pt(bx - u.1 * half, by + u.0 * half), pt(bx + u.1 * half, by - u.0 * half), ink, 0)
+}
+
+/// What lies over the cards: names, arrow labels, handles and the selection box.
+priv fn over(s: State, d: Desk, mut v: ui.View<Msg>, look: Look, ox: f32, oy: f32, k: f32, w: f32) {
+    for n in d.board.cards {
+        let (x, y, cw) = (ox + n.x * k, oy + n.y * k, n.w * k)
+        let named = n.kind == .Group || (n.kind == .File && k >= FAR)
+        if !named || n.body.is_empty() || x > w { continue }
+        let pt = (if n.kind == .Group { 20.0 } else { 14.0 }) * steady(k)
+        let shown = fit(mut v, if n.kind == .Group { n.body.clone() } else { "${bare_name(n.body)}${n.sub.replace("#", " › ")}" }, pt, FACE_TEXT, std.num.max<f32>(cw, 40.0))
+        let color = if n.kind == .Group && !n.color.is_empty() { card_ink(look, s.dark, n.color) } else if d.picked.contains(n.id) { look.muted } else { look.faint }
+        paint_mid(mut v, shown, x, y - pt * 1.3 - 4.0 * steady(k), cw + 40.0, pt * 1.3, ui.Font.sized(pt, FACE_TEXT), color)
+    }
+    for i in 0..d.board.arrows.len() {
+        // A label of only blank lines still breaks the arrow, as it does in Obsidian.
+        let words = d.board.arrows[i].label.trim()
+        if d.board.arrows[i].label.is_empty() || k < FAR { continue }
+        let .Some(q) = d.curve(i) else { continue }
+        let m = q.at(0.5)
+        let font = ui.Font.sized(20.0 * steady(k), FACE_TEXT)
+        let lines = words.split("\n")
+        let tall = font.size_pt * 1.3
+        let y = oy + m.1 * k - tall * lines.len().to_f32() / 2.0
+        for line in lines {
+            let tw = v.measure_text(line, font)
+            let x = ox + m.0 * k - tw / 2.0
+            paint_box(mut v, x - 5.0, y, tw + 10.0, tall, look.bg, 4.0)
+            paint_mid(mut v, line, x, y, tw, tall, font, look.text)
+            y += tall
+        }
+    }
+    for n in d.board.cards {
+        if !d.picked.contains(n.id) && d.hover != n.id || d.edit == n.id { continue }
+        for side in SIDES {
+            let a = anchor(n, side)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ox + a.0 * k - 5.0, oy + a.1 * k - 5.0, 10.0, 10.0), fill: look.accent, radius: 5.0, border_w: 2.0, border_color: look.bg })
+        }
+    }
+    if d.hold is .Box { x, y, to_x, to_y } {
+        let (x0, y0) = (std.num.min<f32>(x, to_x), std.num.min<f32>(y, to_y))
+        let at = ui.Rect.new(ox + x0 * k, oy + y0 * k, (to_x - x).abs() * k, (to_y - y).abs() * k)
+        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.with_alpha(look.accent, 0.1), radius: 2.0, border_w: 1.0, border_color: look.accent })
+    }
+}
+
+priv fn desk_input(s: State, d: Desk, e: ui.InputEvent, cam: Cam, w: f32, h: f32, el: Laid, note: bloodmark.core.Note, edit: Option<u64>, caret_row: u64, caret_x: f32, heads: Vec<Head>) -> ui.Reply<Msg> {
+    let x = (e.x - w / 2.0) / cam.k + cam.x
+    let y = (e.y - h / 2.0) / cam.k + cam.y
+    // Where a canvas point falls in the card being written.
+    let (tx, ty): (f32, f32) = if edit is .Some(i) { (x - d.board.cards[i].x - CARD_PAD, y - d.board.cards[i].y + 12.0 + roll_of(d, d.edit) - over_text(d, i, heads[i])) } else { (0.0, 0.0) }
+    let inside = if edit is .Some(i) { x >= d.board.cards[i].x && y >= d.board.cards[i].y && x <= d.board.cards[i].x + d.board.cards[i].w && y <= d.board.cards[i].y + d.board.cards[i].h } else { false }
+    // The name and properties above a note's text answer for themselves.
+    let over_name = if edit is .Some(i) { d.board.cards[i].kind == .File } else { false }
+    match e.kind {
+        .Down { button, clicks } => {
+            if button == .Right {
+                if d.grip(x, y, cam.k) is .Card(i) {
+                    let n = d.board.cards[i]
+                    if !s.locked && heads[i].hit(x - n.x, y - n.y + roll_of(d, n.id), false) is .Some(to) {
+                        if to.0 < d.bodies[i].rows.len() { return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .PropOn { card: n.id.clone(), key: d.bodies[i].rows[to.0].key.clone() } }) }
+                    }
+                }
+                let id = match d.grip(x, y, cam.k) { .Card(i) | .Size { card: i, .. } | .Dot { card: i, .. } => d.board.cards[i].id.clone(), .Arrow(i) => d.board.arrows[i].id.clone(), .Nothing => "" }
+                return .Send(.Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, of: .Desk { x, y, id: move id } })
+            }
+            if inside && button == .Left && !(ty < 0.0 && over_name) { return .Send(.Desk { cam, what: .Point { at: el.hit(d.buf.text, tx, ty), extend: e.mods.shift, clicks } }) }
+            if button == .Left && !s.locked && !d.space && !e.mods.shift {
+                if d.grip(x, y, cam.k) is .Card(i) {
+                    let n = d.board.cards[i]
+                    if clicks == 2 || d.inside == n.id || d.edit == n.id {
+                        if heads[i].hit(x - n.x, y - n.y + roll_of(d, n.id), clicks == 2) is .Some(to) { return .Send(.Desk { cam, what: .Prop { card: n.id.clone(), row: to.0, part: to.1 } }) }
+                    }
+                }
+            }
+            if button == .Left && clicks == 1 && !d.space && !e.mods.shift && cam.k >= FAR {
+                if d.grip(x, y, cam.k) is .Card(i) {
+                    let n = d.board.cards[i]
+                    if d.bodies[i].sounds() { if s.tune_press(d.bodies[i].path, card_tune(n), x - n.x, y - n.y) is .Some(m) { return .Send(.Media(m)) } }
+                }
+            }
+            let brow = match d.grip(x, y, cam.k) { .Card(i) => heads[i].height, _ => 0.0 }
+            .Send(.Desk { cam, what: .Down { x, y, pan: button == .Middle, shift: e.mods.shift, clicks, brow } })
+        }
+        .Move => {
+            if s.dragging && edit is .Some(_) { return .Send(.Desk { cam, what: .Point { at: el.hit(d.buf.text, tx, ty), extend: true, clicks: 1 } }) }
+            if d.hold is .None {
+                let over = match d.grip(x, y, cam.k) { .Card(i) | .Size { card: i, .. } | .Dot { card: i, .. } => d.board.cards[i].id.clone(), _ => "" }
+                if over == d.hover { return .Take }
+            }
+            .Send(.Desk { cam, what: .Move { x, y } })
+        }
+        .Up { .. } | .Cancel => .Send(.Desk { cam, what: .Up { x, y } })
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd || e.mods.ctrl { return .Send(.Desk { cam, what: .Zoom { x, y, by: zoom_by(dy) } }) }
+            // A picked card scrolls its own words while there are more to see.
+            if d.grip(x, y, cam.k) is .Card(i) {
+                let id = d.board.cards[i].id.clone()
+                let was = roll_of(d, id)
+                let to = if d.picked.contains(id) && dy.abs() > dx.abs() { std.num.clamp<f32>(was + dy / cam.k, 0.0, card_room(s, d, i, heads[i].height)) } else { was }
+                if to != was { return .Send(.Desk { cam, what: .Roll { id: move id, to } }) }
+            }
+            .Send(.Desk { cam, what: .Pan { dx, dy } })
+        }
+        .Text { text } => if edit is .Some(_) { .Send(.Desk { cam, what: .Act(.Insert(text.clone())) }) } else if text == "!" { .Send(.Desk { cam, what: .Fit }) } else { .Pass }
+        .Composing { text, .. } => if edit is .Some(_) { .Send(.Desk { cam, what: .Act(.Compose(text.clone())) }) } else { .Pass }
+        .KeyUp { key } => if key == .Space { .Send(.Desk { cam, what: .Space(false) }) } else { .Pass }
+        .Key { key, .. } => {
+            if edit is .Some(_) {
+                if key == .Escape { return .Send(.Desk { cam, what: .Leave }) }
+                if (key == .Up || key == .Down) && !e.mods.cmd {
+                    let up = key == .Up
+                    let to = if up && caret_row == 0 { 0 } else if !up && caret_row + 1 >= el.rows.len() { d.buf.text.len() } else {
+                        let r = el.rows[if up { caret_row - 1 } else { caret_row + 1 }]
+                        el.hit(d.buf.text, caret_x, r.y + r.h / 2.0)
+                    }
+                    return .Send(.Desk { cam, what: .Act(.Jump { at: to, extend: e.mods.shift }) })
+                }
+                return if key_act(key, e.mods) is .Some(act) { .Send(.Desk { cam, what: .Act(act.clone()) }) } else { .Pass }
+            }
+            let by: f32 = if e.mods.shift { 100.0 } else { 10.0 }
+            let what: DeskMsg = match key {
+                .Backspace | .Delete => .Erase
+                .Escape => .Leave
+                .Enter => .Write { brow: if d.picked.len() == 1 && d.board.find(d.picked.items_view()[0]) is .Some(i) { heads[i].height } else { 0.0 } }
+                .Space => .Space(true)
+                .Left if !e.mods.cmd => .Nudge { dx: 0.0 - by, dy: 0.0 }
+                .Right if !e.mods.cmd => .Nudge { dx: by, dy: 0.0 }
+                .Up if !e.mods.cmd => .Nudge { dx: 0.0, dy: 0.0 - by }
+                .Down if !e.mods.cmd => .Nudge { dx: 0.0, dy: by }
+                .Char { ch } if e.mods.cmd => match ch {
+                    'a' => .All
+                    'z' => if e.mods.shift { .Redo } else { .Undo }
+                    'v' => return .Send(.Edit { act: .Paste, scroll: 0.0 })
+                    '=' => .Zoom { x: cam.x, y: cam.y, by: 1.25 }
+                    '-' => .Zoom { x: cam.x, y: cam.y, by: 0.8 }
+                    _ => return .Pass
+                }
+                _ => return .Pass
+            }
+            .Send(.Desk { cam, what: move what })
+        }
+        _ => .Pass
+    }
+}

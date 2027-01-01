@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- The tile macOS expects: 824 across in the middle of 1024. -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#0a0a0a"/>
+  <rect x="110.0" y="110.0" width="804" height="804" rx="176.0" fill="none" stroke="#2a2a2a" stroke-width="20"/>
+  <!-- The logo, as `logo` in app/icons.blood draws it. -->
+  <path transform="translate(314.0 219.2) scale(6)" fill="#e62a45" d="M0 0H66V89A11 11 0 0 1 44 89V70L33 58L0 82Z"/>
+</svg>

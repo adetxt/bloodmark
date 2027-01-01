@@ -1,0 +1,33 @@
+namespace bloodmark.app
+
+test "a pinch comes out as it went in" {
+    for k in [0.8f32, 0.97, 1.0, 1.02, 1.5] {
+        // The window turns the sign of a scroll around and counts in sixteenths.
+        let back = zoom_by(0.0 - pinch_scroll(k).to_f32() / 16.0)
+        assert (back - k).abs() < 0.002
+    }
+    assert pinch_scroll(1.0) == 0 && pinch_scroll(1.1) > 0 && pinch_scroll(0.9) < 0
+    // A wild number does no harm.
+    assert pinch_scroll(-3.0) < 0 && zoom_by(99999.0) > 0.5
+}
+
+test "a pinch on a note sizes its text a point at a time" {
+    let s = State.new("/v")
+    for _ in 0..3 { update(mut s, .Pinch(1.01)) }
+    assert s.prefs.text == 16
+    for _ in 0..6 { update(mut s, .Pinch(1.01)) }
+    assert s.prefs.text == 17
+    for _ in 0..100 { update(mut s, .Pinch(1.1)) }
+    assert s.prefs.text == 30
+    for _ in 0..200 { update(mut s, .Pinch(0.9)) }
+    assert s.prefs.text == 10
+}
+
+test "the setting for pinches on a note stands over Obsidian's" {
+    let s = State.new("/v")
+    assert !s.config.pinch
+    update(mut s, .Settings(.Set { name: "pinch", to: "on" }))
+    assert s.config.pinch
+    update(mut s, .Settings(.Set { name: "pinch", to: "off" }))
+    assert !s.config.pinch
+}

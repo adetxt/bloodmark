@@ -1,0 +1,395 @@
+/// Drives the real interface: every step goes through hit testing, focus and `on`.
+namespace bloodmark.app
+
+struct Rig {
+    s: State
+    w: ui.Scene<Msg>
+    sh: ui.Window
+}
+
+fn rig(text: str) -> Rig {
+    let s = State.new("/v")
+    let _ = s.index.put("A.md", text.clone(), 1)
+    let _ = s.index.put("Works/B.md", "# Top\nabout [[A]]", 1)
+    s.index.link()
+    update(mut s, .Open { path: "A.md", tab: false })
+    let r = Rig { s: move s, w: ui.Scene.open<Msg>(512, 1280.0, 820.0), sh: ui.Window.headless(.Dark) }
+    r.w.prefer(.Instant)
+    r.show()
+    r
+}
+
+/// Halfway down a note's first line, below its name.
+const LINE_1: f32 = 84.0
+
+fn Rig.show(mut r: Rig) {
+    r.w.invalidate()
+    let _ = r.w.step_with(r.s, mut r.sh, ui.OutlineText {}, draw)
+}
+
+fn Rig.send(mut r: Rig, move ev: ui.Input) {
+    r.w.input_with(mut r.s, ev, draw, { mut s, move m, move c => {
+        on(mut s, move m, mut c)
+        c
+    } })
+    r.show()
+}
+
+fn Rig.click(mut r: Rig, x: f32, y: f32) {
+    r.send(.Down { x, y })
+    r.send(.Up { x, y })
+}
+
+fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) { r.send(.Key { key, mods }) }
+
+fn Rig.page(r: Rig) -> ui.Rect { r.w.rect_of(note_id(r.s)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+fn Rig.text(r: Rig) -> str { r.s.tabs[r.s.active].buf.text.clone() }
+
+test "clicking the note then typing edits it" {
+    let r = rig("hello")
+    let p = r.page()
+    assert p.w > 400.0 && p.h > 400.0
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    assert r.w.focused() == note_id(r.s)
+    r.send(.Commit { text: "!" })
+    r.key(.Space, ui.Mods {})
+    r.send(.Commit { text: "ok" })
+    assert r.text() == "hello! ok"
+    r.key(.Backspace, ui.Mods {})
+    r.key(.Enter, ui.Mods {})
+    assert r.text() == "hello! o\n"
+    r.key(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert r.text() == "hello! o"
+}
+
+test "arrows move by visual row and shift selects" {
+    let r = rig("one\ntwo\nthree")
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    assert r.s.tabs[0].buf.caret == 3
+    r.key(.Down, ui.Mods {})
+    assert r.s.tabs[0].buf.caret == 7
+    r.key(.Up, ui.Mods { shift: true })
+    assert r.s.tabs[0].buf.selected() == "\ntwo"
+}
+
+test "dragging selects text and letting go stops" {
+    let r = rig("drag across this")
+    let p = r.page()
+    let y = p.y + LINE_1
+    r.send(.Down { x: p.x + p.w - 40.0, y })
+    r.send(.Move { x: p.x + 1.0, y })
+    assert r.s.tabs[0].buf.selected() == "drag across this"
+    r.send(.Up { x: p.x + 1.0, y })
+    r.send(.Move { x: p.x + p.w - 40.0, y })
+    assert r.s.tabs[0].buf.selected() == "drag across this"
+}
+
+test "every shortcut opens what it says" {
+    let r = rig("x")
+    let cmd = ui.Mods { cmd: true }
+    r.key(.Char { ch: 'p' }, cmd)
+    assert r.s.modal == .Palette && r.w.focused() == query_id()
+    r.key(.Escape, ui.Mods {})
+    assert r.s.modal == .None
+    r.key(.Char { ch: 'o' }, cmd)
+    assert r.s.modal == .Switcher
+    r.send(.Commit { text: "b" })
+    assert r.s.query == "b"
+    r.key(.Enter, ui.Mods {})
+    assert r.s.modal == .None && r.s.tabs[r.s.active].path == "Works/B.md"
+    r.key(.Char { ch: 'e' }, cmd)
+    assert r.s.tabs[r.s.active].mode == .Reading
+}
+
+test "arrows in the switcher move the pick" {
+    let r = rig("x")
+    r.key(.Char { ch: 'o' }, ui.Mods { cmd: true })
+    r.key(.Down, ui.Mods {})
+    assert r.s.pick == 1
+    r.key(.Up, ui.Mods {})
+    r.key(.Up, ui.Mods {})
+    assert r.s.pick == 1
+}
+
+test "the dialog is centred and covers the window" {
+    let r = rig("x")
+    r.key(.Char { ch: 'p' }, ui.Mods { cmd: true })
+    let card = r.w.rect_of(ui.key("window").child("modal").child("card")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert (card.x + card.w / 2.0 - 640.0).abs() < 1.0
+    r.click(20.0, 780.0)
+    assert r.s.modal == .None && r.s.dark
+}
+
+test "clicking a rendered link follows it, and its line stays text while edited" {
+    let r = rig("start\n[[B]] is here")
+    let p = r.page()
+    let left = p.x + (p.w - std.num.min<f32>(700.0, p.w - 64.0)) / 2.0
+    r.click(left + 4.0, p.y + LINE_1 + 24.0)
+    assert r.s.tabs[0].path == "Works/B.md"
+    r.key(.Left, ui.Mods { cmd: true, opt: true })
+    assert r.s.tabs[0].path == "A.md"
+}
+
+test "a checkbox toggles from Live Preview and reading view" {
+    let r = rig("top\n- [ ] job")
+    let p = r.page()
+    let left = p.x + (p.w - std.num.min<f32>(700.0, p.w - 64.0)) / 2.0
+    r.click(left + 10.0, p.y + LINE_1 + 24.0)
+    assert r.text() == "top\n- [x] job"
+    r.key(.Char { ch: 'e' }, ui.Mods { cmd: true })
+    r.click(left + 10.0, p.y + LINE_1 + 24.0)
+    assert r.text() == "top\n- [ ] job"
+    r.send(.Commit { text: "typed" })
+    assert r.text() == "top\n- [ ] job"
+}
+
+test "the file list opens folders and notes" {
+    let r = rig("x")
+    let files = ui.key("window").child("root").child("side").child("filebox").child("files")
+    let f = r.w.rect_of(files) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert tree(r.s).len() == 2
+    r.click(f.x + 60.0, f.y + 16.0)
+    assert tree(r.s).len() == 3
+    r.click(f.x + 60.0, f.y + 44.0)
+    assert r.s.tabs[r.s.active].path == "Works/B.md"
+}
+
+fn Rig.rail(mut r: Rig, key: str) {
+    let at = r.w.rect_of(ui.key("window").child("root").child("rail").child(key)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert at.w > 0.0 && at.x >= r.page().x + r.page().w
+    r.click(at.x + 5.0, at.y + 5.0)
+}
+
+test "the local graph of a canvas has the canvas in it" {
+    let r = rig("see [[Desk.canvas]]")
+    let _ = r.s.index.put("Desk.canvas", "{}", 1)
+    r.s.index.link()
+    assert !r.s.local.options.attachments
+    update(mut r.s, .Open { path: "Desk.canvas", tab: false })
+    update(mut r.s, .ShowRight(.Local))
+    r.s.sync_graphs()
+    r.show()
+    assert r.s.local.focus == "Desk.canvas" && r.s.local.names == ["A.md", "Desk.canvas"]
+}
+
+test "labels are lower case but for names, and capitals only where all letters have them" {
+    assert soft("New note") == "new note" && soft("Obsidian's default") == "Obsidian's default" && soft("PDF of this") == "PDF of this"
+    assert soft("") == "" && soft("A") == "A"
+    assert caps("Field notes") == "FIELD NOTES" && caps("Café") == "Café"
+}
+
+test "nothing lies under the window's own buttons, at any zoom" {
+    let r = rig("x")
+    let root = ui.key("window").child("root")
+    for zoom in ZOOMS {
+        r.s.prefs.zoom = zoom
+        // The buttons end at 69 by 23 of the window's points.
+        let k = 100.0 / zoom.to_f32()
+        r.s.left = true
+        r.show()
+        let name = r.w.rect_of(root.child("side").child("vault")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert name.h > 0.0 && name.y >= 23.0 * k
+        assert tabs_x(r.s, r.s.pane()) == TAB_X
+        r.s.left = false
+        r.show()
+        let tab = r.w.rect_of(pane_id(r.s).child("tabs").index(0)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert tab.w > 0.0 && tab.x >= 69.0 * k
+        // A tab dropped on the first one's left half goes before it.
+        assert r.s.landing(0, tab.x + 2.0, 10.0, 1200.0, 700.0) == .Some(.Into { pane: r.s.pane(), before: 0 })
+    }
+}
+
+/// The words in each row of `text` at `width`, with every letter 10 wide.
+priv fn wrapped_in(text: str, width: f32) -> Vec<str> {
+    let s = State.new("/v")
+    let l = lay(text, bloodmark.core.parse_note(text), .Reading, (1, 0), width, s, "A.md", std.f32.MAX, { word, _font => word.len().to_f32() * 10.0 })
+    let out: Vec<str> = []
+    for r in l.rows {
+        let line = ""
+        let x = r.left
+        for p in r.first..r.last {
+            assert l.pieces[p].x == x
+            x += l.pieces[p].w
+            line.push(bloodmark.core.cut(text, l.pieces[p].start, l.pieces[p].end))
+        }
+        out.push(move line)
+    }
+    out
+}
+
+test "a link and the full stop after it stay on one row" {
+    assert wrapped_in("one [[Target]]. two", 115.0) == ["one ", "Target. two"]
+    assert wrapped_in("one [[Target]] two", 105.0) == ["one Target ", "two"]
+    assert wrapped_in("one ([[Target]]) two", 100.0) == ["one ", "(Target) ", "two"]
+    // Where the word is wider than a row, it breaks as before.
+    assert wrapped_in("one [[Target]]. two", 65.0) == ["one ", "Target", ". two"]
+}
+
+test "the rail opens the margin, changes it and puts it away" {
+    let r = rig("x")
+    assert r.s.right && r.s.right_pane == .Backlinks
+    let narrow = r.page().w
+    r.rail("o")
+    assert r.s.right && r.s.right_pane == .Outline
+    r.rail("o")
+    assert !r.s.right && r.page().w == narrow + RIGHT_W
+    r.rail("c")
+    assert r.s.right && r.s.right_pane == .Calendar
+}
+
+test "an empty tab lists what changed last, newest first" {
+    let r = rig("x")
+    let _ = r.s.index.put("New.md", "n", 9)
+    let _ = r.s.index.put("Mid.md", "m", 5)
+    assert [r.s.index.files[i].path.clone() for i in recent(r.s, 2)] == ["New.md", "Mid.md"]
+    assert recent(r.s, 0).is_empty() && recent(r.s, 50).len() == 4
+    r.key(.Char { ch: 't' }, ui.Mods { cmd: true })
+    let first = r.w.rect_of(pane_id(r.s).child("start").child("in").index(0)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    r.click(first.x + 20.0, first.y + 10.0)
+    assert r.s.tabs[r.s.active].path == "New.md"
+}
+
+test "scrolling stops at both ends" {
+    let long = ""
+    for _i in 0..200 { long.push("line\n") }
+    let r = rig(long)
+    let p = r.page()
+    r.send(.Wheel { x: p.x + 50.0, y: p.y + 50.0, dy: 300.0 })
+    assert r.s.tabs[0].scroll == 300.0
+    r.send(.Wheel { x: p.x + 50.0, y: p.y + 50.0, dy: -900.0 })
+    assert r.s.tabs[0].scroll == 0.0
+    r.send(.Wheel { x: p.x + 50.0, y: p.y + 50.0, dy: 99999.0 })
+    assert r.s.tabs[0].scroll < 6000.0
+}
+
+test "tables, callouts, code and pictures lay out in every mode" {
+    let r = rig("a\n| h | i |\n|---|---|\n| [[B]] | two words |\n> [!tip] Hi\n> body\n```rs\ncode\n```\n![[gone.png]]")
+    let _ = r.s.index.put("pic.png", "", 1)
+    r.s.pictures.insert("pic.png", Picture { id: ui.ImageId.none(), w: 100.0, h: 50.0 })
+    for m in [Mode.Live, Mode.Source, Mode.Reading] {
+        r.s.tabs[0].mode = m
+        for at in 0..r.text().len() {
+            r.s.tabs[0].buf.place(at, false)
+            r.show()
+        }
+        assert r.page().w > 0.0
+    }
+}
+
+test "typing [[ suggests notes, and Return links the picked one" {
+    let r = rig("see ")
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    r.send(.Commit { text: "[[" })
+    assert r.s.suggest().len() == 2
+    r.send(.Commit { text: "b" })
+    assert r.s.suggest()[0].1 == "B"
+    r.key(.Enter, ui.Mods {})
+    assert r.text() == "see [[B]]" && r.s.tabs[0].buf.caret == 9
+    assert r.s.suggest().is_empty()
+    r.send(.Commit { text: " [[" })
+    r.key(.Escape, ui.Mods {})
+    assert r.s.suggest().is_empty()
+    r.key(.Enter, ui.Mods {})
+    assert r.text() == "see [[B]] [[\n"
+}
+
+test "the calendar opens a day and turns months" {
+    let r = rig("x")
+    // Thursday 31 December 2026.
+    r.s.today = 20818
+    update(mut r.s, .ShowRight(.Calendar))
+    r.show()
+    for want in [31i64, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        let now = std.time.civil_from_days(20818)
+        let m = now.year.to_i64() * 12 + now.month.to_i64() - 1 + r.s.month
+        let next = m + 1
+        assert month_start(next / 12, next % 12 + 1) - month_start(m / 12, m % 12 + 1) == want
+        update(mut r.s, .Month(1))
+        r.show()
+    }
+    assert std.time.civil_from_days(month_start(2026, 12)).day.to_i64() == 1
+}
+
+test "suggestions sit under the caret, take clicks and leave the layout alone" {
+    let r = rig("")
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    let status = ui.key("window").child("foot").child("dock")
+    let before = r.w.rect_of(status) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    r.send(.Commit { text: "[[" })
+    assert r.page() == p
+    assert (r.w.rect_of(status) ?? p) == before && before.h > 0.0
+    let card = r.w.rect_of(pane_id(r.s).child("note").child("ideas").child("card")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert card.x >= p.x && card.y > p.y && card.y < p.y + LINE_1 + 54.0
+    r.click(card.x + 40.0, card.y + 18.0)
+    assert r.text().ends_with("]]") && r.w.focused() == note_id(r.s)
+}
+
+test "the graph answers the pointer: hover, click, zoom and the settings panel" {
+    let r = rig("[[B]] #job")
+    r.key(.Char { ch: 'g' }, ui.Mods { cmd: true })
+    let now: u64 = 1
+    while r.s.graph.busy {
+        now += 16_700_000
+        r.s.graph.advance(now)
+    }
+    r.show()
+    let root = pane_id(r.s).child("graph")
+    let f = r.w.rect_of(root.child("field")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert f.w > 400.0
+    let b = NOBODY
+    for i in 0..r.s.graph.names.len() { if r.s.graph.names[i] == "Works/B.md" { b = i } }
+    let (x, y) = r.s.graph.at(b)
+    let (px, py) = (f.x + f.w / 2.0 + x, f.y + f.h / 2.0 + y)
+    r.send(.Move { x: px, y: py })
+    assert r.s.graph.hover == b
+    r.send(.Down { x: px, y: py })
+    r.send(.Move { x: px + 80.0, y: py + 30.0 })
+    let (dx, dy) = r.s.graph.at(b)
+    assert (dx - x - 80.0).abs() < 1.0 && (dy - y - 30.0).abs() < 1.0
+    r.send(.Move { x: px, y: py })
+    r.send(.Up { x: px, y: py })
+    assert r.s.tabs[r.s.active].graph && r.s.graph.held == NOBODY
+    let goal = r.s.graph.goal
+    r.send(.Wheel { x: px, y: py, dy: -50.0 })
+    assert r.s.graph.goal > goal
+    r.click(px, py)
+    assert r.s.tabs[r.s.active].path == "Works/B.md"
+
+    r.key(.Char { ch: 'g' }, ui.Mods { cmd: true })
+    let gear = r.w.rect_of(root.child("tools").child("closed").child("gear")) ?? f
+    r.click(gear.x + 14.0, gear.y + 14.0)
+    assert r.s.graph.panel
+    let n = r.s.graph.nodes.len()
+    update(mut r.s, .In { local: false, what: .Toggle(0) })
+    assert r.s.graph.nodes.len() == n + 1
+}
+
+test "the local graph follows the open note and opens the one you click" {
+    let r = rig("[[B]]")
+    let _ = r.s.index.put("C.md", "", 1)
+    r.s.index.link()
+    update(mut r.s, .ShowRight(.Local))
+    r.s.sync_graphs()
+    assert r.s.local.focus == "A.md" && r.s.local.nodes.len() == 2
+    let now: u64 = 1
+    while r.s.local.busy {
+        now += 16_700_000
+        r.s.local.advance(now)
+    }
+    r.show()
+    let root = ui.key("window").child("root").child("info").child("graph")
+    let f = r.w.rect_of(root.child("field")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert f.w == RIGHT_W && f.h > 300.0
+    let b = if r.s.local.names[0] == "Works/B.md" { 0 } else { 1 }
+    let (x, y) = r.s.local.at(b)
+    assert x.abs() < f.w / 2.0 && y.abs() < f.h / 2.0
+    r.click(f.x + f.w / 2.0 + x, f.y + f.h / 2.0 + y)
+    assert r.s.tabs.len() == 1 && r.s.tabs[0].path == "Works/B.md"
+    assert r.s.local.focus == "Works/B.md"
+    // The whole graph is untouched by what happens in the small one.
+    assert r.s.graph.nodes.is_empty()
+}

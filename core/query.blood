@@ -1,0 +1,304 @@
+/// Obsidian's search language: words, "phrases", /patterns/, `OR`, `-`, brackets, the fields
+/// `file: path: content: tag: line: block: section: task: task-todo: task-done: match-case:`
+/// and `[property]` or `[property:value]`.
+namespace bloodmark.core
+
+priv enum Ask {
+    All(Vec<Ask>)
+    Any(Vec<Ask>)
+    Not(Vec<Ask>)
+    Text(str)
+    /// As written, in the same case.
+    Exact(str)
+    /// A place in `Query.patterns`.
+    Pattern(u64)
+    Tag(str)
+    Name(Vec<Ask>)
+    Path(Vec<Ask>)
+    Body(Vec<Ask>)
+    Line(Vec<Ask>)
+    Block(Vec<Ask>)
+    Section(Vec<Ask>)
+    /// `None` for any task, else whether it is done.
+    Task { done: Option<bool>, of: Vec<Ask> }
+    Prop { key: str, of: Vec<Ask> }
+}
+
+pub struct Query {
+    priv ask: Vec<Ask>
+    priv patterns: Vec<Pattern>
+    /// What is wrong with a pattern, for the user to read.
+    pub trouble: str
+}
+
+@derive(Eq, Show)
+pub struct Hit {
+    pub file: u64
+    /// Matching lines; empty when only the name, path, a tag or a property matched.
+    pub lines: Vec<u64>
+}
+
+priv struct Asker {
+    src: str
+    at: u64
+    exact: bool
+    depth: u64
+    out: Query
+}
+
+/// The end of the pattern that starts with the `/` at `i`, or `None` if it isn't closed.
+fn pattern_end(src: str, i: u64) -> Option<u64> {
+    let at = i + 1
+    let set = false
+    while at < src.len() && src.byte(at) != '\n' {
+        let c = src.byte(at)
+        if c == '\\' { at += 2; continue }
+        if c == '[' { set = true } else if c == ']' { set = false } else if c == '/' && !set { return if at > i + 1 { .Some(at) } else { .None } }
+        at += 1
+    }
+    .None
+}
+
+/// The `]` that closes the `[` at `i`, leaving out those in quotes and patterns.
+priv fn prop_end(src: str, i: u64) -> Option<u64> {
+    let at = i + 1
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == ']' { return .Some(at) }
+        if c == '"' { at = find_at(src, "\"", at + 1) ?? at }
+        // A pattern starts a value or a word; any other slash is part of one.
+        if c == '/' && (src.byte(at - 1) == ':' || src.byte(at - 1) == '(' || is_space(src.byte(at - 1))) { at = pattern_end(src, at) ?? at }
+        at += 1
+    }
+    .None
+}
+
+priv fn Asker.gap(mut a: Asker) { while a.at < a.src.len() && is_space(a.src.byte(a.at)) { a.at += 1 } }
+
+priv fn Asker.any(mut a: Asker) -> Option<Ask> {
+    let sides: Vec<Ask> = []
+    let side: Vec<Ask> = []
+    loop {
+        a.gap()
+        if a.at >= a.src.len() || a.src.byte(a.at) == ')' { break }
+        if at_text(a.src, a.at, "OR") && (a.at + 2 >= a.src.len() || is_space(a.src.byte(a.at + 2)) || a.src.byte(a.at + 2) == '(') {
+            a.at += 2
+            if !side.is_empty() { sides.push(.All(std.mem.take(mut side))) }
+            continue
+        }
+        let was = a.at
+        if a.one() is .Some(x) { side.push(move x) }
+        if a.at == was { a.at = std.text.next_grapheme(a.src, was) }
+    }
+    if !side.is_empty() { sides.push(.All(move side)) }
+    if sides.is_empty() { .None } else if sides.len() == 1 { .Some(sides[0].clone()) } else { .Some(.Any(move sides)) }
+}
+
+/// What a field such as `file:` is about, as a list of none or one.
+priv fn Asker.about(mut a: Asker) -> Vec<Ask> {
+    if a.at >= a.src.len() || is_space(a.src.byte(a.at)) { return [] }
+    if a.one() is .Some(x) { [move x] } else { [] }
+}
+
+priv fn Asker.word(mut a: Asker, stop: u8) -> str {
+    let from = a.at
+    while a.at < a.src.len() && !is_space(a.src.byte(a.at)) && a.src.byte(a.at) != ')' && a.src.byte(a.at) != stop { a.at += 1 }
+    cut(a.src, from, a.at)
+}
+
+priv fn Asker.text(a: Asker, s: str) -> Option<Ask> {
+    if s.is_empty() { .None } else if a.exact { .Some(.Exact(s.clone())) } else { .Some(.Text(std.text.ascii_lower_str(s))) }
+}
+
+priv fn Asker.one(mut a: Asker) -> Option<Ask> {
+    // Brackets can't be nested without end.
+    if a.at >= a.src.len() || a.depth > 40 { return .None }
+    let c = a.src.byte(a.at)
+    if c == '-' && a.at + 1 < a.src.len() && !is_space(a.src.byte(a.at + 1)) {
+        a.at += 1
+        a.depth += 1
+        let of = a.one()
+        a.depth -= 1
+        if of is .Some(x) { return .Some(.Not([move x])) }
+        return .None
+    }
+    if c == '(' {
+        a.at += 1
+        a.depth += 1
+        let of = a.any()
+        a.depth -= 1
+        if a.at < a.src.len() && a.src.byte(a.at) == ')' { a.at += 1 }
+        return of
+    }
+    if c == '"' {
+        let close = find_at(a.src, "\"", a.at + 1) ?? a.src.len()
+        let s = cut(a.src, a.at + 1, close)
+        a.at = std.num.min(close + 1, a.src.len())
+        return a.text(s)
+    }
+    if c == '/' {
+        if pattern_end(a.src, a.at) is .Some(z) {
+            let src = cut(a.src, a.at + 1, z)
+            a.at = z + 1
+            let made = Pattern.read(src, !a.exact, true) catch { regex.Refused { why, .. } => { a.out.trouble = "/$src/ can't be used: $why"; return .None } }
+            a.out.patterns.push(move made)
+            return .Some(.Pattern(a.out.patterns.len() - 1))
+        }
+    }
+    if c == '[' {
+        if prop_end(a.src, a.at) is .Some(z) {
+            let inner = cut(a.src, a.at + 1, z)
+            a.at = z + 1
+            let split = find_at(inner, ":", 0) ?? inner.len()
+            let key = std.text.ascii_lower_str(cut(inner, 0, split).trim().replace("\"", ""))
+            if key.is_empty() { return .None }
+            let of: Vec<Ask> = []
+            if split < inner.len() {
+                // The value is a search of its own.
+                let sub = Asker { src: cut(inner, split + 1, inner.len()), at: 0, exact: a.exact, depth: a.depth + 1, out: Query { ask: [], patterns: std.mem.take(mut a.out.patterns), trouble: "" } }
+                if sub.any() is .Some(x) { of.push(move x) }
+                a.out.patterns = std.mem.take(mut sub.out.patterns)
+                if !sub.out.trouble.is_empty() { a.out.trouble = sub.out.trouble.clone() }
+            }
+            return .Some(.Prop { key, of: move of })
+        }
+    }
+    let fields: [str; 14] = ["tag:", "path:", "file:", "content:", "line:", "block:", "section:", "task:", "task-todo:", "task-done:", "match-case:", "ignore-case:", "", ""]
+    for f in fields {
+        if f.is_empty() || !at_text(a.src, a.at, f) { continue }
+        a.at += f.len()
+        if f == "tag:" {
+            let s = strip_hash(std.text.ascii_lower_str(a.word(' ').replace("\"", "")))
+            return if s.is_empty() { .None } else { .Some(.Tag(move s)) }
+        }
+        if f == "match-case:" || f == "ignore-case:" {
+            let was = a.exact
+            a.exact = f == "match-case:"
+            let of = a.about()
+            a.exact = was
+            return if of.is_empty() { .None } else { .Some(of[0].clone()) }
+        }
+        a.depth += 1
+        let of = a.about()
+        a.depth -= 1
+        if f == "task:" { return .Some(.Task { done: .None, of: move of }) }
+        if f == "task-todo:" { return .Some(.Task { done: .Some(false), of: move of }) }
+        if f == "task-done:" { return .Some(.Task { done: .Some(true), of: move of }) }
+        if of.is_empty() { return .None }
+        return .Some(match f { "path:" => Ask.Path(move of), "file:" => Ask.Name(move of), "content:" => Ask.Body(move of), "line:" => Ask.Line(move of), "block:" => Ask.Block(move of), _ => Ask.Section(move of) })
+    }
+    let s = a.word('"')
+    a.text(s)
+}
+
+pub fn parse_query(src: str) -> Query {
+    let a = Asker { src: src.clone(), at: 0, exact: false, depth: 0, out: Query { ask: [], patterns: [], trouble: "" } }
+    let all: Vec<Ask> = []
+    while a.at < a.src.len() {
+        if a.any() is .Some(x) { all.push(move x) }
+        // A bracket that closes nothing.
+        if a.at < a.src.len() { a.at += 1 }
+    }
+    a.out.ask = move all
+    a.out
+}
+
+/// Whether `text` answers `a`. `low` is the same text in lower case, and `name` the note's name in
+/// lower case while the whole note is being asked about.
+priv fn Query.meets(q: Query, ix: Index, f: u64, a: Ask, text: str, low: str, name: str) -> bool fails { Slow } {
+    match a {
+        .All(of) => { for x in of { if !q.meets(ix, f, x, text, low, name)? { return false } }; true }
+        .Any(of) => { for x in of { if q.meets(ix, f, x, text, low, name)? { return true } }; false }
+        .Not(of) => { for x in of { if q.meets(ix, f, x, text, low, name)? { return false } }; true }
+        .Text(s) => low.contains(s) || name.contains(s)
+        .Exact(s) => text.contains(s) || (!name.is_empty() && ix.files[f].name.contains(s))
+        .Pattern(at) => q.patterns[at].finds(text)? || (!name.is_empty() && q.patterns[at].finds(ix.files[f].name)?)
+        .Tag(s) => ix.has_tag(f, s)
+        .Name(of) => q.meets(ix, f, of[0], ix.files[f].name, std.text.ascii_lower_str(ix.files[f].name), "")?
+        .Path(of) => q.meets(ix, f, of[0], ix.files[f].path, std.text.ascii_lower_str(ix.files[f].path), "")?
+        .Body(of) => q.meets(ix, f, of[0], text, low, "")?
+        .Line(of) => q.stretch(ix, f, of[0], 0)?
+        .Block(of) => q.stretch(ix, f, of[0], 1)?
+        .Section(of) => q.stretch(ix, f, of[0], 2)?
+        .Task { .. } => { for l in ix.notes[f].lines { if q.task_meets(ix, f, a, l)? { return true } }; false }
+        .Prop { key, of } => {
+            for p in ix.notes[f].props {
+                if std.text.ascii_lower_str(p.key) != key { continue }
+                if of.is_empty() { return true }
+                if of[0] is .All(one) { if one.len() == 1 { if one[0] is .Text("null") { if p.values.is_empty() || (p.values.len() == 1 && p.values[0].is_empty()) { return true } } } }
+                for v in p.values { if q.meets(ix, f, of[0], v, std.text.ascii_lower_str(v), "")? { return true } }
+            }
+            false
+        }
+    }
+}
+
+priv fn Query.task_meets(q: Query, ix: Index, f: u64, a: Ask, l: Line) -> bool fails { Slow } {
+    let .Task { done: want, of } = a else { return false }
+    let .Task { done } = l.kind else { return false }
+    if want is .Some(w) { if w != done { return false } }
+    if of.is_empty() { return true }
+    let text = cut(ix.texts[f], l.text, l.end)
+    q.meets(ix, f, of[0], text, std.text.ascii_lower_str(text), "")?
+}
+
+/// Whether one line (0), run of lines without a gap (1) or part under a heading (2) answers `a`.
+priv fn Query.stretch(q: Query, ix: Index, f: u64, a: Ask, by: u64) -> bool fails { Slow } {
+    let lines: view Vec<Line> = ix.notes[f].lines
+    let from: u64 = 0
+    for i in 0..lines.len() {
+        let last = i + 1 == lines.len()
+        let ends = last || by == 0 || (by == 1 && (lines[i].kind is .Blank || lines[i + 1].kind is .Blank)) || (by == 2 && lines[i + 1].kind is .Heading { .. })
+        if !ends { continue }
+        let text = cut(ix.texts[f], lines[from].start, lines[i].end)
+        if q.meets(ix, f, a, text, std.text.ascii_lower_str(text), "")? { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// Whether line `l` is one to show for `a`.
+priv fn Query.shows(q: Query, ix: Index, f: u64, a: Ask, l: Line, text: str, low: str) -> bool fails { Slow } {
+    match a {
+        .All(of) | .Any(of) => { for x in of { if q.shows(ix, f, x, l, text, low)? { return true } }; false }
+        .Text(s) => low.contains(s)
+        .Exact(s) => text.contains(s)
+        .Pattern(at) => q.patterns[at].finds(text)?
+        .Body(of) | .Block(of) | .Section(of) => q.shows(ix, f, of[0], l, text, low)?
+        .Line(of) => q.meets(ix, f, of[0], text, low, "")?
+        .Task { .. } => q.task_meets(ix, f, a, l)?
+        .Not(_) | .Tag(_) | .Name(_) | .Path(_) | .Prop { .. } => false
+    }
+}
+
+/// The notes that answer a search, with the lines that do. ASCII case is ignored.
+pub fn Index.search(ix: Index, query: str) -> Vec<Hit> { ix.search_or_why(query).0 }
+
+/// The same, and what is wrong with the search if it can't be done.
+pub fn Index.search_or_why(ix: Index, query: str) -> (Vec<Hit>, str) {
+    let q = parse_query(query)
+    if !q.trouble.is_empty() { return ([], q.trouble.clone()) }
+    let hits = q.run(ix) catch { Slow {} => return ([], "This pattern takes too long to look for.") }
+    (move hits, "")
+}
+
+priv fn Query.run(q: Query, ix: Index) -> Vec<Hit> fails { Slow } {
+    let out: Vec<Hit> = []
+    if q.ask.is_empty() { return out }
+    for f in 0..ix.files.len() {
+        if !ix.files[f].note { continue }
+        let low = std.text.ascii_lower_str(ix.texts[f])
+        let name = std.text.ascii_lower_str(ix.files[f].name)
+        let ok = true
+        for a in q.ask { if !q.meets(ix, f, a, ix.texts[f], low, name)? { ok = false; break } }
+        if !ok { continue }
+        let lines: Vec<u64> = []
+        for i in 0..ix.notes[f].lines.len() {
+            let ln = ix.notes[f].lines[i]
+            let (text, small) = (cut(ix.texts[f], ln.start, ln.end), cut(low, ln.start, ln.end))
+            for a in q.ask { if q.shows(ix, f, a, ln, text, small)? { lines.push(i); break } }
+        }
+        out.push(Hit { file: f, lines: move lines })
+    }
+    out
+}

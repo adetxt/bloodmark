@@ -1,0 +1,26 @@
+/// Zooming with two fingers. A pinch reaches the views as browsers send it to a page: a scroll
+/// with Control held.
+namespace bloodmark.app
+
+/// How much one point of scrolling zooms, as a power of e.
+const ZOOM_PACE: f32 = 0.0045
+
+/// What a scroll by `dy` multiplies the size by.
+pub fn zoom_by(dy: f32) -> f32 { std.f32.exp(0.0 - std.num.clamp<f32>(dy, -120.0, 120.0) * ZOOM_PACE) }
+
+/// The scroll that multiplies the size by `k`, in sixteenths of a point and with the sign macOS
+/// gives it.
+pub fn pinch_scroll(k: f32) -> i32 { std.f32.round(std.f32.ln(std.num.clamp<f32>(k, 0.6, 1.7)) / ZOOM_PACE * 16.0).to_i32() }
+
+/// How far a pinch goes before a note's text changes by one point.
+const TEXT_STEP: f32 = 1.06
+
+/// Makes a note's text larger or smaller, a point at a time.
+fn pinch_text(mut s: State, k: f32) {
+    s.pinched *= k
+    let size = s.prefs.text
+    while s.pinched >= TEXT_STEP { s.pinched /= TEXT_STEP; size += 1 }
+    while s.pinched <= 1.0 / TEXT_STEP { s.pinched *= TEXT_STEP; size = std.num.max<u64>(size, 1) - 1 }
+    size = std.num.clamp<u64>(size, 10, 30)
+    if size != s.prefs.text { on_settings(mut s, .Set { name: "text", to: "$size" }) }
+}

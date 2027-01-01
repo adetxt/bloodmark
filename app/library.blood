@@ -1,0 +1,195 @@
+/// Bookmarks, the links out of a note, mentions that aren't links yet, and the order of files.
+namespace bloodmark.app
+
+/// One line of the bookmarks list. Obsidian's groups keep their depth.
+@derive(std.Json, Eq, Show)
+pub struct Bookmark {
+    /// `file`, `folder`, `group`, `search` or `url`.
+    pub kind: str
+    pub title: str = ""
+    /// The path, the search or the address.
+    pub to: str = ""
+    pub sub: str = ""
+    pub depth: u64 = 0
+}
+
+fn Bookmark.name(m: Bookmark) -> str {
+    if !m.title.is_empty() { return m.title.clone() }
+    match m.kind { "file" => "${bare_name(m.to)}${m.sub.replace("#", " › ")}", "folder" => bloodmark.core.base_name(m.to), "group" => "Untitled group", _ => m.to.clone() }
+}
+
+fn Bookmark.icon(m: Bookmark) -> str { match m.kind { "file" => "file-text", "folder" => "folder-closed", "search" => "search", "url" => "link", _ => "chevron-down" } }
+
+/// Reads the `items` of Obsidian's `bookmarks.json`.
+fn read_marks(doc: std.json.Value, depth: u64, mut out: Vec<Bookmark>) {
+    if depth > 8 { return }
+    let .Some(all) = doc.get_view("items") else { return }
+    if all is .List { items } {
+        for i in 0..items.len() {
+            let it: view std.json.Value = items[i]
+            let kind = member(it, "type", "")
+            let to = match kind { "file" | "folder" => member(it, "path", ""), "search" => member(it, "query", ""), "url" => member(it, "url", ""), "group" => "", _ => continue }
+            if to.is_empty() && kind != "group" { continue }
+            let group = kind == "group"
+            out.push(Bookmark { kind: move kind, title: member(it, "title", ""), to: move to, sub: member(it, "subpath", ""), depth })
+            if group { read_marks(it, depth + 1, mut out) }
+        }
+    }
+}
+
+/// Obsidian's bookmarks without the ones taken off here, then bloodmark's own.
+pub fn State.marks(s: State) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for m in s.config.marks { if m.kind == "group" || !s.prefs.unmarked.contains("${m.kind}:${m.to}${m.sub}") { out.push(m.clone()) } }
+    for m in s.prefs.marks { out.push(m.clone()) }
+    out
+}
+
+pub fn State.is_marked(s: State, path: str) -> bool {
+    for m in s.marks() { if m.to == path && m.sub.is_empty() && (m.kind == "file" || m.kind == "folder") { return true } }
+    false
+}
+
+/// Adds a bookmark for a file or folder, or takes it off.
+fn turn_mark(mut s: State, path: str) {
+    if path.is_empty() { say(mut s, "Open a note first"); return }
+    let kind = if s.is_folder(path) { "folder" } else { "file" }
+    if s.is_marked(path) { drop_mark(mut s, Bookmark { kind: move kind, to: path.clone() }); return }
+    let key = "$kind:$path"
+    let hidden = s.prefs.unmarked.len()
+    s.prefs.unmarked = [k.clone() for k in s.prefs.unmarked if k != key]
+    if s.prefs.unmarked.len() == hidden { s.prefs.marks.push(Bookmark { kind: move kind, to: path.clone() }) }
+    say(mut s, "Bookmarked ${bare_name(path)}")
+}
+
+fn drop_mark(mut s: State, m: Bookmark) {
+    s.prefs.marks = [o.clone() for o in s.prefs.marks if o.kind != m.kind || o.to != m.to || o.sub != m.sub]
+    for o in s.config.marks {
+        let key = "${o.kind}:${o.to}${o.sub}"
+        if o.kind == m.kind && o.to == m.to && o.sub == m.sub && !s.prefs.unmarked.contains(key) { s.prefs.unmarked.push(move key) }
+    }
+}
+
+fn open_mark(mut s: State, m: Bookmark) {
+    match m.kind {
+        "file" => {
+            if s.index.find_path(m.to) is .None { say(mut s, "${m.to} is not in this vault any more"); return }
+            let sub = if m.sub.starts_with("#") { bloodmark.core.cut(m.sub, 1, m.sub.len()) } else { "" }
+            update(mut s, .Follow { target: m.to.clone(), sub: move sub, tab: false })
+        }
+        "folder" => { s.left_pane = .Files; show_folder(mut s, m.to) }
+        "search" => { s.left_pane = .Search; update(mut s, .Search(m.to.clone())) }
+        "url" => s.jobs.push(.OpenUrl { url: m.to.clone() })
+        _ => {}
+    }
+}
+
+/// Opens a folder and every folder it is in.
+fn show_folder(mut s: State, path: str) {
+    let at = path.clone()
+    while !at.is_empty() { let up = bloodmark.core.folder_of(at); let _ = s.open_folders.insert(move at); at = move up }
+}
+
+/// The files the open note links to, each once, and the names that lead to no file yet.
+pub fn State.outgoing(s: State) -> (Vec<u64>, Vec<str>) {
+    let (there, none): (Vec<u64>, Vec<str>) = ([], [])
+    let t = s.tabs[s.active]
+    for r in bloodmark.core.parse_note(t.buf.text).refs {
+        if r.link.target.is_empty() || r.link.target.contains("://") || r.link.target.starts_with("mailto:") { continue }
+        if s.index.resolve(r.link.target, t.path) is .Some(f) { if !there.contains(f) { there.push(f) } } else if !none.contains(r.link.target) { none.push(r.link.target.clone()) }
+    }
+    (move there, move none)
+}
+
+/// Words in another note that name the open one without linking to it.
+@derive(Copy, Eq, Show)
+pub struct Loose {
+    pub file: u64
+    pub line: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Looks for them again when the note or the vault has changed. It reads every note, so only
+/// while their list is open.
+fn State.sync_loose(mut s: State) {
+    if !s.loose_on || !s.right || s.right_pane != .Backlinks { return }
+    let path = s.tabs[s.active].path.clone()
+    if s.loose_seen.0 == path && s.loose_seen.1 == s.index.version { return }
+    s.loose = []
+    s.loose_seen = (path.clone(), s.index.version)
+    let .Some(me) = s.index.find_path(path) else { return }
+    if !s.index.files[me].note { return }
+    let names: Vec<str> = [s.index.files[me].name.clone()]
+    for a in s.index.notes[me].aliases { names.push(a.clone()) }
+    let low: Vec<str> = [std.text.ascii_lower_str(n) for n in names]
+    let found: Vec<Loose> = []
+    for f in 0..s.index.files.len() {
+        if f == me || !s.index.files[f].note || found.len() >= 200 { continue }
+        let all = std.text.ascii_lower_str(s.index.texts[f])
+        let any = false
+        for n in low { if !n.is_empty() && all.contains(n) { any = true } }
+        if !any { continue }
+        for l in 0..s.index.notes[f].lines.len() {
+            let ln = s.index.notes[f].lines[l]
+            if ln.kind is .Front || ln.kind is .Code || ln.kind is .Fence || ln.kind is .Blank || ln.kind is .Math { continue }
+            let line = bloodmark.core.cut(s.index.texts[f], ln.start, ln.end)
+            for n in names { for m in bloodmark.core.mentions(line, n) { found.push(Loose { file: f, line: l, start: ln.start + m.0, end: ln.start + m.1 }) } }
+        }
+    }
+    s.loose = move found
+}
+
+/// Turns a mention into a link to the open note.
+fn link_loose(mut s: State, at: u64) {
+    if at >= s.loose.len() { return }
+    let m = s.loose[at]
+    let .Some(me) = s.index.find_path(s.tabs[s.active].path) else { return }
+    if s.loose_seen.1 != s.index.version || m.file >= s.index.files.len() { return }
+    let path = s.index.files[m.file].path.clone()
+    let old = s.index.texts[m.file].clone()
+    let now = old.clone()
+    for t in s.tabs { if t.path == path { now = t.buf.text.clone() } }
+    // Text typed since the list was made may have moved the words.
+    if now != old { say(mut s, "${bare_name(path)} is being edited. Try again once it is saved."); return }
+    let word = bloodmark.core.cut(old, m.start, m.end)
+    let to = s.index.link_text(me)
+    let link = if to == word { "[[$word]]" } else { "[[$to|$word]]" }
+    put_text(mut s, path, .Some("${bloodmark.core.cut(old, 0, m.start)}$link${bloodmark.core.cut(old, m.end, old.len())}"))
+    s.loose = [o for o in s.loose if o != m]
+}
+
+/// Opens a note chosen by `seed`, but not the open one.
+pub fn open_random(mut s: State, seed: u64) {
+    let here = s.tabs[s.active].path.clone()
+    let all: Vec<u64> = [i for i in 0..s.index.files.len() if s.index.files[i].note && s.index.files[i].path != here]
+    if all.is_empty() { say(mut s, "There is no other note to open"); return }
+    // Neighbouring moments must not give neighbouring notes.
+    let hash = std.crypto.sha256(std.bytes.of_str("$seed"))
+    let mixed = (hash[0].to_u64() * 256 + hash[1].to_u64()) * 256 + hash[2].to_u64()
+    let path = s.index.files[all[mixed % all.len()]].path.clone()
+    update(mut s, .Open { path: move path, tab: false })
+}
+
+/// The orders Obsidian offers for files, by its names for them.
+pub const ORDERS: [(str, str); 6] = [
+    ("alphabetical", "File name (A to Z)"), ("alphabeticalReverse", "File name (Z to A)"), ("byModifiedTime", "Modified time (new to old)")
+    ("byModifiedTimeReverse", "Modified time (old to new)"), ("byCreatedTime", "Created time (new to old)"), ("byCreatedTimeReverse", "Created time (old to new)")
+]
+
+/// Sorts files, given with their names in small letters.
+fn State.sort_files(s: State, mut files: Vec<(str, u64)>) {
+    files.sort_by { a, b =>
+        let (x, y) = (s.index.files[a.1].modified, s.index.files[b.1].modified)
+        let (p, q) = (s.index.files[a.1].created, s.index.files[b.1].created)
+        let by = match s.prefs.sort {
+            "alphabeticalReverse" => b.0.cmp(a.0)
+            "byModifiedTime" => y.cmp(x)
+            "byModifiedTimeReverse" => x.cmp(y)
+            "byCreatedTime" => q.cmp(p)
+            "byCreatedTimeReverse" => p.cmp(q)
+            _ => a.0.cmp(b.0)
+        }
+        if by == .Equal { a.0.cmp(b.0) } else { by }
+    }
+}

@@ -1,0 +1,180 @@
+/// Edits to whole lines, and what the caret is in the middle of writing.
+namespace bloodmark.core
+
+/// Lines `s..e` that the selection touches.
+priv fn touched(b: Buffer) -> (u64, u64) { let (a, z) = b.range(); (line_start(b.text, a), line_end(b.text, z)) }
+
+/// What stands before a line's own words: its indent, and any heading, list, task or quote mark.
+priv fn marks(line: str) -> (u64, u64) {
+    let ln = classify(line, 0, line.len())
+    let (i, _) = indent_of(line, 0, line.len())
+    let plain = ln.kind is .Para || ln.kind is .Blank || ln.kind is .Rule || ln.kind is .Table
+    (i, if plain { i } else { ln.text })
+}
+
+/// Gives every selected line the mark `mark`, such as `- `, `> ` or `## `, in place of the one it
+/// has. When all of them have it already, it is taken off. `1. ` counts up.
+pub fn Buffer.shape(mut b: Buffer, mark: str) {
+    let (s, e) = touched(b)
+    let lines = cut(b.text, s, e).split("\n")
+    let all = true
+    for l in lines { if !l.trim().is_empty() && !has_mark(l, mark) { all = false } }
+    if lines.len() == 1 && lines[0].trim().is_empty() { all = has_mark(lines[0], mark) }
+    let made = ""
+    let n: u64 = 1
+    for k in 0..lines.len() {
+        let l = lines[k]
+        if k > 0 { made.push("\n") }
+        if l.trim().is_empty() && lines.len() > 1 { made.push(l); continue }
+        let (i, body) = marks(l)
+        made.push(cut(l, 0, i))
+        if !all { if mark == "1. " { made.push("$n. ") } else { made.push(mark) } }
+        made.push(cut(l, body, l.len()))
+        n += 1
+    }
+    let old = cut(b.text, s, e)
+    if made == old { return }
+    let (caret, anchor) = (b.caret, b.anchor)
+    commit(mut b, s, e, made, .None)
+    let end = s + made.len()
+    if caret == anchor {
+        // The caret keeps its place in the words, counted from the end of the line.
+        let to = end - std.num.min(e - caret, made.len())
+        b.caret = to
+        b.anchor = to
+    } else {
+        b.anchor = s
+        b.caret = end
+    }
+}
+
+priv fn has_mark(line: str, mark: str) -> bool {
+    let (i, body) = marks(line)
+    let now = cut(line, i, body)
+    if mark == "1. " { let ln = classify(line, 0, line.len()); return ln.kind is .Ordered }
+    if mark == "- [ ] " { let ln = classify(line, 0, line.len()); return ln.kind is .Task(_) }
+    now == mark
+}
+
+/// Swaps the selected lines with the one above or below.
+pub fn Buffer.shift_lines(mut b: Buffer, up: bool) {
+    let (s, e) = touched(b)
+    let (caret, anchor) = (b.caret, b.anchor)
+    if up {
+        if s == 0 { return }
+        let from = line_start(b.text, s - 1)
+        let above = cut(b.text, from, s - 1)
+        commit(mut b, from, e, "${cut(b.text, s, e)}\n$above", .None)
+        b.caret = caret - above.len() - 1
+        b.anchor = anchor - above.len() - 1
+    } else {
+        if e >= b.text.len() { return }
+        let to = line_end(b.text, e + 1)
+        let below = cut(b.text, e + 1, to)
+        commit(mut b, s, to, "$below\n${cut(b.text, s, e)}", .None)
+        b.caret = caret + below.len() + 1
+        b.anchor = anchor + below.len() + 1
+    }
+}
+
+pub fn Buffer.drop_lines(mut b: Buffer) {
+    let (s, e) = touched(b)
+    let (from, to) = if e < b.text.len() { (s, e + 1) } else if s > 0 { (s - 1, e) } else { (s, e) }
+    if from == to { return }
+    commit(mut b, from, to, "", .None)
+    let at = if from == s { from } else { line_start(b.text, from) }
+    b.caret = at
+    b.anchor = at
+}
+
+/// Puts `before` and `after` around the selection and leaves the caret between them. What takes
+/// more than one line starts on a line of its own.
+pub fn Buffer.surround(mut b: Buffer, before: str, after: str) {
+    let (a, z) = b.range()
+    let inside = cut(b.text, a, z)
+    let lead = if after.contains("\n") && a > line_start(b.text, a) { "\n" } else { "" }
+    commit(mut b, a, z, "$lead$before$inside$after", .None)
+    let at = a + lead.len() + before.len() + inside.len()
+    b.caret = at
+    b.anchor = at
+}
+
+/// Adds the next numbered footnote at the caret and its words at the end of the note, where the caret goes.
+pub fn Buffer.footnote(mut b: Buffer) {
+    let n: u64 = 1
+    while b.text.contains("[^$n]") { n += 1 }
+    let at = b.range().1
+    let head = cut(b.text, 0, at)
+    let tail = cut(b.text, at, b.text.len())
+    let gap = if tail.ends_with("\n\n") || (tail.is_empty() && head.is_empty()) { "" } else if tail.ends_with("\n") { "\n" } else { "\n\n" }
+    // Footnotes already at the end stay together.
+    let lines = b.text.split("\n")
+    let last = ""
+    for l in lines { if !l.trim().is_empty() { last = l.clone() } }
+    if last.starts_with("[^") && last.contains("]:") { gap = if tail.ends_with("\n") { "" } else { "\n" } }
+    let next = "$head[^$n]$tail$gap[^$n]: "
+    commit(mut b, 0, b.text.len(), next, .None)
+    b.caret = b.text.len()
+    b.anchor = b.caret
+}
+
+/// What is being written at the caret that can be suggested, and where it starts.
+@derive(Copy, Eq, Show)
+pub enum Asking {
+    /// `[[no`
+    Name(u64)
+    /// `[[Note#he`: where the note's name starts, and where the heading does.
+    Part { name: u64, at: u64 }
+    /// `#ta`
+    Tag(u64)
+    /// `/co`
+    Slash(u64)
+}
+
+pub fn Buffer.asking(b: Buffer) -> Option<Asking> {
+    if b.link_query() is .Some(at) { return .Some(.Name(at)) }
+    if b.caret != b.anchor { return .None }
+    let s = line_start(b.text, b.caret)
+    // A heading of the note named in an open link.
+    let i = b.caret
+    let hash: Option<u64> = .None
+    while i >= s + 2 {
+        if at_text(b.text, i - 2, "[[") { if hash is .Some(h) { return .Some(.Part { name: i, at: h }) }; break }
+        let c = b.text.byte(i - 1)
+        if c == ']' || c == '|' { break }
+        if c == '#' { hash = .Some(i) }
+        i -= 1
+    }
+    i = b.caret
+    while i > s && is_tag_byte(b.text.byte(i - 1)) { i -= 1 }
+    if i > s && i < b.caret && b.text.byte(i - 1) == '#' && (i - 1 == s || is_space(b.text.byte(i - 2))) { return .Some(.Tag(i)) }
+    // A slash at the start of a line or after a space, and up to a few words.
+    i = b.caret
+    while i > s && b.caret - i < 40 {
+        let c = b.text.byte(i - 1)
+        if c == '/' { return if i - 1 == s || is_space(b.text.byte(i - 2)) { .Some(.Slash(i)) } else { .None } }
+        if !(is_word(c) || c == ' ' || c == '\'') { return .None }
+        i -= 1
+    }
+    .None
+}
+
+/// Where `name` stands in `line` as words of its own, outside any link.
+pub fn mentions(line: str, name: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if name.len() < 2 { return out }
+    let low = std.text.ascii_lower_str(line)
+    let want = std.text.ascii_lower_str(name)
+    if !low.contains(want) { return out }
+    let runs = parse_inline(line).runs
+    let at: u64 = 0
+    while find_at(low, want, at) is .Some(i) {
+        let end = i + want.len()
+        at = end
+        if (i > 0 && is_word(line.byte(i - 1))) || (end < line.len() && is_word(line.byte(end))) { continue }
+        let linked = false
+        for r in runs { if r.start < end && r.end > i && (r.flags & (LINK | CODE | TAG)) != 0 { linked = true } }
+        if !linked { out.push((i, end)) }
+    }
+    out
+}

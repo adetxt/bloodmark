@@ -1,0 +1,157 @@
+/// Edits to YAML that leave every other line alone: a note's properties, and a base's views.
+namespace bloodmark.core
+
+/// `value` as a YAML scalar. A word that would read back as something else is quoted.
+pub fn yaml_word(value: str) -> str {
+    if value.is_empty() { return "\"\"" }
+    let plain = value.trim() == value && !value.contains(": ") && !value.contains(" #") && !value.contains("\n") && !value.contains("\t") && !value.ends_with(":")
+    for bad in ["-", "?", ":", ",", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", "\"", "%", "@", "`"] { if value.starts_with(bad) { plain = false } }
+    if value.starts_with("-") && value.len() > 1 && value.byte(1) != ' ' && value.byte(1) != '-' { plain = !value.contains(": ") && !value.contains("\n") }
+    if value == "~" || std.text.ascii_lower_str(value) == "null" { plain = false }
+    if plain { return value.clone() }
+    let out = "\""
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\t", "\\t"))
+    out.push("\"")
+    out
+}
+
+priv fn spaces(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+/// Where the colon of member `key` is, if `line` starts it at `indent`.
+priv fn colon_of(line: str, indent: u64, key: str) -> Option<u64> {
+    if spaces(line) != indent { return .None }
+    let rest = cut(line, indent, line.len()).trim_end()
+    for form in [key.clone(), "\"$key\"", "'$key'"] {
+        if rest == "$form:" || rest.starts_with("$form: ") { return .Some(indent + form.len()) }
+    }
+    .None
+}
+
+priv fn starts_member(line: str, indent: u64, key: str) -> bool { colon_of(line, indent, key) is .Some(_) }
+
+/// The line after the member that starts at `at`: what it holds is indented further, or a list.
+priv fn member_end(lines: Vec<str>, at: u64, end: u64, indent: u64) -> u64 {
+    let z = at + 1
+    while z < end {
+        let l = lines[z]
+        let deep = spaces(l) > indent || (spaces(l) == indent && (cut(l, indent, l.len()) == "-" || cut(l, indent, l.len()).starts_with("- ")))
+        if !deep && !l.trim().is_empty() { break }
+        z += 1
+    }
+    while z > at + 1 && lines[z - 1].trim().is_empty() { z -= 1 }
+    z
+}
+
+priv fn splice_lines(lines: Vec<str>, a: u64, z: u64, put: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..a { out.push(lines[i].clone()) }
+    for p in put { out.push(p.clone()) }
+    for i in z..lines.len() { out.push(lines[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// The lines of a note that hold property `key`: the first, and the one after the last.
+priv fn prop_lines(lines: Vec<str>, key: str) -> Option<(u64, u64)> {
+    let end = closing(lines)
+    for i in 1..end { if starts_member(lines[i], 0, key) { return .Some((i, member_end(lines, i, end, 0))) } }
+    .None
+}
+
+/// The line that ends the properties, or 0 when there are none.
+priv fn closing(lines: Vec<str>) -> u64 {
+    if front_of(std.text.join(lines, "\n")) is .None { return 0 }
+    for i in 1..lines.len() { if lines[i].starts_with("---") && lines[i].trim() == "---" { return i } }
+    0
+}
+
+/// `next`, unless it differs from `text` in more than property `was`, now called `key`. YAML can
+/// be written in ways the edits here don't follow, and then nothing may change.
+priv fn checked(text: str, move next: str, was: str, key: str) -> Option<str> {
+    let (a, b) = (parse_note(text), parse_note(next))
+    if a.broken || b.broken { return .None }
+    for p in a.props { if p.key == was && !p.odd.is_empty() { return .None } }
+    let old = [p.clone() for p in a.props if p.key != was]
+    let new = [p.clone() for p in b.props if p.key != key]
+    if old != new || b.props.len() > new.len() + 1 { return .None }
+    .Some(move next)
+}
+
+/// `set_prop`, or `None` when that can't be done without harming the rest.
+pub fn put_prop(text: str, key: str, values: Vec<str>, list: bool) -> Option<str> {
+    let .Some(next) = checked(text, set_prop(text, key, values, list), key, key) else { return .None }
+    for p in parse_note(next).props { if p.key == key { return .Some(next) } }
+    .None
+}
+
+/// Calls property `key` `to`, leaving what it holds as it is.
+pub fn rename_prop(text: str, key: str, to: str) -> Option<str> {
+    let lines = text.split("\n")
+    let .Some(at) = prop_lines(lines, key) else { return .None }
+    let colon = colon_of(lines[at.0], 0, key) ?? 0
+    let line = "${yaml_word(to)}${cut(lines[at.0], colon, lines[at.0].len())}"
+    checked(text, splice_lines(lines, at.0, at.0 + 1, [line]), key, to)
+}
+
+/// Takes property `key` out, and the `---` lines with the last one.
+pub fn drop_prop(text: str, key: str) -> Option<str> {
+    let lines = text.split("\n")
+    let .Some(at) = prop_lines(lines, key) else { return .None }
+    let next = splice_lines(lines, at.0, at.1, [])
+    if front_of(next) is .Some(f) { if cut(next, f.open, f.close).trim().is_empty() { next = cut(next, f.end, next.len()) } }
+    checked(text, move next, key, key)
+}
+
+/// The lines property `key` is written on.
+pub fn prop_source(text: str, key: str) -> str {
+    let lines = text.split("\n")
+    if prop_lines(lines, key) is .Some(at) { "${std.text.join(lines.slice(at.0, at.1), "\n")}\n" } else { "" }
+}
+
+/// Sets property `key` of a note. No values leaves the property there but empty.
+pub fn set_prop(text: str, key: str, values: Vec<str>, list: bool) -> str {
+    let name = yaml_word(key)
+    let put: Vec<str> = []
+    if list && !values.is_empty() {
+        put.push("$name:")
+        for v in values { put.push("  - ${yaml_word(v)}") }
+    } else { put.push(if values.is_empty() || values[0].is_empty() { "$name:" } else { "$name: ${yaml_word(values[0])}" }) }
+    let lines = text.split("\n")
+    let end = closing(lines)
+    if end == 0 { return "---\n${std.text.join(put, "\n")}\n---\n$text" }
+    // A file with Windows line endings keeps them.
+    if lines[0].ends_with("\r") { put = ["$p\r" for p in put] }
+    if prop_lines(lines, key) is .Some(at) { return splice_lines(lines, at.0, at.1, put) }
+    splice_lines(lines, end, end, put)
+}
+
+/// Sets member `key` of view `at` in a base to `body`, the lines under it; no lines removes it.
+/// `None` when the file isn't laid out as Obsidian writes it.
+pub fn set_view(text: str, at: u64, key: str, body: Vec<str>) -> Option<str> {
+    let lines = text.split("\n")
+    let top = lines.len()
+    for i in 0..lines.len() { if starts_member(lines[i], 0, "views") { top = i; break } }
+    if top == lines.len() || lines[top].trim() != "views:" { return .None }
+    let stop = member_end(lines, top, lines.len(), 0)
+    let dash = if top + 1 < stop { spaces(lines[top + 1]) } else { return .None }
+    let starts: Vec<u64> = []
+    for i in top + 1..stop { if spaces(lines[i]) == dash && cut(lines[i], dash, lines[i].len()).starts_with("- ") { starts.push(i) } }
+    if at >= starts.len() { return .None }
+    let first = starts[at]
+    let last = if at + 1 < starts.len() { starts[at + 1] } else { stop }
+    let indent = dash + 2
+    let pad = ""
+    for _i in 0..indent { pad.push(" ") }
+    let put: Vec<str> = []
+    if !body.is_empty() {
+        put.push("$pad$key:")
+        for b in body { put.push("$pad  $b") }
+    }
+    // The first member shares its line with the dash, and is always the view's type.
+    for i in first + 1..last { if starts_member(lines[i], indent, key) { return .Some(splice_lines(lines, i, member_end(lines, i, last, indent), put)) } }
+    while last > first + 1 && lines[last - 1].trim().is_empty() { last -= 1 }
+    .Some(splice_lines(lines, last, last, put))
+}

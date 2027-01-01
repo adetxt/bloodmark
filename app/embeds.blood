@@ -1,0 +1,124 @@
+/// Notes shown inside other notes: `![[Note]]`, `![[Note#Heading]]` and `![[Note#^block]]`.
+namespace bloodmark.app
+
+/// Part of a note, laid out to stand inside another page.
+struct Embed {
+    path: str
+    sub: str
+    /// The note's name when all of it is shown, else empty.
+    title: str
+    text: str
+    note: bloodmark.core.Note
+    laid: Laid
+}
+
+const EMBED_PAD: f32 = 14.0
+const EMBED_TITLE: f32 = 32.0
+/// How many notes deep an embed may stand in others.
+const DEEPEST: u64 = 3
+
+/// How tall the words of an embed are, without the air a page has above and below them.
+fn Laid.inner(l: Laid) -> f32 { std.num.max<f32>(l.height - 200.0 - TOP, 24.0) }
+
+fn Embed.top(e: Embed) -> f32 { if e.title.is_empty() { 4.0 } else { 4.0 + EMBED_TITLE } }
+
+/// The part of a note a link names: a heading and what is under it, a `^block`, or all of it.
+fn part_of(text: str, sub: str) -> str {
+    if sub.is_empty() { return text.clone() }
+    if !sub.starts_with("^") { return under_heading(text, "#$sub") }
+    let note = bloodmark.core.parse_note(text)
+    for i in 0..note.lines.len() {
+        let ln = note.lines[i]
+        let line = bloodmark.core.cut(text, ln.start, ln.end).trim()
+        if !line.ends_with(sub) { continue }
+        // An id on a line of its own names the block above it.
+        let (a, z) = (i, i)
+        if line == sub {
+            while a > 0 && note.lines[a - 1].kind is .Blank { a -= 1 }
+            if a == 0 { return "" }
+            z = a - 1
+            a = z
+        }
+        if note.lines[a].kind is .Para || note.lines[a].kind is .Table || note.lines[a].kind is .Quote {
+            while a > 0 && (note.lines[a - 1].kind is .Para || note.lines[a - 1].kind is .Table || note.lines[a - 1].kind is .Quote || note.lines[a - 1].kind is .Callout) { a -= 1 }
+        }
+        return bloodmark.core.cut(text, note.lines[a].start, note.lines[z].end).replace(sub, "").trim()
+    }
+    ""
+}
+
+/// The note file a link shows when it is an embed, if it is one.
+fn State.embedded(s: State, l: bloodmark.core.Link, path: str) -> Option<u64> {
+    if !l.embed || l.target.contains("://") { return .None }
+    let file = if l.target.is_empty() { s.index.find_path(path)? } else { s.index.resolve(l.target, path)? }
+    if s.index.files[file].note { .Some(file) } else { .None }
+}
+
+/// Adds the parts of other notes that `text`, from the note at `path`, shows.
+priv fn add_embedded(s: State, text: str, path: str, depth: u64, mut out: Vec<(str, str)>) {
+    if depth >= DEEPEST || !text.contains("![") { return }
+    for r in bloodmark.core.parse_note(text).refs {
+        let .Some(f) = s.embedded(r.link, path) else { continue }
+        let part = part_of(s.index.texts[f], r.link.sub)
+        let from = s.index.files[f].path.clone()
+        add_embedded(s, part, from, depth + 1, mut out)
+        out.push((move part, move from))
+    }
+}
+
+/// Every text on screen with the note it comes from: open notes, cards, and what they embed.
+fn State.on_screen(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for t in s.visible() {
+        if s.canvas_tab(t) {
+            if s.desk_of(t) is .Some(d) { for b in d.bodies { if !b.text.is_empty() { out.push((b.text.clone(), b.path.clone())) } } }
+        } else if !s.base_tab(t) && !s.tabs[t].path.is_empty() { out.push((s.tabs[t].buf.text.clone(), s.tabs[t].path.clone())) }
+    }
+    if s.peek is .Some(p) { if s.index.find_path(p.path) is .Some(f) { out.push((part_of(s.index.texts[f], p.sub), p.path.clone())) } }
+    let more: Vec<(str, str)> = []
+    for o in out { add_embedded(s, o.0, o.1, 0, mut more) }
+    for m in more { out.push((m.0.clone(), m.1.clone())) }
+    out
+}
+
+/// The note a link leads to, shown in a small window at (`x`, `y`) of the pane.
+@derive(Eq, Show)
+pub struct Peek {
+    pub path: str
+    pub sub: str
+    pub x: f32
+    pub y: f32
+}
+
+fn State.peek_for(s: State, target: str, sub: str, from: str, x: f32, y: f32) -> Option<Peek> {
+    if target.contains("://") || sub.starts_with("[^") { return .None }
+    let file = if target.is_empty() { s.index.find_path(from)? } else { s.index.resolve(target, from)? }
+    if !s.index.files[file].note { return .None }
+    .Some(Peek { path: s.index.files[file].path.clone(), sub: sub.clone(), x, y })
+}
+
+/// Below the link when there is room, above it otherwise.
+fn peek_box(p: Peek, w: f32, h: f32) -> ui.Rect {
+    let (pw, ph) = (std.num.min<f32>(450.0, w - 16.0), std.num.min<f32>(360.0, h - 16.0))
+    let top = if p.y + 14.0 + ph <= h { p.y + 14.0 } else if p.y - 14.0 - ph >= 0.0 { p.y - 14.0 - ph } else { std.num.max<f32>(h - ph - 8.0, 0.0) }
+    ui.Rect.new(std.num.clamp<f32>(p.x - 60.0, 8.0, std.num.max<f32>(w - pw - 8.0, 8.0)), top, pw, ph)
+}
+
+fn draw_peek(s: State, mut v: ui.View<Msg>, look: Look, p: Peek, w: f32, h: f32) {
+    let .Some(f) = s.index.find_path(p.path) else { return }
+    let at = peek_box(p, w, h)
+    let text = part_of(s.index.texts[f], p.sub)
+    let note = bloodmark.core.parse_note(text)
+    let width = std.num.max<f32>(at.w - 48.0, 40.0)
+    let l = lay_in(text, note, .Reading, (1, 0), width, s, p.path, at.h, 1, { word, font => s.width_of(word, font) ?? v.measure_text(word, font) })
+    let card = v.style(ui.Style { clip_children: true, bg: .Some(look.bg), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.35 })
+    let whole = p.sub.is_empty()
+    v.stack("peek", ui.Box { pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("card", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: card }) { mut v =>
+            if whole { v.stack("name", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => paint_words(mut v, s.index.files[f].name, 24.0, 20.0, width, 30.0, ui.Font.sized(20.0, FACE_STRONG), look.text) } }
+            v.stack("words", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v => paint_note(mut v, s, look, l, text, note, Page { path: p.path.clone(), mode: .Reading, live: (1, 0), sel: (0, 0), x: 24.0, y: if whole { 34.0 } else { -4.0 }, k: 1.0, width, w: at.w, h: at.h }, []) }
+        }
+        v.on_click(.Follow { target: p.path.clone(), sub: p.sub.clone(), tab: false })
+        v.describe_click_label("Open ${s.index.files[f].name}")
+    }
+}

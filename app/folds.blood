@@ -1,0 +1,142 @@
+/// Folding: which lines have something under them, and which of those are folded.
+namespace bloodmark.app
+
+/// The folded lines of one note, by where each starts in `text`.
+pub struct Folds {
+    pub text: str
+    pub at: Vec<u64>
+}
+
+/// Whether a callout says it folds, and if so whether it starts folded: `[!note]-` or `[!note]+`.
+fn callout_sign(text: str, ln: bloodmark.core.Line) -> Option<bool> {
+    let close = bloodmark.core.find_at(text, "]", ln.text)?
+    if close + 1 >= ln.end { return .None }
+    match text.byte(close + 1) { '-' => .Some(true), '+' => .Some(false), _ => .None }
+}
+
+priv fn in_list(ln: bloodmark.core.Line) -> bool { ln.kind is .Bullet || ln.kind is .Ordered || ln.kind is .Task(_) }
+
+/// The line after everything that folds away under line `at`, or `at + 1` if nothing does.
+fn fold_end(text: str, note: bloodmark.core.Note, at: u64) -> u64 {
+    let ln = note.lines[at]
+    let n = note.lines.len()
+    let end = at + 1
+    if ln.kind is .Heading(level) {
+        while end < n { if note.lines[end].kind is .Heading(other) { if other <= level { break } }; end += 1 }
+        // Empty lines before the next heading stay, unless there is nothing else.
+        let full = end
+        while full > at + 1 && note.lines[full - 1].kind is .Blank { full -= 1 }
+        return full
+    }
+    if in_list(ln) {
+        while end < n && !(note.lines[end].kind is .Blank) && note.lines[end].indent > ln.indent { end += 1 }
+        return end
+    }
+    if ln.kind is .Callout && callout_sign(text, ln) is .Some(_) { while end < n && note.lines[end].kind is .Quote { end += 1 } }
+    end
+}
+
+/// Whether the line that starts at `start` is folded in the note at `path`, whose text is `text`.
+fn State.is_folded(s: State, path: str, text: str, start: u64, from_start: bool) -> bool {
+    let turned = if s.folds.get_view(path) is .Some(f) { f.at.contains(start) && f.text == text } else { false }
+    turned != from_start
+}
+
+fn toggle_fold(mut s: State, start: u64) {
+    let t = s.active
+    let path = s.tabs[t].path.clone()
+    let text = s.tabs[t].buf.text.clone()
+    let f = s.folds.remove(path) ?? Folds { text: text.clone(), at: [] }
+    let was = f.at.len()
+    let kept: Vec<u64> = [a for a in f.at if a != start]
+    if kept.len() == was { kept.push(start) }
+    s.folds.insert(path.clone(), Folds { text: move text, at: move kept })
+    leave_fold(mut s)
+}
+
+fn fold_all(mut s: State, on: bool) {
+    let t = s.active
+    let path = s.tabs[t].path.clone()
+    let text = s.tabs[t].buf.text.clone()
+    let at: Vec<u64> = []
+    let note = bloodmark.core.parse_note(text)
+    for i in 0..note.lines.len() {
+        let ln = note.lines[i]
+        if fold_end(text, note, i) == i + 1 { continue }
+        let shut = if ln.kind is .Callout { callout_sign(text, ln) ?? false } else { false }
+        if shut != on { at.push(ln.start) }
+    }
+    s.folds.insert(move path, Folds { text: move text, at: move at })
+    leave_fold(mut s)
+}
+
+/// Folds or unfolds the line with the caret, or the closest one above it that has something under it.
+fn fold_here(mut s: State) {
+    let text = s.tabs[s.active].buf.text.clone()
+    let caret = s.tabs[s.active].buf.caret
+    let note = bloodmark.core.parse_note(text)
+    let best: Option<u64> = .None
+    for i in 0..note.lines.len() {
+        if note.lines[i].start > caret { break }
+        let end = fold_end(text, note, i)
+        if end > i + 1 && caret <= note.lines[end - 1].end { best = .Some(note.lines[i].start) }
+    }
+    if best is .Some(b) { toggle_fold(mut s, b) }
+}
+
+/// Moves a caret that has just been folded away to the end of the line it is under.
+priv fn leave_fold(mut s: State) {
+    let t = s.active
+    let path = s.tabs[t].path.clone()
+    let caret = s.tabs[t].buf.caret
+    let note = bloodmark.core.parse_note(s.tabs[t].buf.text)
+    for i in 0..note.lines.len() {
+        let ln = note.lines[i]
+        if ln.start > caret { return }
+        if ln.kind is .Callout || !s.is_folded(path, s.tabs[t].buf.text, ln.start, false) { continue }
+        let end = fold_end(s.tabs[t].buf.text, note, i)
+        if end > i + 1 && caret > ln.end && caret <= note.lines[end - 1].end { s.tabs[t].buf.place(ln.end, false); return }
+    }
+}
+
+/// Follows edits: folded lines keep their place, and one the caret went into opens.
+fn State.sync_folds(mut s: State) {
+    if s.folds.is_empty() { return }
+    for t in s.visible() {
+        let path = s.tabs[t].path.clone()
+        let .Some(f) = s.folds.get_view(path) else { continue }
+        if f.at.is_empty() { continue }
+        let at = f.at.clone()
+        if f.text != s.tabs[t].buf.text { at = moved_lines(f.text, s.tabs[t].buf.text, f.at) }
+        if t == s.active {
+            let note = bloodmark.core.parse_note(s.tabs[t].buf.text)
+            let caret = s.tabs[t].buf.caret
+            let kept: Vec<u64> = []
+            for i in 0..note.lines.len() {
+                let ln = note.lines[i]
+                if !at.contains(ln.start) { continue }
+                let end = fold_end(s.tabs[t].buf.text, note, i)
+                if !(ln.kind is .Callout) && (end == i + 1 || (caret > ln.end && caret <= note.lines[end - 1].end)) { continue }
+                kept.push(ln.start)
+            }
+            at = move kept
+        }
+        let text = s.tabs[t].buf.text.clone()
+        s.folds.insert(move path, Folds { text: move text, at: move at })
+    }
+}
+
+/// Where the lines starting at `at` in `old` start in `new`. Lines that were changed away are left out.
+fn moved_lines(old: str, new: str, at: Vec<u64>) -> Vec<u64> {
+    let most = std.num.min(old.len(), new.len())
+    let head: u64 = 0
+    while head < most && old.byte(head) == new.byte(head) { head += 1 }
+    let tail: u64 = 0
+    while tail < most - head && old.byte(old.len() - 1 - tail) == new.byte(new.len() - 1 - tail) { tail += 1 }
+    let out: Vec<u64> = []
+    for a in at {
+        let to = if a <= head && a < new.len() && (a < head || old.byte(a) == new.byte(a)) { a } else if a + tail >= old.len() { a + new.len() - old.len() } else { continue }
+        if (to == 0 || new.byte(to - 1) == '\n') && !out.contains(to) { out.push(to) }
+    }
+    out
+}

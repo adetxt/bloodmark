@@ -1,0 +1,59 @@
+namespace bloodmark
+
+/// Listens until `news` says something changed, for at most `tries` twentieths of a second.
+fn hears(mut ears: watch.Watch, vault: str, news: News, tries: u64 = 100) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    for _ in 0..tries {
+        listen(mut ears, vault, news)
+        if news.stirred.swap(false, .AcqRel) { return true }
+        std.tasks.sleep(std.time.millis(50))?
+    }
+    false
+}
+
+/// Listens until nothing has changed for half a second.
+fn settles(mut ears: watch.Watch, vault: str, news: News) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let quiet: u64 = 0
+    for _ in 0..100 {
+        listen(mut ears, vault, news)
+        quiet = if news.stirred.swap(false, .AcqRel) { 0 } else { quiet + 1 }
+        if quiet == 10 { return }
+        std.tasks.sleep(std.time.millis(50))?
+    }
+}
+
+test "changes in the vault are heard, but not in Obsidian's own folder" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("bloodmark-listen")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let vault = "${temp.path()}/vault"
+        std.sys.Fs.make_dir_all("$vault/.obsidian")?
+        std.sys.Fs.make_dir_all("$vault/Folder")?
+        std.sys.write_text("$vault/Folder/A.md", "one")?
+        let ears = watch.Watch.open(hearing())?
+        defer watch.Watch.close(move ears)
+        let news = News.new()
+        settles(mut ears, vault, news)?
+        assert news.on.load(.Acquire)
+
+        std.sys.write_text("$vault/.obsidian/workspace.json", "{}")?
+        assert !hears(mut ears, vault, news, 10)?
+
+        std.sys.write_text("$vault/Folder/A.md", "two")?
+        assert hears(mut ears, vault, news)?
+        settles(mut ears, vault, news)?
+        std.sys.Fs.remove("$vault/Folder/A.md")?
+        assert hears(mut ears, vault, news)?
+
+        // The vault's folder is moved away and comes back.
+        std.sys.Fs.rename(vault, "${temp.path()}/away")?
+        assert hears(mut ears, vault, news)?
+        listen(mut ears, vault, news)
+        assert !news.on.load(.Acquire)
+        std.sys.Fs.rename("${temp.path()}/away", vault)?
+        assert hears(mut ears, vault, news)?
+        assert news.on.load(.Acquire)
+        settles(mut ears, vault, news)?
+        std.sys.write_text("$vault/B.md", "new")?
+        assert hears(mut ears, vault, news)?
+    }
+}

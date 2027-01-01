@@ -1,0 +1,56 @@
+namespace bloodmark.app
+
+priv fn with_plugin(source: str) -> State {
+    let s = State.new("/v")
+    let _ = s.index.put("A.md", "one two", 1)
+    let _ = s.index.put("B.md", "- [ ] pay rent\n- [x] done", 1)
+    s.index.link()
+    update(mut s, .Open { path: "A.md", tab: false })
+    s.config.ours.push(load_plugin("Test", source))
+    s
+}
+
+test "a plugin command shows in the palette and edits the note" {
+    let s = with_plugin("bloodmark.command('Shout', function(note) bloodmark.replace(note.text:upper()) end)")
+    assert s.config.ours[0].error == "" && s.config.ours[0].commands == ["Shout"]
+    update(mut s, .Show(.Palette))
+    update(mut s, .Query("Test: Shout"))
+    update(mut s, .Accept)
+    assert s.tabs[0].buf.text == "ONE TWO"
+    let _ = s.tabs[0].buf.undo()
+    assert s.tabs[0].buf.text == "one two"
+}
+
+test "a plugin can read every note and create one" {
+    let source = """
+bloodmark.command('Collect tasks', function(note, notes)
+  local found = {}
+  for _, n in ipairs(notes) do
+    for task in n.text:gmatch('%- %[ %] ([^\\n]+)') do found[#found + 1] = n.name .. ': ' .. task end
+  end
+  bloodmark.create('Tasks.md', table.concat(found, '\\n'))
+end)
+"""
+    let s = with_plugin(source)
+    run_plugin(mut s, 0, "Collect tasks")
+    assert s.jobs[s.jobs.len() - 1] == Job.Create { path: "Tasks.md", text: "B: pay rent" }
+}
+
+test "a plugin can't write outside the vault or to hidden files" {
+    for path in ["../x.md", "/etc/x.md", ".obsidian/x.md", "a/../../x.md", "x.json", "a//b.md"] {
+        let s = with_plugin("bloodmark.command('Go', function() bloodmark.create('$path', 'x') end)")
+        let n = s.jobs.len()
+        run_plugin(mut s, 0, "Go")
+        assert s.jobs.len() == n
+    }
+}
+
+test "a plugin that fails or never ends changes nothing" {
+    let s = with_plugin("bloodmark.command('Bad', function() bloodmark.replace('gone') error('boom') end)")
+    run_plugin(mut s, 0, "Bad")
+    assert s.tabs[0].buf.text == "one two" && s.notice.contains("boom")
+    let t = with_plugin("bloodmark.command('Loop', function() while true do end end)")
+    run_plugin(mut t, 0, "Loop")
+    assert t.notice.contains("stopped")
+    assert !load_plugin("Broken", "this is not lua").error.is_empty()
+}

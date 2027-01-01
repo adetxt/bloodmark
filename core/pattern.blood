@@ -1,0 +1,51 @@
+/// Regular expressions. Most run on an engine whose time grows with the text alone; those with
+/// lookahead, lookbehind or back-references need one that tries ways out, up to a limit.
+namespace bloodmark.core
+
+/// One of the two holds the pattern.
+pub struct Pattern {
+    priv quick: Vec<regex.Matcher>
+    priv full: Vec<regex.PcreMatcher>
+}
+
+/// The pattern needed more work than is allowed.
+@derive(Eq, Show)
+pub struct Slow {}
+
+pub fn Pattern.read(src: str, ignore: bool, lines: bool, dots: bool = false) -> Pattern fails { regex.Refused } {
+    if !regex.needs_pcre(src) {
+        let ways = "${if ignore { "i" } else { "" }}${if lines { "m" } else { "" }}${if dots { "s" } else { "" }}"
+        if (try regex.Matcher.compile(if ways.is_empty() { src.clone() } else { "(?$ways)$src" }, regex.CompileOptions {})) is .Ok(m) { return Pattern { quick: [move m], full: [] } }
+    }
+    Pattern { quick: [], full: [regex.compile_pcre_with(src, regex.PcreOptions { case_insensitive: ignore, multi_line: lines, dot_all: dots })?] }
+}
+
+pub fn Pattern.finds(p: Pattern, text: str) -> bool fails { Slow } {
+    if !p.quick.is_empty() { return regex.is_match(p.quick[0], text) }
+    p.full[0].try_is_match(std.bytes.of_str(text)) catch { regex.MatchLimitExceeded {} => fail Slow {} }
+}
+
+/// Every match from left to right, none overlapping, with up to nine groups each.
+pub fn Pattern.all(p: Pattern, text: str) -> Vec<Vec<Option<(u64, u64)>>> fails { Slow } {
+    let out: Vec<Vec<Option<(u64, u64)>>> = []
+    if !p.quick.is_empty() {
+        for c in p.quick[0].captures_all(text) {
+            let one: Vec<Option<(u64, u64)>> = []
+            for i in 0..10 { one.push(if c.get(i) is .Some(s) { .Some((s.lo, s.hi)) } else { .None }) }
+            out.push(move one)
+        }
+        return out
+    }
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at <= text.len() {
+        let got = p.full[0].try_captures_at(bytes, at) catch { regex.MatchLimitExceeded {} => fail Slow {} }
+        let .Some(groups) = got else { break }
+        let one: Vec<Option<(u64, u64)>> = []
+        for i in 0..std.num.min(groups.len(), 10) { one.push(if groups[i] is .Some(s) { .Some((s.lo, s.hi)) } else { .None }) }
+        let .Some(whole) = one[0] else { break }
+        out.push(move one)
+        if whole.1 > whole.0 { at = whole.1 } else if whole.1 >= text.len() { break } else { at = std.text.next_grapheme(text, whole.1) }
+    }
+    out
+}
