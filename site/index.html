@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodmark: a notes app that weighs less than a song</title>
+<meta name="description" content="A native Mac notes app for a folder of Markdown files. 6.7 MB, black and red, free and open source.">
+<link rel="canonical" href="https://bloodmark.pages.dev/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="bloodmark">
+<meta property="og:description" content="A notes app that weighs less than a song. Native on the Mac, 6.7 MB, free and open source.">
+<meta property="og:url" content="https://bloodmark.pages.dev/">
+<meta property="og:image" content="https://bloodmark.pages.dev/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="BLOODMARK stamped in red on black, beside a red bookmark">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="anton.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js");try{const t=localStorage.getItem("theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t}catch{}</script>
+<script src="page.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<header class="wrap">
+  <button class="ribbon toy" id="turn" type="button"><svg viewBox="0 0 66 206" aria-hidden="true"><path fill="currentColor" d="M0 0H66V195A11 11 0 0 1 44 195V176L33 164L0 188Z"/></svg><span>light</span></button>
+  <nav aria-label="bloodmark">
+    <a href="https://github.com/adetxt/bloodmark/blob/main/docs/manual.md">manual</a>
+    <a class="extra" href="https://github.com/adetxt/bloodmark">source</a>
+    <button class="toy" id="sound" type="button" aria-label="Turn sound on">unmute</button>
+  </nav>
+</header>
+<main id="main">
+  <div class="wrap sheet" id="sheet">
+    <h1 class="slab">BLOODMARK</h1>
+    <canvas id="drip" class="toy" aria-hidden="true"></canvas>
+    <div class="hero">
+      <p class="lead">A notes app for the Mac that weighs less than a song.</p>
+      <div>
+        <p>Point it at a folder of Markdown files and you get links, search, a graph, canvases and tables. The files stay plain text, so any editor can read them.</p>
+        <p class="hold"><a class="get" href="https://github.com/adetxt/bloodmark/releases/latest">Download for Mac</a></p>
+        <p class="small">A 4.4 MB zip. Needs Apple silicon and macOS 15 or later. Free, with the source under the MIT license.</p>
+      </div>
+    </div>
+    <picture id="note"><source media="(prefers-color-scheme:light)" srcset="note-light.webp"><img class="shot" src="note-dark.webp" width="1280" height="820" fetchpriority="high" alt="bloodmark with a note called Red ink open: properties, a checklist, and on the right the notes that link to it"></picture>
+  </div>
+
+  <section class="wrap" aria-labelledby="song">
+    <h2 id="song">Go on, weigh it</h2>
+    <p>The whole app is 6.7 MB, with its fonts, icons and a world map inside. A 4-minute song is 9.6 MB.</p>
+    <div class="toy">
+      <div class="picks" role="group" aria-label="What to weigh bloodmark against">
+        <button type="button" data-weigh="song" aria-pressed="true">a 4-minute song</button>
+        <button type="button" data-weigh="floppy" aria-pressed="false">add a floppy disk</button>
+        <button type="button" data-weigh="obsidian" aria-pressed="false">Obsidian</button>
+      </div>
+      <canvas id="scale" class="dots" role="img" aria-label="A balance scale with bloodmark on its left pan"></canvas>
+      <p class="say" id="weight" aria-live="polite"></p>
+    </div>
+    <table>
+      <caption>Measured on an M1 Pro</caption>
+      <thead><tr><td></td><th scope="col">bloodmark</th><th scope="col">Obsidian</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">App on disk</th><td>6.7 MB</td><td>504 MB</td></tr>
+        <tr><th scope="row">Window on screen <small>about a blink</small></th><td>0.3 s</td><td>0.5 to 1 s</td></tr>
+        <tr><th scope="row">Memory, 1,000 notes <small>two uncompressed 4K pictures</small></th><td>59 MB</td><td>270 to 280 MB</td></tr>
+        <tr><th scope="row">Memory, 10,000 notes <small>five of them</small></th><td>159 MB</td><td>430 to 440 MB</td></tr>
+        <tr><th scope="row">Power while idle, 10,000 notes <small>an eighth of one small red LED</small></th><td>5 mW</td><td>4 mW</td></tr>
+      </tbody>
+    </table>
+    <p>Obsidian does more: it also runs on Windows, Linux and phones, and has a large library of plugins.</p>
+    <details>
+      <summary>How this was measured</summary>
+      <p>On macOS 27 with 16 GB of memory, with made-up vaults of short notes, one note open and a window of 1280 × 820. Obsidian is version 1.16.2 without plugins. Its app carries code for both Intel and Apple chips; the Apple half alone would be about 290 MB.</p>
+      <p>Launches are of an app that was opened before. Power is what macOS counts for the app's own processes, without the display. The MP3 is at 320 kbit/s, and the LED runs on 20 mA at 2 V.</p>
+    </details>
+  </section>
+
+  <section class="wrap" aria-labelledby="links">
+    <h2 id="links">Rename a note and its links follow</h2>
+    <p>Every note keeps a list of the notes that mention it.<span class="toy"> Type a new name below, or pull the graph around.</span></p>
+    <div class="pair graph toy">
+      <canvas id="graph" role="img" aria-label="A graph of ten notes about printing. The list of mentions has the same notes as buttons."></canvas>
+      <div>
+        <label for="name">This note's name</label>
+        <input id="name" value="Red ink" maxlength="24" autocomplete="off" spellcheck="false">
+        <p class="small" id="count" aria-live="polite" style="margin:1.25rem 0 0"></p>
+        <ul id="mentions"></ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" aria-labelledby="maps">
+    <h2 id="maps">The world comes with it</h2>
+    <div class="pair atlas">
+      <div class="globe toy"><canvas id="globe" class="dots" role="img" aria-label="A globe with four places marked on it"></canvas><div id="tags" aria-hidden="true"></div></div>
+      <div>
+        <p>Give your notes a place and they turn up on a map. bloodmark draws it from outlines inside the app, so it works on a plane. There are no streets.</p>
+        <div class="toy">
+          <p>Spin it, or visit a note.</p>
+          <div class="picks" role="group" aria-label="Notes on the map" id="places"></div>
+          <p class="say" id="place" aria-live="polite"></p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" aria-labelledby="safe">
+    <h2 id="safe">Pull the plug on it</h2>
+    <p>Before bloodmark saves a note, it puts the new text somewhere safe. If the save is cut off, the text comes back the next time you open the vault.</p>
+    <div class="pair power toy">
+      <div>
+        <div class="desk" id="desk">
+          <label for="typed">A note, in the middle of a save</label>
+          <textarea id="typed" spellcheck="false">Batch seven is the first one that stays red after a week in the sun.</textarea>
+        </div>
+        <p class="say" id="power" aria-live="polite">Write something, then pull the plug.</p>
+        <button class="do" id="pull" type="button">Pull the plug</button>
+      </div>
+      <canvas id="plug" class="dots" aria-hidden="true"></canvas>
+    </div>
+    <p style="margin-top:2.5rem">If another program changed the file first, both versions are kept. Earlier versions stay for a week, and deleted notes go to <code>.trash</code> in the vault.</p>
+    <p>An Obsidian vault opens as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to <code>.obsidian</code>. Obsidian's plugins don't run here. The app stays offline unless you let canvases show web pages.</p>
+  </section>
+
+  <section class="wrap" aria-labelledby="inside">
+    <h2 id="inside">Also in the 6.7 MB</h2>
+    <dl>
+      <div><dt>Writing</dt><dd>Live preview, math, callouts, footnotes, Mermaid diagrams, and notes embedded in notes.</dd></div>
+      <div><dt>Search</dt><dd>Words, phrases, patterns, tags, tasks and properties.</dd></div>
+      <div><dt>Canvases and tables</dt><dd>Lay notes out on a board, or sort and filter them by their properties.</dd></div>
+      <div><dt>Files</dt><dd>PDFs, pictures, sound and video open in the app, and notes export to PDF.</dd></div>
+      <div><dt>Mentions you missed</dt><dd>Backlinks also show where a note is named but not linked yet.</dd></div>
+      <div><dt>Plugins in Lua</dt><dd>They work with your notes and can't reach the network or other programs.</dd></div>
+    </dl>
+  </section>
+
+  <section class="wrap" aria-labelledby="install">
+    <h2 id="install">Install it</h2>
+    <ol>
+      <li>Download the zip and unzip it.</li>
+      <li>Move <code>bloodmark.app</code> to your Applications folder and open it.</li>
+      <li>Apple hasn't notarized the app, so macOS blocks it the first time. In System Settings, under Privacy &amp; Security, click Open Anyway.</li>
+    </ol>
+    <p class="hold"><a class="get" href="https://github.com/adetxt/bloodmark/releases/latest">Download for Mac</a></p>
+  </section>
+</main>
+<footer class="wrap">
+  <a href="https://github.com/adetxt/bloodmark">Source on GitHub</a>
+  <a href="https://github.com/adetxt/bloodmark/blob/main/docs/manual.md">Manual</a>
+  <a href="https://github.com/adetxt/bloodmark/issues">Report a problem</a>
+  <p>Written in <a href="https://github.com/anomalyco/blood">Blood</a>. Set in OpenMono Kinky and Anton, under the SIL Open Font License (<a href="licenses/openmono.txt">OpenMono</a>, <a href="licenses/anton.txt">Anton</a>).</p>
+</footer>
+</body>
+</html>

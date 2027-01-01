@@ -1,0 +1,130 @@
+/* The looks are bloodmark's own, from app/theme.blood. */
+@font-face{font-family:Anton;src:url(anton.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Mono;src:url(mono.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Mono;src:url(mono-bold.woff2) format("woff2");font-weight:700;font-display:swap}
+:root{--bg:#0a0a0a;--card:#121211;--text:#f2f2f2;--muted:#a8a8a8;--line:#2a2a2a;--accent:#f4475f;--fill:#e62a45;--on:#0a0a0a;color-scheme:dark}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){--bg:#f4f3ef;--card:#fbfaf8;--text:#121212;--muted:#494845;--line:#d3d1ca;--accent:#b8142c;--fill:#c4162e;--on:#fffaf7;color-scheme:light}}
+:root[data-theme=light]{--bg:#f4f3ef;--card:#fbfaf8;--text:#121212;--muted:#494845;--line:#d3d1ca;--accent:#b8142c;--fill:#c4162e;--on:#fffaf7;color-scheme:light}
+/* Stamps lose ink along their top and bottom. */
+:root{--torn:polygon(0.00% 1.7px,1.56% 1.7px,1.56% 2.8px,3.12% 2.8px,3.12% 0.5px,4.69% 0.5px,4.69% 6.4px,6.25% 6.4px,6.25% 5.4px,7.81% 5.4px,7.81% 3.8px,9.38% 3.8px,9.38% 1.2px,10.94% 1.2px,10.94% 1.5px,12.50% 1.5px,12.50% 5.8px,14.06% 5.8px,14.06% 5.6px,15.62% 5.6px,15.62% 2.2px,17.19% 2.2px,17.19% 5.1px,18.75% 5.1px,18.75% 6.2px,20.31% 6.2px,20.31% 4.2px,21.88% 4.2px,21.88% 3.5px,23.44% 3.5px,23.44% 3.3px,25.00% 3.3px,25.00% 6.5px,26.56% 6.5px,26.56% 3.8px,28.12% 3.8px,28.12% 6.4px,29.69% 6.4px,29.69% 6.2px,31.25% 6.2px,31.25% 3.6px,32.81% 3.6px,32.81% 4.2px,34.38% 4.2px,34.38% 1.1px,35.94% 1.1px,35.94% 5.7px,37.50% 5.7px,37.50% 0.3px,39.06% 0.3px,39.06% 2.0px,40.62% 2.0px,40.62% 3.3px,42.19% 3.3px,42.19% 7.0px,43.75% 7.0px,43.75% 2.9px,45.31% 2.9px,45.31% 4.4px,46.88% 4.4px,46.88% 2.5px,48.44% 2.5px,48.44% 2.2px,50.00% 2.2px,50.00% 6.3px,51.56% 6.3px,51.56% 0.4px,53.12% 0.4px,53.12% 5.4px,54.69% 5.4px,54.69% 1.7px,56.25% 1.7px,56.25% 1.2px,57.81% 1.2px,57.81% 0.3px,59.38% 0.3px,59.38% 6.3px,60.94% 6.3px,60.94% 5.1px,62.50% 5.1px,62.50% 0.1px,64.06% 0.1px,64.06% 6.8px,65.62% 6.8px,65.62% 2.9px,67.19% 2.9px,67.19% 4.3px,68.75% 4.3px,68.75% 2.1px,70.31% 2.1px,70.31% 3.1px,71.88% 3.1px,71.88% 2.7px,73.44% 2.7px,73.44% 2.3px,75.00% 2.3px,75.00% 0.3px,76.56% 0.3px,76.56% 5.5px,78.12% 5.5px,78.12% 2.0px,79.69% 2.0px,79.69% 6.9px,81.25% 6.9px,81.25% 1.5px,82.81% 1.5px,82.81% 0.4px,84.38% 0.4px,84.38% 4.7px,85.94% 4.7px,85.94% 0.3px,87.50% 0.3px,87.50% 1.7px,89.06% 1.7px,89.06% 0.9px,90.62% 0.9px,90.62% 5.4px,92.19% 5.4px,92.19% 6.9px,93.75% 6.9px,93.75% 1.7px,95.31% 1.7px,95.31% 0.3px,96.88% 0.3px,96.88% 1.7px,98.44% 1.7px,98.44% 5.8px,100.00% 5.8px,100.00% calc(100% - 3.5px),98.44% calc(100% - 3.5px),98.44% calc(100% - 6.2px),96.88% calc(100% - 6.2px),96.88% calc(100% - 2.9px),95.31% calc(100% - 2.9px),95.31% calc(100% - 2.9px),93.75% calc(100% - 2.9px),93.75% calc(100% - 3.3px),92.19% calc(100% - 3.3px),92.19% calc(100% - 2.9px),90.62% calc(100% - 2.9px),90.62% calc(100% - 3.7px),89.06% calc(100% - 3.7px),89.06% calc(100% - 7.0px),87.50% calc(100% - 7.0px),87.50% calc(100% - 3.4px),85.94% calc(100% - 3.4px),85.94% calc(100% - 1.0px),84.38% calc(100% - 1.0px),84.38% calc(100% - 1.2px),82.81% calc(100% - 1.2px),82.81% calc(100% - 0.4px),81.25% calc(100% - 0.4px),81.25% calc(100% - 3.0px),79.69% calc(100% - 3.0px),79.69% calc(100% - 0.7px),78.12% calc(100% - 0.7px),78.12% calc(100% - 2.5px),76.56% calc(100% - 2.5px),76.56% calc(100% - 1.2px),75.00% calc(100% - 1.2px),75.00% calc(100% - 0.1px),73.44% calc(100% - 0.1px),73.44% calc(100% - 6.7px),71.88% calc(100% - 6.7px),71.88% calc(100% - 1.0px),70.31% calc(100% - 1.0px),70.31% calc(100% - 1.3px),68.75% calc(100% - 1.3px),68.75% calc(100% - 5.7px),67.19% calc(100% - 5.7px),67.19% calc(100% - 6.6px),65.62% calc(100% - 6.6px),65.62% calc(100% - 5.4px),64.06% calc(100% - 5.4px),64.06% calc(100% - 2.0px),62.50% calc(100% - 2.0px),62.50% calc(100% - 6.7px),60.94% calc(100% - 6.7px),60.94% calc(100% - 6.7px),59.38% calc(100% - 6.7px),59.38% calc(100% - 4.9px),57.81% calc(100% - 4.9px),57.81% calc(100% - 3.2px),56.25% calc(100% - 3.2px),56.25% calc(100% - 2.3px),54.69% calc(100% - 2.3px),54.69% calc(100% - 4.3px),53.12% calc(100% - 4.3px),53.12% calc(100% - 1.6px),51.56% calc(100% - 1.6px),51.56% calc(100% - 0.7px),50.00% calc(100% - 0.7px),50.00% calc(100% - 3.9px),48.44% calc(100% - 3.9px),48.44% calc(100% - 5.2px),46.88% calc(100% - 5.2px),46.88% calc(100% - 1.9px),45.31% calc(100% - 1.9px),45.31% calc(100% - 1.4px),43.75% calc(100% - 1.4px),43.75% calc(100% - 1.4px),42.19% calc(100% - 1.4px),42.19% calc(100% - 2.4px),40.62% calc(100% - 2.4px),40.62% calc(100% - 3.7px),39.06% calc(100% - 3.7px),39.06% calc(100% - 4.4px),37.50% calc(100% - 4.4px),37.50% calc(100% - 0.3px),35.94% calc(100% - 0.3px),35.94% calc(100% - 2.1px),34.38% calc(100% - 2.1px),34.38% calc(100% - 3.0px),32.81% calc(100% - 3.0px),32.81% calc(100% - 2.9px),31.25% calc(100% - 2.9px),31.25% calc(100% - 5.9px),29.69% calc(100% - 5.9px),29.69% calc(100% - 4.0px),28.12% calc(100% - 4.0px),28.12% calc(100% - 2.1px),26.56% calc(100% - 2.1px),26.56% calc(100% - 6.1px),25.00% calc(100% - 6.1px),25.00% calc(100% - 0.6px),23.44% calc(100% - 0.6px),23.44% calc(100% - 1.2px),21.88% calc(100% - 1.2px),21.88% calc(100% - 4.7px),20.31% calc(100% - 4.7px),20.31% calc(100% - 0.6px),18.75% calc(100% - 0.6px),18.75% calc(100% - 6.0px),17.19% calc(100% - 6.0px),17.19% calc(100% - 4.4px),15.62% calc(100% - 4.4px),15.62% calc(100% - 1.4px),14.06% calc(100% - 1.4px),14.06% calc(100% - 5.6px),12.50% calc(100% - 5.6px),12.50% calc(100% - 6.5px),10.94% calc(100% - 6.5px),10.94% calc(100% - 0.7px),9.38% calc(100% - 0.7px),9.38% calc(100% - 1.9px),7.81% calc(100% - 1.9px),7.81% calc(100% - 1.6px),6.25% calc(100% - 1.6px),6.25% calc(100% - 5.6px),4.69% calc(100% - 5.6px),4.69% calc(100% - 2.8px),3.12% calc(100% - 2.8px),3.12% calc(100% - 1.1px),1.56% calc(100% - 1.1px),1.56% calc(100% - 0.7px),0.00% calc(100% - 0.7px));--worn:polygon(0.00% 1.2px,7.14% 1.2px,7.14% 0.3px,14.29% 0.3px,14.29% 0.0px,21.43% 0.0px,21.43% 2.2px,28.57% 2.2px,28.57% 1.4px,35.71% 1.4px,35.71% 0.1px,42.86% 0.1px,42.86% 1.8px,50.00% 1.8px,50.00% 1.8px,57.14% 1.8px,57.14% 0.6px,64.29% 0.6px,64.29% 1.3px,71.43% 1.3px,71.43% 1.5px,78.57% 1.5px,78.57% 1.0px,85.71% 1.0px,85.71% 0.3px,92.86% 0.3px,92.86% 1.7px,100.00% 1.7px,100.00% calc(100% - 1.8px),92.86% calc(100% - 1.8px),92.86% calc(100% - 0.7px),85.71% calc(100% - 0.7px),85.71% calc(100% - 1.9px),78.57% calc(100% - 1.9px),78.57% calc(100% - 1.9px),71.43% calc(100% - 1.9px),71.43% calc(100% - 2.3px),64.29% calc(100% - 2.3px),64.29% calc(100% - 0.3px),57.14% calc(100% - 0.3px),57.14% calc(100% - 0.4px),50.00% calc(100% - 0.4px),50.00% calc(100% - 1.1px),42.86% calc(100% - 1.1px),42.86% calc(100% - 0.9px),35.71% calc(100% - 0.9px),35.71% calc(100% - 1.5px),28.57% calc(100% - 1.5px),28.57% calc(100% - 0.2px),21.43% calc(100% - 0.2px),21.43% calc(100% - 1.3px),14.29% calc(100% - 1.3px),14.29% calc(100% - 2.2px),7.14% calc(100% - 2.2px),7.14% calc(100% - 0.9px),0.00% calc(100% - 0.9px))}
+
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:400 1.0625rem/1.65 Mono,ui-monospace,Menlo,monospace;overflow-x:clip}
+.wrap{width:min(100% - 2.5rem,72rem);margin-inline:auto}
+a{color:var(--accent);text-underline-offset:.22em;text-decoration-thickness:1px}
+a:hover{text-decoration-thickness:3px}
+a:active{color:var(--text)}
+a,button,summary{cursor:pointer}
+button{font:inherit;color:inherit;background:none;border:0;padding:0}
+code{font:inherit;font-weight:700}
+:focus-visible{outline:3px solid var(--text);outline-offset:4px}
+h1,h2{font-family:Anton,Impact,sans-serif;font-weight:400;margin:0;text-wrap:balance}
+h2{font-size:clamp(2.25rem,6vw,4rem);line-height:1.1}
+h2+p{margin-top:1rem}
+p{margin:0 0 1.1em;max-width:62ch}
+canvas{display:block;width:100%}
+.dots{image-rendering:pixelated}
+.small{color:var(--muted);font-size:.95rem}
+section{padding-block:clamp(4.5rem,11vw,8.5rem) 0}
+.skip{position:absolute;left:5rem;top:-5rem;background:var(--text);color:var(--bg);padding:.75rem 1rem;z-index:4}
+.skip:focus{top:1rem}
+
+header{display:flex;align-items:flex-start;justify-content:space-between;min-height:5.5rem}
+header nav{display:flex;gap:1.5rem;padding-top:.9rem}
+header nav a,header nav button{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:44px;color:var(--text);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:.3em}
+header nav a:hover,header nav button:hover{text-decoration-thickness:3px;text-decoration-color:var(--fill)}
+header nav button:active{color:var(--accent)}
+/* The bookmark hangs from the top of the page. Pulling it lets the ink out. */
+.ribbon{display:flex;align-items:flex-start;gap:.75rem;min-height:5rem;min-width:44px}
+.ribbon svg{width:2.4rem;height:7.5rem;margin-top:-3.5rem;color:var(--fill);transition:transform .25s cubic-bezier(.3,1.6,.5,1)}
+.ribbon span{padding-top:1.35rem;text-decoration:underline;text-decoration-color:var(--fill);text-decoration-thickness:3px;text-underline-offset:.3em}
+.ribbon:hover svg{transform:translateY(.5rem)}
+.ribbon:active svg{transform:translateY(1.75rem)}
+
+.slab{position:relative;background:var(--fill);color:var(--on);clip-path:var(--torn);text-align:center;padding:.1em 0 .12em;font-size:min(18.6vw,15rem);line-height:1.12}
+.sheet{position:relative}
+#drip{position:absolute;left:0;top:0;pointer-events:none;z-index:1}
+.hero{display:grid;gap:2rem 4rem;padding-block:clamp(4.5rem,10vw,7.5rem) 4rem}
+.lead{font-size:clamp(1.35rem,3.2vw,2rem);line-height:1.35;margin:0;max-width:24ch;text-wrap:balance}
+.hero p:last-child{margin:0}
+.get{display:inline-block;background:var(--fill);color:var(--on);clip-path:var(--worn);font-weight:700;font-size:1.2rem;text-decoration:none;padding:1rem 1.6rem}
+.get:hover{background:var(--text);color:var(--bg)}
+.get:active{transform:translateY(2px)}
+/* clip-path would cut an outline off, so focus is drawn around the button's holder. */
+.hold{display:inline-block;margin:0 0 1rem}
+.hold:focus-within:has(:focus-visible){outline:3px solid var(--text);outline-offset:5px}
+.shot{display:block;width:100%;height:auto;border:1px solid var(--line)}
+
+/* Things to pick from look like the app's tabs: a rule below, red and worn under the one that's on. */
+.picks{display:flex;flex-wrap:wrap;gap:.25rem 1.5rem;margin:1.25rem 0 0;padding:0;list-style:none}
+.picks button{min-height:44px;min-width:44px;position:relative;color:var(--muted);text-align:left}
+.picks button::after{content:"";position:absolute;left:0;right:0;bottom:4px;height:1px;background:var(--muted)}
+.picks button:hover,.picks button[aria-pressed=true]{color:var(--text)}
+.picks button:hover::after{height:3px}
+.picks button[aria-pressed=true]::after{height:5px;background:var(--fill);clip-path:polygon(0 0,18% 0,18% 20%,41% 20%,41% 0,66% 0,66% 30%,100% 30%,100% 80%,73% 80%,73% 100%,37% 100%,37% 75%,0 75%)}
+.picks button:active{color:var(--accent)}
+.say{min-height:3.3em;margin:1rem 0 0}
+.js #scale{height:clamp(18.5rem,41vw,25rem);margin-top:1rem}
+
+table{border-collapse:collapse;width:100%;margin:3.5rem 0 1.5rem;text-align:left}
+caption{text-align:left;color:var(--muted);padding-bottom:.75rem}
+th,td{padding:.95rem 1rem .95rem 0;border-top:1px solid var(--line);vertical-align:top;font-weight:400}
+thead td,thead th{border:0;color:var(--muted);padding-block:.25rem}
+th small{display:block;color:var(--muted);font-size:.95rem}
+td{white-space:nowrap}
+td:nth-child(2){font-weight:700}
+summary{padding-block:.6rem;min-height:44px;width:fit-content;color:var(--muted)}
+summary:hover{color:var(--text)}
+
+.pair{display:grid;gap:1.5rem 3.5rem;margin-top:1.5rem}
+#graph{height:clamp(21rem,44vw,31rem)}
+#graph.on{cursor:grab}
+#graph.held{cursor:grabbing}
+label{display:block;color:var(--muted);margin-bottom:.4rem}
+input,textarea{width:100%;font:inherit;color:var(--text);background:var(--card);border:1px solid var(--muted);border-radius:0;padding:.6rem .8rem}
+#name{font-family:Anton,Impact,sans-serif;font-size:1.9rem;line-height:1.3}
+#mentions{list-style:none;margin:.5rem 0 0;padding:0;min-height:21rem}
+#mentions li{padding:.6rem 0;border-top:1px solid var(--line);color:var(--muted);font-size:.95rem}
+#mentions li:first-child{border:0}
+#mentions button{display:block;min-height:44px;color:var(--text);font-weight:700;font-size:1.0625rem}
+#mentions button:hover{text-decoration:underline;text-decoration-color:var(--fill);text-decoration-thickness:3px;text-underline-offset:.25em}
+#mentions button:active{color:var(--accent)}
+#mentions mark{background:none;color:var(--accent)}
+
+.globe{position:relative;max-width:31rem;width:100%;margin-inline:auto}
+#globe{aspect-ratio:1;touch-action:pan-y;cursor:grab}
+#globe:active{cursor:grabbing}
+#tags{position:absolute;inset:0;pointer-events:none}
+#tags span{position:absolute;left:0;top:0;white-space:nowrap;background:var(--bg);padding:0 .35rem;font-size:.9rem;line-height:1.5}
+#tags span.at{background:var(--fill);color:var(--on);font-weight:700}
+
+.desk{border:1px solid var(--muted);background:var(--card);padding:1rem;position:relative}
+#typed{display:block;border:0;background:none;min-height:11rem;resize:none;padding:.25rem}
+.desk.off{background:#000}
+.desk.off label,.desk.off textarea{visibility:hidden}
+.js #plug{height:21rem;touch-action:pan-y;cursor:grab}
+.do{margin-top:.75rem;min-height:44px;padding:.6rem 1.1rem;border:1px solid var(--text);font-weight:700}
+.do:hover{background:var(--text);color:var(--bg)}
+.do:active{transform:translateY(2px)}
+
+dl{margin:2.5rem 0 0;display:grid;gap:1.75rem 4rem}
+dt{font-weight:700}
+dd{margin:0;color:var(--muted);max-width:52ch}
+ol{padding-left:1.6rem;margin:2rem 0 2.25rem;max-width:62ch}
+ol li{padding-left:.4rem;margin-bottom:.8rem}
+ol li::marker{color:var(--accent);font-weight:700}
+footer{margin-top:clamp(4.5rem,11vw,8.5rem);border-top:1px solid var(--line);padding-block:2rem 3rem;color:var(--muted);font-size:.95rem}
+footer a{display:inline-block;padding-block:.6rem;margin-right:1.5rem}
+footer p a{padding:0;margin:0}
+#pour{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:5}
+/* Toys need scripts. Without them, only the words show. */
+html:not(.js) .toy{display:none}
+
+@media (min-width:46rem){.hero{grid-template-columns:1fr 1fr;align-items:start}dl{grid-template-columns:1fr 1fr}}
+@media (min-width:56rem){.graph{grid-template-columns:7fr 5fr}.atlas{grid-template-columns:5fr 6fr;align-items:center}.power{grid-template-columns:7fr 5fr}.js #plug{margin-left:-3.5rem;width:calc(100% + 3.5rem)}}
+/* On a phone the whole window would be too small to read, so the picture shows its middle. */
+@media (max-width:36rem){body{font-size:1rem}table{font-size:.875rem}th,td{padding-right:.5rem}th:last-child,td:last-child{padding-right:0}th small{font-size:.8125rem}td{white-space:normal}.shot{aspect-ratio:4/5;object-fit:cover;object-position:44% 0}header nav{gap:1rem}#mentions{min-height:0}}
+@media (max-width:25rem){header nav .extra{display:none}}
+@media (prefers-reduced-motion:no-preference){.js .slab{animation:stamp .38s cubic-bezier(.5,0,.9,.5) both}@keyframes stamp{from{transform:scale(1.22) rotate(-1.5deg);opacity:0}70%{opacity:1}to{transform:none}}}
+@media (prefers-reduced-motion:reduce){.ribbon svg{transition:none}}
