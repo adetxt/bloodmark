@@ -12,7 +12,7 @@ pub enum LeftPane { Files, Search, Tags, Marks }
 pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing }
 
 @derive(Copy, Eq, Show)
-pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict }
+pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict, About }
 
 @derive(Eq, Show)
 pub enum Job {
@@ -30,6 +30,8 @@ pub enum Job {
     /// Puts files into the vault and links them in the open note, or asks which ones when there are none.
     Attach { files: Vec<str> }
     OpenUrl { url: str }
+    /// Puts the downloaded bloodmark in place of this one and starts it.
+    Swap
     /// Shows an attachment in Finder.
     Reveal { path: str }
     /// Opens a note picked by chance.
@@ -302,6 +304,7 @@ pub struct State {
     pub found: Vec<Found>
     pub notice: str
     pub notice_age: u64
+    pub updates: Updates
     pub dark: bool
     pub compose: str
     pub config: Config
@@ -433,6 +436,13 @@ pub enum Msg {
     Daily
     SaveNow
     Theme
+    /// Opens the page of the newest release.
+    GetUpdate
+    HomePage
+    /// Downloads the newest release, stops that, or changes over to it.
+    Update(UpdateMsg)
+    /// Opens the dialog about bloodmark, and looks for a newer version if `check`.
+    About { check: bool }
     Tick
     Pasted(str)
     Notice(str)
@@ -515,7 +525,7 @@ pub fn State.new(vault: str) -> State {
         left_pane: .Files, right_pane: .Backlinks, open_folders: Set.new(), modal: .None, subject: "", query: "", pick: 0
         find: Find {}, menu: .None, drag: .None, folders: [], charts: Map.new(), charts_seen: ("", false), pour: .None, pours: false, widths: [], widths_seen: []
         map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], conflicts: [], clash: .None, keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
-        search: "", hits: [], found: [], notice: "", notice_age: 0, dark: true, compose: "", config: Config {}
+        search: "", hits: [], found: [], notice: "", notice_age: 0, updates: Updates {}, dark: true, compose: "", config: Config {}
         jobs: [], graph: Graph.new(), local: Graph.small(), graph_seen: 0, local_seen: 0, ticks: 0, dragging: false, ready: false, reading: false, retry: 0, watched: false, stirred: false, epoch: 0, hush: std.u64.MAX, today: 0, month: 0, rev: 0
     }
 }
@@ -855,6 +865,8 @@ pub fn run_command(mut s: State, name: str) {
             show(mut s, .Extract)
             s.query = name_from(bloodmark.core.cut(s.tabs[s.active].buf.text, a, z))
         }
+        "About bloodmark" => about(mut s, false)
+        "Check for updates" => check_updates(mut s)
         "Open random note" => s.jobs.push(.Random)
         "Reveal current file in navigation" => { let folder = bloodmark.core.folder_of(s.tabs[s.active].path); show_folder(mut s, folder); update(mut s, .ShowLeft(.Files)) }
         "Zoom in" => { for z in ZOOMS { if z > s.prefs.zoom { s.prefs.zoom = z; return } } }
@@ -1142,6 +1154,7 @@ priv fn close_tab(mut s: State, at: u64) {
 
 priv fn tick(mut s: State) {
     s.ticks += 1
+    updates_due(mut s)
     if !s.notice.is_empty() {
         s.notice_age += 1
         if s.notice_age > 4 { s.notice = "" }
@@ -1365,6 +1378,10 @@ fn act_on(mut s: State, move msg: Msg) {
         .Hush => s.hush = s.tabs[s.active].buf.asking().map() { move a => asked_from(a) } ?? std.u64.MAX
         .SaveNow => s.flush_all()
         .Theme => { let to = !s.aims_dark(); turn_to(mut s, to) }
+        .Update(what) => on_update(mut s, what)
+        .HomePage => s.jobs.push(.OpenUrl { url: HOME_PAGE.clone() })
+        .About { check } => about(mut s, check)
+        .GetUpdate => s.jobs.push(.OpenUrl { url: LATEST.clone() })
         .Tick => tick(mut s)
         .Pasted(text) => {
             if std.mem.take(mut s.pasting) { paste_props(mut s, text); return }

@@ -56,6 +56,10 @@ pub enum Errand {
     Site { url: str }
     /// A sound from `from` seconds on, as a file of its own.
     Cut { path: str, from: f64 }
+    /// The newest release of bloodmark.
+    Release
+    /// Checks and unpacks the downloaded bloodmark `version` in folder `dir`.
+    Unpack { version: str, dir: str }
 }
 
 pub struct Fetched {
@@ -66,6 +70,10 @@ pub struct Fetched {
     pub h: u64 = 0
     pub rgba: Vec<u8> = []
     pub cut: str = ""
+    /// The newest version, empty when it couldn't be found out. `None` for every other errand.
+    pub release: Option<str> = .None
+    /// What is wrong with the download, or empty. `None` for every other errand.
+    pub unpacked: Option<str> = .None
 }
 
 /// Under what name a page's picture is kept. No vault path holds a line break.
@@ -141,6 +149,8 @@ pub fn State.pages_on_screen(s: State) -> Vec<(str, u64)> {
 /// The next thing to have done, or `None` when all is there.
 pub fn State.errand(s: State) -> Option<Errand> {
     if s.tune.on && s.tune.file.is_empty() { return .Some(.Cut { path: s.tune.path.clone(), from: s.tune.from }) }
+    if s.updates.asking { return .Some(.Release) }
+    if s.updates.step == .Unpacking { return .Some(.Unpack { version: s.updates.newer.clone(), dir: s.updates.dir.clone() }) }
     for p in s.pages_on_screen() {
         if s.pictures.contains(page_key(p.0, p.1)) { continue }
         // Past the end, or known not to work.
@@ -165,6 +175,8 @@ pub fn State.errand(s: State) -> Option<Errand> {
 
 /// Takes in what an errand brought back, all but the picture itself.
 pub fn State.fetched(mut s: State, f: Fetched) {
+    if f.unpacked is .Some(why) { if why.is_empty() { s.updates.step = .Ready } else { update_failed(mut s, why) }; return }
+    if f.release is .Some(v) { heard_release(mut s, v); return }
     if !f.cut.is_empty() {
         // The sound may have been stopped or moved on since.
         if s.tune.on && s.tune.path == f.path && s.tune.file.is_empty() { s.tune.file = f.cut.clone(); s.tune.turn += 1 }
@@ -248,6 +260,8 @@ pub fn fetch(errand: Errand, vault: str, room: str, mark: str, mut last: OpenPap
             }
             out
         }
+        .Unpack { version, dir } => Fetched { path: "", unpacked: .Some(unpack_update(version, dir)) }
+        .Release => Fetched { path: "", release: .Some(ask_release()) }
         .Facts { path } => {
             let out = Fetched { path: path.clone() }
             let ask = std.sys.command("/usr/bin/afinfo")

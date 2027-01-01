@@ -1,0 +1,13 @@
+/// bloodmark's own items in the app menu, which `mac/menu.m` adds.
+namespace bloodmark
+
+extern service AppMenu {
+    /// Adds the items. Returns false while there is no menu yet.
+    fn add() -> bool = "bloodmark_menu_add"
+    fn take() -> u32 = "bloodmark_menu_take"
+}
+
+/// What was picked in the app menu since the last time.
+fn menu_pick() -> Option<bloodmark.app.Msg> needs { AppMenu } {
+    match AppMenu.take() { 1 => .Some(.About { check: false }), 2 => .Some(.About { check: true }), _ => .None }
+}

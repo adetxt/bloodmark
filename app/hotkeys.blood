@@ -10,7 +10,7 @@ pub struct KeyChoice {
 }
 
 /// Every command: its name, Obsidian's id for it, and its usual keys as `cmd shift f`.
-pub const COMMANDS: [(str, str, str); 94] = [
+pub const COMMANDS: [(str, str, str); 96] = [
     ("Open quick switcher", "switcher:open", "cmd o"),
     ("Open command palette", "command-palette:open", "cmd p"),
     ("Open settings", "app:open-settings", "cmd ,"),
@@ -105,6 +105,8 @@ pub const COMMANDS: [(str, str, str); 94] = [
     ("Zoom in", "window:zoom-in", "cmd ="),
     ("Zoom out", "window:zoom-out", "cmd -"),
     ("Reset zoom", "window:reset-zoom", "cmd 0"),
+    ("About bloodmark", "bloodmark:about", ""),
+    ("Check for updates", "bloodmark:check-updates", ""),
 ]
 
 /// Search plugins that open a box over the window. Their keys open bloodmark's own instead.

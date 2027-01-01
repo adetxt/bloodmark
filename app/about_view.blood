@@ -1,0 +1,56 @@
+/// The dialog about bloodmark: its version, and a newer one on its way.
+namespace bloodmark.app
+
+const HOME_PAGE: str = "https://github.com/adetxt/bloodmark"
+const BAR_W: f32 = 320.0
+
+/// What there is to say about updates.
+fn Updates.words(u: Updates) -> str {
+    if !u.trouble.is_empty() { return soft(u.trouble) }
+    if u.asking { return "checking for updates" }
+    match u.step {
+        .Loading => if u.total == 0 { "downloading ${u.newer}" } else { "downloading ${u.newer}, ${megabytes(u.got)} of ${megabytes(u.total)} MB" }
+        .Unpacking => "checking the download"
+        .Ready => "${u.newer} is ready"
+        .None => if u.newer.is_empty() { u.found.clone() } else { "${u.newer} is out" }
+    }
+}
+
+/// The same for the dock, in fewer words.
+fn Updates.short(u: Updates) -> str {
+    match u.step { .Loading => "${u.newer}, ${u.percent()}%", .Unpacking => "checking", .Ready => "${u.newer} is ready", .None => "${u.newer} is out" }
+}
+
+fn about_card(s: State, mut v: ui.View<Msg>, look: Look) {
+    let u: view Updates = s.updates
+    v.col("about", ui.Box { w: .Fixed(536.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 20.0) }) { mut v =>
+        logo(mut v, "logo", 72.0, look.fill)
+        label(mut v, "name", "BLOODMARK", 30.0, FACE_POSTER, look.text)
+        label(mut v, "version", if u.own.is_empty() { "run from source" } else { "version ${u.own}" }, 13.5, FACE_TEXT, look.text)
+        v.row("found", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center }) { mut v =>
+            label(mut v, "t", u.words(), 12.5, FACE_TEXT, if !u.trouble.is_empty() { look.bad } else if u.newer.is_empty() { look.faint } else { look.text })
+            // Told once, not at every step of the download.
+            if u.step != .Loading { v.describe_live_polite() }
+        }
+        // Its room is kept, so that the buttons don't move while they are used.
+        v.stack("bar", ui.Box { w: .Fixed(BAR_W), h: .Fixed(8.0) }) { mut v =>
+            if u.step == .Loading || u.step == .Unpacking {
+                paint_box(mut v, 0.0, 3.0, BAR_W, 2.0, look.line, 0.0)
+                let far = if u.step == .Unpacking { BAR_W } else { BAR_W * u.percent().to_f32() / 100.0 }
+                if far >= 1.0 { stamp(mut v, 0.0, 1.0, far, 6.0, look.fill) }
+            }
+        }
+        v.row("acts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            let quiet = v.style(ui.Style { bg: .Some(look.hover), color: .Some(look.text), radius: 2.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(13.0, FACE_TEXT) })
+            let loud = v.style(ui.Style { bg: .Some(look.fill), color: .Some(look.on_fill), radius: 2.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font.sized(13.0, FACE_TEXT) })
+            match u.step {
+                .Loading => v.button_styled("stop", "cancel", quiet, .Update(.Stop))
+                .Unpacking => {}
+                .Ready => v.button_styled("restart", "restart to update", loud, .Update(.Restart))
+                .None => if u.newer.is_empty() { v.button_styled("check", "check for updates", quiet, .About { check: true }) } else { v.button_styled("get", if u.trouble.is_empty() { "download" } else { "try again" }, loud, .Update(.Get)) }
+            }
+            if u.newer.is_empty() { v.button_styled("home", "website", quiet, .HomePage) } else { v.button_styled("page", "release page", quiet, .GetUpdate) }
+            v.button_styled("close", "close", quiet, .Dismiss)
+        }
+    }
+}

@@ -39,6 +39,7 @@ fn on_settings(mut s: State, move what: SettingsMsg) {
                 }
                 "history" => s.prefs.history = to == "on"
                 "web" => s.prefs.web = to == "on"
+                "updates" => s.prefs.updates = to == "on"
                 "narrow" => s.prefs.narrow = to == "on"
                 _ => {}
             }
@@ -113,6 +114,7 @@ fn settings_card(s: State, mut v: ui.View<Msg>, look: Look, tall: f32) {
     if s.settings == .General {
         // A small or zoomed window shows part of the list.
         v.scroll("general", ui.Box { w: .Fixed(536.0), h: .Fixed(std.num.clamp<f32>(v.vp().h - 224.0, 190.0, 612.0)), gap: 8.0 }) { mut v =>
+            setting(mut v, look, "updates", "Check for updates", "Asks GitHub once a day while this vault is open.", if s.prefs.updates { "on" } else { "off" }, [("on", "On"), ("off", "Off")])
             setting(mut v, look, "css", "Colors", "Blood, or the theme this vault has in Obsidian.", s.prefs.css, [("", "Blood"), (VAULT_THEME.clone(), "The vault's")])
             setting(mut v, look, "theme", "Light or dark", "Used each time you open this vault.", if s.aims_dark() { "dark" } else { "light" }, [("dark", "Dark"), ("light", "Light")])
             setting(mut v, look, "zoom", "Zoom", "⌘+ and ⌘− do the same.", "${s.prefs.zoom}", [("90", "90%"), ("100", "100%"), ("125", "125%"), ("150", "150%")])
