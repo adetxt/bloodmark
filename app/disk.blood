@@ -1,5 +1,5 @@
-/// The vault on disk. Nothing here overwrites a file that changed since it was read, and
-/// nothing deletes: removed notes move to `.trash`.
+/// The vault on disk. A file that changed since it was read is merged with, never overwritten, and
+/// nothing deletes a note: removed ones move to `.trash`.
 namespace bloodmark.app
 
 /// One file seen by `look`. `text` is empty and `fresh` false when it hasn't changed.
@@ -30,6 +30,8 @@ pub struct Sight {
     /// The vault could not be read, so `files` says nothing.
     pub failed: bool
     pub config: Option<Config>
+    /// Texts waiting for the user to pick, by their paths in `CONFLICTS`.
+    pub conflicts: Vec<str> = []
 }
 
 /// Settings read from Obsidian's own files. bloodmark never writes them.
@@ -124,6 +126,7 @@ priv fn walk(ask: Ask, mut out: Sight) needs { std.sys.Fs } fails { std.sys.IoEr
             out.files.push(Seen { path: move path, modified: at, text: move text, fresh: true })
         }
     }
+    list_conflicts(ask.vault, mut out.conflicts) catch { std.sys.IoError { path, .. } => out.trouble = "Couldn't read $path" }
 }
 
 /// Reads what changed in the vault. Touches no state, so it can run on another thread.
@@ -141,7 +144,7 @@ pub fn look(ask: Ask) -> Sight needs { std.sys.Fs } {
 
 /// Takes an answer from `look` into the index. Returns how many files changed.
 pub fn absorb(mut s: State, move seen: Sight) -> u64 {
-    let Sight { files, folders, trouble, failed, config, .. } = move seen
+    let Sight { files, folders, trouble, failed, config, conflicts, .. } = move seen
     if !trouble.is_empty() { say(mut s, trouble) }
     if failed { return 0 }
     let found: Set<str> = Set.new()
@@ -180,6 +183,10 @@ pub fn absorb(mut s: State, move seen: Sight) -> u64 {
     folders.sort()
     if folders != s.folders {
         s.folders = move folders
+        changed += 1
+    }
+    if conflicts != s.conflicts {
+        s.conflicts = move conflicts
         changed += 1
     }
     changed + gone
@@ -333,13 +340,15 @@ fn overwrite(full: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError 
 
 /// Marks a note as unsaved again after a failed write, reopening it if its tab was closed.
 priv fn unsaved(mut s: State, path: str, text: str, base: str) {
+    let open = false
     for t in mut s.tabs {
-        if t.path == path {
-            t.base = base.clone()
-            t.idle = 0
-            return
-        }
+        if t.path != path { continue }
+        open = true
+        // A tab with other text isn't made from `base`, and saving it as if it were would undo
+        // what someone else wrote.
+        if t.shows(path, text) { t.base = base.clone(); t.idle = 0 }
     }
+    if open { return }
     let t = Tab.empty()
     t.path = path.clone()
     t.buf = bloodmark.core.Buffer.new(text.clone())
@@ -347,12 +356,16 @@ priv fn unsaved(mut s: State, path: str, text: str, base: str) {
     s.tabs.push(move t)
 }
 
+/// Writes `text`, which was made from `base`. If the file holds something else by now, the two are
+/// merged, or `text` is set aside when both changed the same lines.
 pub fn save(mut s: State, path: str, text: str, base: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     // Nothing here ever makes text for a picture or a PDF, so this would be a mistake.
     if !bloodmark.core.is_text_path(path) { return }
     s.epoch += 1
     let _ = s.unsafe_paths.insert(path.clone())
-    errdefer unsaved(mut s, path, text, base)
+    // What to write and what it was made from. After a merge that is the merged text and the disk's.
+    let (next, was) = (text.clone(), base.clone())
+    errdefer unsaved(mut s, path, next, was)
     let full = "${s.vault}/$path"
     let earlier = kept(s, path)
     // Until the file has been read, `base` is the best guess at what it holds.
@@ -365,26 +378,28 @@ pub fn save(mut s: State, path: str, text: str, base: str) needs { std.sys.Fs } 
         if !ours && earlier is .Some(k) { ours = is_ours(disk, k) }
         if !ours {
             let now = disk.to_str()?
-            let copy = unused(s.vault, path, "bloodmark conflict")?
-            std.sys.Fs.write_atomic("${s.vault}/$copy", std.bytes.of_str(text))?
-            for t in mut s.tabs {
-                if t.path == path {
-                    t.buf = bloodmark.core.Buffer.new(now.clone())
-                    t.base = now.clone()
-                }
+            let mine = latest(s, path, text)
+            if join_edits(path, base, mine, now) is .Some(both) {
+                retext(mut s, path, text, both)
+                next = both.clone()
+                was = now.clone()
+                safe = keep(s, path, next, disk)
+                say(mut s, "$path changed on disk. Your edits are merged with it")
+            } else {
+                set_aside(mut s, path, mine)?
+                retext(mut s, path, text, now)
+                forget(mut s, path)
+                refresh(mut s, path)?
+                say(mut s, "$path changed on disk in the same place. Press Compare to pick a version")
+                return
             }
-            forget(mut s, path)
-            refresh(mut s, copy)?
-            refresh(mut s, path)?
-            say(mut s, "$path changed on disk. Your edits are in $copy")
-            return
         }
-        if disk != std.bytes.of_str(text) { if (try disk.to_str()) is .Ok(was) { keep_version(mut s, path, was) } }
-        if safe && disk != std.bytes.of_str(base) { safe = keep(s, path, text, disk) }
+        if disk != std.bytes.of_str(next) { if (try disk.to_str()) is .Ok(gone) { keep_version(mut s, path, gone) } }
+        if safe && disk != std.bytes.of_str(was) { safe = keep(s, path, next, disk) }
     }
     std.sys.Fs.make_dir_all("${s.vault}/${bloodmark.core.folder_of(path)}")?
     // With no safety copy, keeping the text whole matters more than the creation date.
-    if old && safe { overwrite(full, text)? } else { std.sys.Fs.write_atomic(full, std.bytes.of_str(text))? }
+    if old && safe { overwrite(full, next)? } else { std.sys.Fs.write_atomic(full, std.bytes.of_str(next))? }
     forget(mut s, path)
     refresh(mut s, path)?
 }
@@ -425,6 +440,7 @@ pub fn rename(mut s: State, source: str, target: str) needs { std.sys.Fs } fails
     std.sys.Fs.rename(old_full, new_full)?
     let had: Vec<str> = [f.path.clone() for f in s.index.files if bloodmark.core.inside(f.path, source)]
     for p in had { move_versions(s, p, moved(p, source, target)) catch { std.sys.IoError { .. } => say(mut s, "The earlier versions of ${bare_name(p)} couldn't follow it") } }
+    move_conflicts(mut s, source, target) catch { std.sys.IoError { .. } => say(mut s, "A version of ${bare_name(source)} to compare couldn't follow it") }
     for t in mut s.tabs {
         t.path = moved(t.path, source, target)
         for i in 0..t.back.len() { t.back[i] = moved(t.back[i], source, target) }
@@ -547,6 +563,7 @@ pub fn trash(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.rename("${s.vault}/$path", "${s.vault}/$to")?
     for i in 0..s.tabs.len() { if bloodmark.core.inside(s.tabs[i].path, path) { s.tabs[i] = Tab.empty() } }
     let _ = scan(mut s)?
+    trash_conflicts(mut s, path)?
     say(mut s, "Moved $leaf to .trash")
 }
 

@@ -12,12 +12,12 @@ pub enum LeftPane { Files, Search, Tags, Marks }
 pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing }
 
 @derive(Copy, Eq, Show)
-pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight }
+pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict }
 
 @derive(Eq, Show)
 pub enum Job {
     /// Write `text`. `base` is what the file held when it was loaded, so a change made by
-    /// Obsidian or a sync client in the meantime is noticed and never overwritten.
+    /// Obsidian or a sync client in the meantime is noticed and merged, never overwritten.
     Save { path: str, text: str, base: str }
     Create { path: str, text: str }
     Rename { source: str, target: str }
@@ -49,6 +49,10 @@ pub enum Job {
     /// A day number, or `None` for today.
     Daily { day: Option<i64> }
     Template { path: str }
+    /// Reads the two versions of a note that was changed here and on disk.
+    Clash { path: str }
+    /// Gives the note `text` instead of `theirs`, and removes the waiting text `copy`.
+    Settle { path: str, copy: str, text: str, theirs: str }
 }
 
 pub struct Tab {
@@ -252,6 +256,9 @@ pub struct State {
     /// first; and a file whose next replaced text is kept whatever its age.
     pub past: str
     pub versions: Vec<Version>
+    /// Texts waiting for the user to pick, by their paths in `CONFLICTS`, and the two being compared.
+    pub conflicts: Vec<str>
+    pub clash: Option<Clash>
     pub keep_next: str
     /// The bases inside the notes on screen, by note, view and text.
     pub insets: Map<str, Board>
@@ -446,6 +453,8 @@ pub enum Msg {
     /// Shows an earlier version, or brings it back.
     Version(u64)
     Restore(u64)
+    /// Something done about a note changed here and on disk.
+    Clash(ClashMsg)
     Bookmark(str)
     OpenMark(u64)
     DropMark(u64)
@@ -503,7 +512,7 @@ pub fn State.new(vault: str) -> State {
         safety: "", unsafe_paths: Set.new(), pictures: Map.new(), press: [], fonts: "", room: "", facts: Map.new(), page_sizes: Map.new(), media_zoom: Map.new(), tune: Tune {}, globes: Map.new(), world: [], tile_order: [], fetching: false, page_order: [], stale: [], vault: vault.clone(), index: bloodmark.core.Index.new(), tabs: [Tab.empty()], active: 0, cols: [Column { wide: 1.0, panes: [Pane { id: 0, tall: 1.0 }] }], next_pane: 1, stamp: 0, desks: Map.new(), sheets: Map.new(), tab_drag: .None, closed: [], left: true, right: true
         left_pane: .Files, right_pane: .Backlinks, open_folders: Set.new(), modal: .None, subject: "", query: "", pick: 0
         find: Find {}, menu: .None, drag: .None, folders: [], charts: Map.new(), charts_seen: ("", false), pour: .None, pours: false, widths: [], widths_seen: []
-        map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
+        map_hold: .None, pinched: 1.0, desk: Desk.empty(), prop: .None, word: "", area: .None, folded: Set.new(), sums: Map.new(), peek: .None, folds: Map.new(), name_next: "", prefs: Prefs {}, settings: .General, listening: .None, memory_path: "", memory_seen: "", loose_on: false, vaults: [], others: [], looks: .None, search_trouble: "", inset_cell: .None, inset_word: "", inset_views: Map.new(), past: "", versions: [], conflicts: [], clash: .None, keep_next: "", insets: Map.new(), pasting: false, loose: [], loose_seen: ("", 0), kinds: Map.new(), kinds_at: std.u64.MAX, cams: Map.new(), sheet: Board.empty(), views: Map.new(), clock: 0, shift: 0, dates: "YYYY-MM-DD", snap: true, locked: false
         search: "", hits: [], found: [], notice: "", notice_age: 0, dark: true, compose: "", config: Config {}
         jobs: [], graph: Graph.new(), local: Graph.small(), graph_seen: 0, local_seen: 0, ticks: 0, dragging: false, ready: false, reading: false, retry: 0, watched: false, stirred: false, epoch: 0, hush: std.u64.MAX, today: 0, month: 0, rev: 0
     }
@@ -1331,6 +1340,7 @@ fn act_on(mut s: State, move msg: Msg) {
         .Versions(path) => ask_versions(mut s, path)
         .Version(at) => s.pick = at
         .Restore(at) => restore(mut s, at)
+        .Clash(what) => on_clash(mut s, move what)
         .Hello(what) => on_hello(mut s, move what)
         // An empty one asks for a folder.
         .OpenVault(path) => if path.is_empty() || path != s.vault { s.jobs.push(.Vault { path: move path }) }
@@ -1356,6 +1366,11 @@ fn act_on(mut s: State, move msg: Msg) {
         .Pasted(text) => {
             if std.mem.take(mut s.pasting) { paste_props(mut s, text); return }
             if s.area is .Some(_) { on_prop(mut s, .Type(.Insert(move text))); return }
+            if s.modal == .Conflict {
+                let y: f32 = if s.clash is .Some(c) { c.scroll } else { 0.0 }
+                on_clash(mut s, .Type { act: .Insert(move text), scroll: y })
+                return
+            }
             if s.on_canvas() {
                 if s.desk.edit.is_empty() { let (x, y) = (s.desk.cam.x, s.desk.cam.y); add_card(mut s, .Text, text, x, y) } else { on_desk(mut s, Cam {}, .Act(.Insert(move text))) }
                 return
@@ -1657,7 +1672,7 @@ priv fn step_history(mut s: State, back: bool) {
 }
 
 /// Takes the disk's version of a file. An open tab follows it unless it has unsaved edits,
-/// which the next save then keeps as a separate copy.
+/// which the next save then merges with it.
 pub fn State.arrived(mut s: State, path: str, move text: str, modified: i64, created: i64 = 0) {
     if !bloodmark.core.is_text_path(path) { s.stale.push(path.clone()) }
     for t in mut s.tabs {

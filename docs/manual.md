@@ -7,15 +7,22 @@ What the app does in detail, one part at a time. For what it is and how to insta
 - Edits save about two seconds after you stop typing, and the file keeps its creation date.
 - Before it writes a note, bloodmark puts the new text in `~/Library/Application Support/bloodmark/recovery`,
   and removes it once the note is saved. If a save fails or is cut off, the text goes back into the note the
-  next time you open the vault, or into `NAME (bloodmark recovered).md` if the note was edited since.
+  next time you open the vault. If the note was edited since, you pick between the two as described below.
 - Before a save replaces a note's text, that text is kept as an earlier version, at most one every five minutes,
   for 7 days and up to 50 per note. "Open version history" in a note's menu or the command list shows them, and can restore
   or copy one. They are in `~/Library/Application Support/bloodmark/history`, not in the vault; settings can turn this off.
   Versions kept by Obsidian's own File recovery aren't read.
 - Changes other programs make in the vault show up within a few seconds, because the system (FSEvents on a Mac) tells bloodmark about them.
   The whole vault is also checked once a minute, for changes the system doesn't tell of, such as another computer's on a network drive.
-- If a file changed on disk since bloodmark read it, your version is saved next to it as
-  `NAME (bloodmark conflict).md`. The other version is never overwritten.
+- If a note changed on disk while you were writing in it, edits to different lines are merged when it is saved.
+  If both changed the same lines, the note keeps what is on disk and your version goes to `.bloodmark/conflicts` in the vault,
+  a hidden folder that the search and the file list leave out. A strip over the note then opens both side by side:
+  keep yours, keep theirs, or edit a text made of both. The copy is removed once you have picked, and the version
+  you didn't keep becomes an earlier version of the note.
+- An open note without unsaved edits just follows the file.
+
+![Two versions of a note side by side, with buttons to keep mine, keep theirs or edit the result](images/conflict-compare.png)
+
 - Deleted notes and folders move to `.trash` in the vault.
 - Renaming or moving a note or folder updates the links and canvas cards that would otherwise break.
 - bloodmark has its own look, after blood-lang.org: black, red ink stamps and one fixed-width typeface, with a light side.

@@ -1,0 +1,60 @@
+namespace bloodmark.core
+
+test "edits to different lines go together, whoever made them" {
+    let base = "one\ntwo\nthree\nfour\n"
+    for c in [
+        ("ONE\ntwo\nthree\nfour\n", "one\ntwo\nthree\nFOUR\n", "ONE\ntwo\nthree\nFOUR\n")
+        // Lines next to each other are still different lines.
+        ("one\nTWO\nthree\nfour\n", "one\ntwo\nTHREE\nfour\n", "one\nTWO\nTHREE\nfour\n")
+        ("one\ntwo\nthree\nfour\nfive\n", "one\ntwo\nthree\nFOUR\n", "one\ntwo\nthree\nFOUR\nfive\n")
+        ("zero\none\ntwo\nthree\nfour\n", "ONE\ntwo\nthree\nfour\n", "zero\nONE\ntwo\nthree\nfour\n")
+        ("one\nfour\n", "one\ntwo\nthree\nfour\nfive", "one\nfour\nfive")
+        // The same change on both sides is made once.
+        ("one\nTWO\nthree\nfour\n", "one\nTWO\nthree\nFOUR\n", "one\nTWO\nthree\nFOUR\n")
+        ("one\ntwo\nthree\nfour\n", "", "")
+    ] {
+        assert (merge(base, c.0, c.1) ?? "none") == c.2
+        assert (merge(base, c.1, c.0) ?? "none") == c.2
+    }
+}
+
+test "edits to the same lines don't go together" {
+    let base = "one\ntwo\nthree\n"
+    for c in [
+        ("one\nTWO\nthree\n", "one\n2\nthree\n")
+        ("one\nthree\n", "one\nTWO\nthree\n")
+        ("one\ntwo\nmine\nthree\n", "one\ntwo\ntheirs\nthree\n")
+        ("one\ntwo\nthree\nmine", "one\ntwo\nthree\ntheirs")
+        ("one\ntwo and more\nthree\n", "")
+        // One took out the last line break and the other wrote below it.
+        ("one\ntwo\nthree", "one\ntwo\nthree\nfour\n")
+    ] {
+        assert merge(base, c.0, c.1) is .None
+        assert merge(base, c.1, c.0) is .None
+    }
+    assert merge("", "mine", "theirs") is .None
+}
+
+test "line breaks and letters of any length are kept as they are" {
+    assert merge("a\r\nb\r\nc\r\n", "á\r\nb\r\nc\r\n", "a\r\nb\r\n日本\r\n") == .Some("á\r\nb\r\n日本\r\n")
+    assert merge("a\nb\nc", "A\nb\nc", "a\nb\nC") == .Some("A\nb\nC")
+}
+
+test "every line of both versions is in the text to start from" {
+    assert both_of("one\ntwo\nthree\n", "one\n2\nthree\n") == "one\ntwo\n2\nthree\n"
+    assert both_of("one\ntwo", "one\n2") == "one\ntwo\n2"
+    assert both_of("same", "same") == "same"
+    assert both_of("", "mine") == "mine"
+}
+
+test "the caret stays with its words when lines around it change" {
+    let (old, new) = ("one\ntwo\nthree\n", "zero\none\ntwo\nthree\nfour\n")
+    for word in ["one", "two", "three"] {
+        let (a, b) = (find_at(old, word, 0) ?? 0, find_at(new, word, 0) ?? 99)
+        assert carried(old, new, a + 2) == b + 2
+    }
+    assert carried("one\ntwo", "ONE\ntwo", 6) == 6
+    assert carried("one\ntwo\n", "one\n", 6) == 4
+    assert carried("one", "zero\none", 3) == 8
+    assert carried("", "new", 0) == 3
+}

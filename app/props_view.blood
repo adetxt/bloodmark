@@ -143,10 +143,14 @@ priv fn place_in(mut v: ui.View<Msg>, text: str, at: Vec<(u64, u64)>, font: ui.F
 }
 
 /// A property's text while it is written: it wraps, Shift-Return starts a line, Return saves.
-priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, f: ui.Rect, k: f32) {
+priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, f: ui.Rect, k: f32) { text_area(s, b, mut v, look, f.w, f.h, k, .None) }
+
+/// Text being written in a box `w` by `h`, as a property or, when `page` tells how far that is
+/// scrolled and whether to keep the caret in view, as the text put together from two versions.
+fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, k: f32, page: Option<(f32, bool)>) {
     let small = ui.Font.sized(14.0, FACE_TEXT)
     let font = zoomed(mut v, small, k)
-    let lines = wrap_places(mut v, b.text, small, f.w - 16.0)
+    let lines = wrap_places(mut v, b.text, small, w - 16.0)
     let (sel_a, sel_z) = b.range()
     let row: u64 = 0
     for i in 0..lines.len() { if lines[i].0 <= b.caret { row = i } }
@@ -154,20 +158,31 @@ priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look:
     // Up and Down keep to the caret's place across.
     let above = if row == 0 { 0 } else { place_in(mut v, b.text, lines, small, caret_x, (row - 1).to_f32() * LINE_H + 1.0) }
     let below = if row + 1 >= lines.len() { b.text.len() } else { place_in(mut v, b.text, lines, small, caret_x, (row + 1).to_f32() * LINE_H + 1.0) }
-    // Where each letter of each line ends, for the pointer.
+    let whole = page is .Some(_)
+    let most = std.num.max<f32>(lines.len().to_f32() * LINE_H + 9.0 - h, 0.0)
+    let scroll: f32 = 0.0
+    if page is .Some(p) {
+        scroll = std.num.clamp<f32>(p.0, 0.0, most)
+        let y = row.to_f32() * LINE_H
+        if p.1 { scroll = std.num.clamp<f32>(scroll, std.num.max<f32>(y + LINE_H + 9.0 - h, 0.0), std.num.min<f32>(y, most)) }
+    }
+    // Where each letter of each line in sight ends, for the pointer.
     let steps: Vec<Vec<(u64, f32)>> = []
-    for l in lines {
+    for i in 0..lines.len() {
+        let l = lines[i]
         let one: Vec<(u64, f32)> = [(l.0, 0.0)]
-        let to = l.0
+        let y = i.to_f32() * LINE_H - scroll
+        let to = if whole && (y < -LINE_H || y > h) { l.1 } else { l.0 }
         while to < l.1 { to = std.text.next_grapheme(b.text, to); one.push((to, v.measure_text(bloodmark.core.cut(b.text, l.0, to), small))) }
         steps.push(move one)
     }
     let st = v.style(ui.Style { clip_children: true, bg: .Some(look.hover), radius: 2.0 * k })
-    v.stack("q", ui.Box { w: .Fixed(f.w * k), h: .Fixed(f.h * k), style: st }) { mut v =>
-        if b.text.is_empty() && s.compose.is_empty() { paint_mid(mut v, "empty", 8.0 * k, 0.0, f.w * k, 30.0 * k, font, look.faint) }
+    v.stack("q", ui.Box { w: .Fixed(w * k), h: .Fixed(h * k), style: st }) { mut v =>
+        if b.text.is_empty() && s.compose.is_empty() { paint_mid(mut v, "empty", 8.0 * k, 0.0, w * k, 30.0 * k, font, look.faint) }
         for i in 0..lines.len() {
             let (a, z) = lines[i]
-            let y = (4.5 + i.to_f32() * LINE_H) * k
+            let y = (4.5 + i.to_f32() * LINE_H - scroll) * k
+            if whole && (y < -LINE_H || y > h) { continue }
             if sel_a < sel_z && sel_a <= z && sel_z > a {
                 let x0 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.max(sel_a, a)), small)
                 let x1 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.min(sel_z, z)), small)
@@ -175,37 +190,47 @@ priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look:
             }
             if i == row && !s.compose.is_empty() {
                 let before = "${bloodmark.core.cut(b.text, a, b.caret)}${s.compose}"
-                paint_mid(mut v, "$before${bloodmark.core.cut(b.text, b.caret, z)}", 8.0 * k, y, f.w * k, LINE_H * k, font, look.text)
+                paint_mid(mut v, "$before${bloodmark.core.cut(b.text, b.caret, z)}", 8.0 * k, y, w * k, LINE_H * k, font, look.text)
                 paint_box(mut v, (8.0 + v.measure_text(before, small)) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0)
                 continue
             }
-            paint_mid(mut v, bloodmark.core.cut(b.text, a, z), 8.0 * k, y, f.w * k, LINE_H * k, font, look.text)
+            paint_mid(mut v, bloodmark.core.cut(b.text, a, z), 8.0 * k, y, w * k, LINE_H * k, font, look.text)
             if i == row { paint_box(mut v, (8.0 + caret_x) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0) }
         }
     }
-    v.describe_label("Property value")
+    v.describe_label(if whole { "Result" } else { "Property value" })
     v.on_input { move e =>
+        // The letter under the pointer.
+        let i = std.num.min(std.num.max<f32>((e.y / k - 4.5 + scroll) / LINE_H, 0.0).to_u64(), steps.len() - 1)
+        let at = steps[i][0].0
+        let x = e.x / k - 8.0
+        for n in 1..steps[i].len() { if x > (steps[i][n - 1].1 + steps[i][n].1) / 2.0 { at = steps[i][n].0 } }
         match e.kind {
-            .Down { clicks, .. } => {
-                let i = std.num.min(std.num.max<f32>((e.y / k - 4.5) / LINE_H, 0.0).to_u64(), steps.len() - 1)
-                let at = steps[i][0].0
-                let x = e.x / k - 8.0
-                for n in 1..steps[i].len() { if x > (steps[i][n - 1].1 + steps[i][n].1) / 2.0 { at = steps[i][n].0 } }
-                .Send(.Prop(.Type(if clicks == 2 { .Word { at } } else if clicks > 2 { .All } else { .Place { at, extend: e.mods.shift } })))
-            }
-            .Text { text } => .Send(.Prop(.Type(.Insert(text.clone()))))
-            .Composing { text, .. } => .Send(.Prop(.Type(.Compose(text.clone()))))
+            .Down { clicks, .. } => .Send(typed(whole, scroll, if clicks == 2 { .Word { at } } else if clicks > 2 { if whole { .Line { at } } else { .All } } else { .Place { at, extend: e.mods.shift } }))
+            .Move => if whole && s.dragging { .Send(typed(whole, scroll, .Place { at, extend: true })) } else { .Pass }
+            .Up { .. } | .Cancel => if whole { .Send(.DragEnd) } else { .Pass }
+            .Wheel { dy, .. } => if whole { .Send(typed(whole, std.num.clamp<f32>(scroll + dy, 0.0, most), .Scroll)) } else { .Pass }
+            .Text { text } => .Send(typed(whole, scroll, .Insert(text.clone())))
+            .Composing { text, .. } => .Send(typed(whole, scroll, .Compose(text.clone())))
             .Key { key, .. } => {
-                if key == .Enter { return .Send(.Prop(if e.mods.shift { .Type(.Insert("\n")) } else { .Done })) }
-                if key == .Tab { return .Send(.Prop(.Next)) }
-                if key == .Escape { return .Send(.Prop(.Leave)) }
-                if (key == .Up || key == .Down) && !e.mods.cmd { return .Send(.Prop(.Type(.Jump { at: if key == .Up { above } else { below }, extend: e.mods.shift }))) }
-                if key_act(key, e.mods) is .Some(act) { .Send(.Prop(.Type(act.clone()))) } else { .Pass }
+                if !whole {
+                    if key == .Enter { return .Send(.Prop(if e.mods.shift { .Type(.Insert("\n")) } else { .Done })) }
+                    if key == .Tab { return .Send(.Prop(.Next)) }
+                    if key == .Escape { return .Send(.Prop(.Leave)) }
+                }
+                if key == .Up || key == .Down {
+                    let up = key == .Up
+                    if !e.mods.cmd { return .Send(typed(whole, scroll, .Jump { at: if up { above } else { below }, extend: e.mods.shift })) }
+                    if whole { return .Send(typed(whole, scroll, .Go { to: if up { .DocStart } else { .DocEnd }, extend: e.mods.shift })) }
+                }
+                if key_act(key, e.mods) is .Some(act) { .Send(typed(whole, scroll, act.clone())) } else { .Pass }
             }
             _ => .Pass
         }
     }
 }
+
+priv fn typed(whole: bool, scroll: f32, move act: Act) -> Msg { if whole { .Clash(.Type { act: move act, scroll }) } else { .Prop(.Type(move act)) } }
 
 /// Lays out a note's name and properties `wide` across, for card `id` or for the note's own page.
 fn lay_head(mut v: ui.View<Msg>, s: State, look: Look, id: str, title: str, rows: Vec<PropRow>, wide: f32, page: Option<PageHead>) -> Head {

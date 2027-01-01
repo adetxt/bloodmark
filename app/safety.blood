@@ -79,11 +79,12 @@ fn is_ours(disk: [u8], k: Kept) -> bool {
 }
 
 /// Finishes the saves an earlier run could not. A note edited elsewhere since then is left
-/// alone, and the text goes into a file beside it.
+/// alone, and the text waits for the user to pick, as after any other conflict.
 pub fn recover(mut s: State) needs { std.sys.Fs } {
     if s.safety.is_empty() { return }
     let files = std.sys.Fs.list(s.safety) catch { std.sys.IoError { .. } => return }
     let back: Vec<str> = []
+    let aside: Vec<str> = []
     for e in files {
         if !e.name.ends_with(".json") { continue }
         let .Some(k) = read_kept("${s.safety}/${e.name}") else { continue }
@@ -102,9 +103,8 @@ pub fn recover(mut s: State) needs { std.sys.Fs } {
                         back.push(k.path.clone())
                     }
                 } else {
-                    let copy = unused(s.vault, k.path, "bloodmark recovered")?
-                    std.sys.Fs.write_atomic("${s.vault}/$copy", std.bytes.of_str(k.text))?
-                    back.push(move copy)
+                    set_aside(mut s, k.path, k.text)?
+                    aside.push(k.path.clone())
                 }
             }
             forget(mut s, k.path)
@@ -115,4 +115,5 @@ pub fn recover(mut s: State) needs { std.sys.Fs } {
     }
     if back.len() == 1 { say(mut s, "Restored unsaved text in ${back[0]}") }
     if back.len() > 1 { say(mut s, "Restored unsaved text in ${back.len()} notes: ${std.text.join(back, ", ")}") }
+    if !aside.is_empty() { say(mut s, "Open ${std.text.join(aside, ", ")} to pick between unsaved text and what is on disk") }
 }

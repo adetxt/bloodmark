@@ -68,6 +68,8 @@ priv fn run_job(mut s: bloodmark.app.State, mut r: ui.app.Runner<Win, bloodmark.
         .Reveal { path } => ui.desktop.reveal_file("${s.vault}/$path")?
         .Random => { let (now, _) = bloodmark.app.clock()?; bloodmark.app.open_random(mut s, std.num.max<i64>(now, 0).to_u64()) }
         .Versions { path } => bloodmark.app.show_versions(mut s, path)
+        .Clash { path } => bloodmark.app.show_clash(mut s, path)?
+        .Settle { path, copy, text, theirs } => bloodmark.app.settle_clash(mut s, path, copy, text, theirs)?
         .Theme => bloodmark.app.load_theme(mut s)
         .Print { path, paper, to } => {
             let file = to.clone()
