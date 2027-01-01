@@ -11,7 +11,7 @@ pub struct PlacePick {
 
 /// Each place: its name in `PlacePick`, what the settings call it, and what it does.
 pub const PLACES: [(str, str, str); 5] = [
-    ("daily_folder", "Daily notes folder", "Empty for the top of the vault.")
+    ("daily_folder", "Daily notes folder", "New daily notes are made in it.")
     ("daily_format", "Daily note name", "YYYY, MM and DD stand for the date.")
     ("daily_template", "Daily note template", "A note that new daily notes start from.")
     ("template_folder", "Templates folder", "The notes in it are offered as templates.")
@@ -92,4 +92,40 @@ fn State.place_trouble(s: State, name: str) -> str {
         "template_folder" => if s.folders.contains(to) { "" } else { "There is no such folder." }
         _ => ""
     }
+}
+
+/// What can be picked for the place in `State.subject`: what to show, and its path.
+fn State.place_choices(s: State) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    match s.subject {
+        "daily_folder" => { all.push(("vault top folder", "")); for d in s.all_folders() { all.push((d.clone(), d.clone())) } }
+        "template_folder" => { for d in s.all_folders() { all.push((d.clone(), d.clone())) } }
+        "daily_template" => {
+            all.push(("none", ""))
+            // Those in the templates folder come first.
+            let under = "${s.config.template_folder}/"
+            for first in [true, false] { for f in s.index.files { if f.note && f.path.starts_with(under) == first { all.push((bloodmark.core.strip_md(f.path), f.path.clone())) } } }
+        }
+        "homepage" => {
+            all.push(("none", ""))
+            for f in s.index.files { if bloodmark.core.is_text_path(f.path) { all.push((bloodmark.core.strip_md(f.path), f.path.clone())) } }
+        }
+        _ => {}
+    }
+    let out = rank(move all, s.query)
+    // Daily notes make their folder when it isn't there yet.
+    let typed = inside(s.query)
+    if s.subject == "daily_folder" && !typed.is_empty() && !s.all_folders().contains(typed) { out.push(("new folder \"$typed\"", typed.clone())) }
+    out
+}
+
+/// Opens the list for a place, at what it is now.
+fn open_place(mut s: State, name: str) {
+    s.modal = .Place
+    s.subject = name.clone()
+    s.query = ""
+    s.pick = 0
+    let now = bloodmark.core.strip_md(s.config.place(name))
+    let all = s.choices()
+    for i in 0..all.len() { if bloodmark.core.strip_md(all[i].1) == now { s.pick = i; return } }
 }

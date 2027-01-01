@@ -94,15 +94,15 @@ test "the first note may leave out .md" {
     assert r.s.first_note() is .None && !r.s.place_trouble("homepage").is_empty()
 }
 
-test "typing a folder in the settings keeps the keys in its box" {
+test "typing a date in the settings keeps the keys in its box" {
     let r = rig("x")
     update(mut r.s, .Show(.Settings))
     r.show()
-    r.press(ui.key("window").child("modal").child("card").child("tabs").child("notes"))
-    assert r.s.settings == .Notes && r.w.focused() == place_id("daily_folder")
-    r.press(place_id("homepage"))
+    r.press(ui.key("window").child("modal").child("card").child("body").child("tabs").child("notes"))
+    assert r.s.settings == .Notes && r.w.focused() == hold_id()
+    r.press(place_id("daily_format"))
     for c in ["A", "b"] { r.send(.Commit { text: c.clone() }) }
-    assert r.w.focused() == place_id("homepage") && r.s.picked_place("homepage") == .Some("Ab")
+    assert r.w.focused() == place_id("daily_format") && (r.s.picked_place("daily_format") ?? "").contains("Ab")
     r.key(.Escape, ui.Mods {})
     assert r.s.modal == .None && r.text() == "x"
 }

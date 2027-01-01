@@ -94,6 +94,30 @@ pub struct Memory {
     pub prefs: Prefs = Prefs {}
 }
 
+/// The sizes a note's text can have.
+const TEXT_MIN: u64 = 10
+const TEXT_MAX: u64 = 30
+
+priv fn one_of(mut x: str, all: Vec<str>) { if !all.contains(x) { x = "" } }
+
+/// Puts right what can't be, as the file may have been edited or come from another version.
+fn Prefs.mend(mut p: Prefs) {
+    one_of(mut p.theme, ["dark", "light"])
+    one_of(mut p.title, ["on", "off"])
+    one_of(mut p.slash, ["on", "off"])
+    one_of(mut p.pinch, ["on", "off"])
+    one_of(mut p.props, ["visible", "hidden", "source"])
+    p.zoom = std.num.clamp<u64>(p.zoom, ZOOMS[0], ZOOMS[ZOOMS.len() - 1])
+    p.text = std.num.clamp<u64>(p.text, TEXT_MIN, TEXT_MAX)
+}
+
+/// The part of `Memory` that is read when the rest can't be.
+@derive(std.Json)
+priv struct JustPrefs {
+    vault: str = ""
+    prefs: Prefs = Prefs {}
+}
+
 /// The file for `vault` in bloodmark's folder `home`.
 pub fn memory_file(home: str, vault: str) -> str { "$home/vaults/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(vault)))}.json" }
 
@@ -119,13 +143,26 @@ priv fn line_from(text: str, at: u64) -> str {
 }
 
 /// Reads what was remembered. The settings count at once; `reopen` puts the tabs back later.
+/// A file that can't be read whole is kept beside the new one, and its settings are used if they can be.
 pub fn recall(mut s: State) -> Option<Memory> needs { std.sys.Fs } {
     if s.memory_path.is_empty() { return .None }
-    let text = std.sys.Fs.read_text(s.memory_path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
-    let m = std.json.decode<Memory>(text) catch { std.json.Bad { .. } => return .None }
+    let text = std.sys.Fs.read_text(s.memory_path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => { keep_damaged(mut s); return .None } }
+    let m = std.json.decode<Memory>(text) catch { std.json.Bad { .. } => {
+        keep_damaged(mut s)
+        let part = std.json.decode<JustPrefs>(text) catch { std.json.Bad { .. } => return .None }
+        if part.vault == s.vault { s.prefs = part.prefs.clone(); s.prefs.mend() }
+        return .None
+    } }
     if m.vault != s.vault { return .None }
     s.prefs = m.prefs.clone()
+    s.prefs.mend()
     .Some(move m)
+}
+
+priv fn keep_damaged(mut s: State) needs { std.sys.Fs } {
+    let to = "${s.memory_path}.damaged"
+    std.sys.Fs.rename(s.memory_path, to) catch { std.sys.IoError { .. } => { say(mut s, "Couldn't read the remembered tabs and settings"); return } }
+    say(mut s, "Couldn't read all of the remembered tabs and settings. The old file is $to")
 }
 
 /// Writes down anything that changed since the last time.
@@ -137,14 +174,22 @@ pub fn remember(mut s: State) needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(std.path.parent(s.memory_path) catch { std.NotFound { .. } => return })?
         std.sys.Fs.write_atomic(s.memory_path, std.bytes.of_str(text))?
-    } catch { std.sys.IoError { path, .. } => say(mut s, "Couldn't remember the open notes in $path") }
+    } catch {
+        std.sys.IoError { path, .. } => {
+            // Said once, and tried again until it works.
+            let trouble = "Couldn't save the settings and open notes in $path"
+            if s.memory_trouble != trouble { say(mut s, trouble); s.memory_trouble = move trouble }
+            return
+        }
+    }
+    s.memory_trouble = ""
     s.memory_seen = move text
 }
 
 /// Lets bloodmark's own settings stand over Obsidian's.
 fn apply_prefs(mut s: State) {
     // bloodmark's own colours are dark until told otherwise, whatever Obsidian is set to.
-    if !s.prefs.theme.is_empty() { s.config.dark = s.prefs.theme == "dark" } else if s.blood() { s.config.dark = true }
+    if !s.prefs.theme.is_empty() { s.config.dark = s.prefs.theme == "dark" } else { s.config.dark = s.blood() || s.config.own.dark }
     if !s.prefs.title.is_empty() { s.config.title = s.prefs.title == "on" }
     if !s.prefs.slash.is_empty() { s.config.slash = s.prefs.slash == "on" }
     if !s.prefs.pinch.is_empty() { s.config.pinch = s.prefs.pinch == "on" }

@@ -36,9 +36,9 @@ pub fn hold_id() -> ui.Id { ui.key("window").child("modal").child("card") }
 priv fn State.dialog_id(s: State) -> ui.Id {
     if s.modal == .Spotlight { return spot_id() }
     if s.modal == .Conflict { return if s.merging() { result_id() } else { hold_id() } }
-    let field = match s.modal { .Delete | .Plugins | .History | .About => false, .Settings => s.settings == .Hotkeys, _ => true }
-    if s.modal == .Settings && s.settings == .Notes { return place_id(PLACES[0].0) }
-    if s.modal == .Settings && s.listening is .Some(_) { listen_id() } else if field { query_id() } else { hold_id() }
+    let field = match s.modal { .Delete | .Plugins | .History | .About | .Settings => false, _ => true }
+    if s.modal == .Settings && s.settings == .Hotkeys { return if s.listening is .Some(_) { listen_id() } else { keys_query_id() } }
+    if field { query_id() } else { hold_id() }
 }
 
 pub fn query_id() -> ui.Id { ui.key("window").child("modal").child("card").child("query") }
@@ -839,10 +839,10 @@ priv fn modal(s: State, mut v: ui.View<Msg>, look: Look) {
     let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
     v.col("modal", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, style: shade, pad: ui.Insets { left: 0.0, top: 90.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.on_click(.Dismiss)
-        let wide: f32 = if s.modal == .Conflict { clash_width(size.w) } else { 560.0 }
+        let wide: f32 = if s.modal == .Conflict { clash_width(size.w) } else if s.modal == .Settings { settings_width(size) } else { 560.0 }
         v.col("card", ui.Box { w: .Fixed(wide), gap: 8.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
             if s.modal == .Settings {
-                settings_card(s, mut v, look, std.num.clamp<f32>(size.h - 330.0, 160.0, 480.0))
+                settings_card(s, mut v, look)
                 return
             }
             if s.modal == .History {
@@ -883,6 +883,7 @@ priv fn modal(s: State, mut v: ui.View<Msg>, look: Look) {
                 .Label => "Label"
                 .Themes => "Pick a theme"
                 .Paper => "Pick a paper size for the PDF"
+                .Place => match s.subject { "daily_folder" | "template_folder" => "Find a folder", _ => "Find a note" }
                 .Extract => "Name of the note to move it to"
                 _ => "New name"
             }
