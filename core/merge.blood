@@ -1,0 +1,104 @@
+/// Line by line: what differs between two texts, and putting two edits of the same text together.
+namespace bloodmark.core
+
+/// A run of lines that differs: lines `from..to` of one text are lines `start..end` of the other.
+@derive(Copy, Eq, Show)
+pub struct Swap {
+    pub from: u64
+    pub to: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// The lines of `text`, each with the line break that ends it.
+pub fn whole_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if find_at(text, "\n", at) is .Some(i) { i + 1 } else { text.len() }
+        out.push(cut(text, at, end))
+        at = end
+    }
+    out
+}
+
+/// What to change in `a` to get `b`, from top to bottom.
+pub fn swaps(a: str, b: str) -> Vec<Swap> {
+    let out: Vec<Swap> = []
+    for e in diff.diff_lines(std.bytes.of_str(a), std.bytes.of_str(b)) {
+        if e.op == .Equal { continue }
+        let n = out.len()
+        let (to, end) = (e.a_start + e.a_len, e.b_start + e.b_len)
+        // Lines taken out and the lines put in their place are one change.
+        if n > 0 && out[n - 1].to == e.a_start && out[n - 1].end == e.b_start {
+            out[n - 1] = Swap { from: out[n - 1].from, to, start: out[n - 1].start, end }
+        } else { out.push(Swap { from: e.a_start, to, start: e.b_start, end }) }
+    }
+    out
+}
+
+/// Adds `lines[from..to]` to `out`. False if they would run into a line that has no line break.
+priv fn put_lines(mut out: str, lines: Vec<str>, from: u64, to: u64) -> bool {
+    if from >= to { return true }
+    if !out.is_empty() && !out.ends_with("\n") { return false }
+    for i in from..to { out.push(lines[i]) }
+    true
+}
+
+/// Puts two edits of `base` together, or returns nothing when both changed the same lines or
+/// added lines at the same place. Edits to lines next to each other are kept apart.
+pub fn merge(base: str, mine: str, theirs: str) -> Option<str> {
+    let (old, a, b) = (whole_lines(base), whole_lines(mine), whole_lines(theirs))
+    let (xs, ys) = (swaps(base, mine), swaps(base, theirs))
+    let out = ""
+    let at: u64 = 0
+    let (i, j): (u64, u64) = (0, 0)
+    while i < xs.len() || j < ys.len() {
+        let first = j >= ys.len()
+        if i < xs.len() && j < ys.len() {
+            let (x, y) = (xs[i], ys[j])
+            if x.from == y.from && x.to == y.to && a.slice(x.start, x.end) == b.slice(y.start, y.end) { j += 1; continue }
+            let crossed = x.from < y.to && y.from < x.to
+            if crossed || (x.from == y.from && x.to == y.to) { return .None }
+            first = x.from < y.from || (x.from == y.from && x.to < y.to)
+        }
+        let c = if first { xs[i] } else { ys[j] }
+        if !put_lines(mut out, old, at, c.from) { return .None }
+        if !put_lines(mut out, if first { a } else { b }, c.start, c.end) { return .None }
+        at = c.to
+        if first { i += 1 } else { j += 1 }
+    }
+    if put_lines(mut out, old, at, old.len()) { .Some(out) } else { .None }
+}
+
+/// `a` with the lines only `b` has added where they differ, so that nothing of either is missing.
+pub fn both_of(a: str, b: str) -> str {
+    let (one, two) = (whole_lines(a), whole_lines(b))
+    let out = ""
+    let at: u64 = 0
+    for c in swaps(a, b) {
+        for i in at..c.to { out.push(one[i]) }
+        if c.start < c.end && !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        for i in c.start..c.end { out.push(two[i]) }
+        if c.to < one.len() && !out.ends_with("\n") { out.push("\n") }
+        at = c.to
+    }
+    for i in at..one.len() { out.push(one[i]) }
+    out
+}
+
+/// Where place `at` of `old` is in `new`: on the same line if that is still there.
+pub fn carried(old: str, new: str, at: u64) -> u64 {
+    let (was, now) = (whole_lines(old), whole_lines(new))
+    let (line, start): (u64, u64) = (0, 0)
+    while line < was.len() && start + was[line].len() <= at { start += was[line].len(); line += 1 }
+    let (to, across) = (line, at - start)
+    for c in swaps(old, new) {
+        if c.from > line { break }
+        if line < c.to { to = c.start; across = 0; break }
+        to = line - c.to + c.end
+    }
+    let out = across
+    for i in 0..std.num.min(to, now.len()) { out += now[i].len() }
+    new.floor_char_boundary(std.num.min(out, new.len()))
+}

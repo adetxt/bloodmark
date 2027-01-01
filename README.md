@@ -56,7 +56,7 @@ Every feature is described in the [manual](docs/manual.md).
 
 ## It looks after your notes
 
-If a save fails, the text comes back the next time you open the vault. If another program changed the file first, both versions are kept. Earlier versions stay for a week, and deleted notes go to `.trash` in the vault.
+If a save fails, the text comes back the next time you open the vault. If another program changed the file first, edits to different lines are merged, and for the same lines you pick from both versions side by side. Earlier versions stay for a week, and deleted notes go to `.trash` in the vault.
 
 bloodmark stays offline unless you let canvases show web pages.
 

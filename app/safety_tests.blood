@@ -50,7 +50,8 @@ test "recovery never overwrites an edit made elsewhere" {
             assert keep(s, "A.md", "one two three four", std.bytes.of_str("one two three"))
             recover(mut s)
             assert std.sys.Fs.read_text("/v/A.md")? == theirs
-            assert std.sys.Fs.read_text("/v/A (bloodmark recovered).md")? == "one two three four"
+            assert std.sys.Fs.read_text("/v/.bloodmark/conflicts/A.md")? == "one two three four"
+            assert s.waiting("A.md") == ["A.md"]
             assert copies() == 0
         }
     }

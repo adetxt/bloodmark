@@ -48,7 +48,7 @@ test "a file changed elsewhere is never overwritten" {
         put("/v", "Home.md", "from Obsidian")?
         save(mut s, "Home.md", "from bloodmark", base)?
         assert std.sys.Fs.read_text("/v/Home.md")? == "from Obsidian"
-        assert std.sys.Fs.read_text("/v/Home (bloodmark conflict).md")? == "from bloodmark"
+        assert std.sys.Fs.read_text("/v/.bloodmark/conflicts/Home.md")? == "from bloodmark"
         assert s.tabs[0].buf.text == "from Obsidian"
     }
 }

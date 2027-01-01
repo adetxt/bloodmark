@@ -1,0 +1,71 @@
+/// The strip over a note that was changed here and on disk, and the dialog that settles it.
+namespace bloodmark.app
+
+/// Whether a text from both versions is being put together.
+fn State.merging(s: State) -> bool { s.modal == .Conflict && (if s.clash is .Some(c) { c.result is .Some(_) } else { false }) }
+
+fn result_id() -> ui.Id { hold_id().child("result").child("q") }
+
+fn clash_width(window: f32) -> f32 { std.num.clamp<f32>(window - 120.0, 560.0, 1040.0) }
+
+fn clash_strip(s: State, path: str, mut v: ui.View<Msg>, look: Look, w: f32) {
+    let st = v.style(ui.Style { bg: .Some(look.card) })
+    v.row("clash", ui.Box { w: .Fixed(w), h: .Fixed(STRIP_H), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+        let words = fit(mut v, "This note also changed on disk. Your version is kept apart.", 12.5, FACE_TEXT, w - 150.0)
+        label(mut v, "t", words, 12.5, FACE_TEXT, look.text)
+        v.space()
+        pill(mut v, look, "open", "Compare", true, .Clash(.Open(path.clone())))
+    }
+}
+
+fn clash_card(s: State, c: Clash, mut v: ui.View<Msg>, look: Look, w: f32, tall: f32) {
+    label(mut v, "name", "Two versions of ${bare_name(c.path)}", 15.0, FACE_STRONG, look.text)
+    let editing = c.result is .Some(_)
+    label(mut v, "about", if editing { "Below is the result, with the lines of both. Take out what you don't want." } else { "Marked lines differ. The one you don't keep goes to the note's earlier versions, if those are on." }, 12.0, FACE_TEXT, look.faint)
+    let half = (w - 10.0) / 2.0
+    v.row("heads", ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, gap: 10.0 }) { mut v =>
+        v.row("m", ui.Box { w: .Fixed(half), pad: ui.Insets.xy(10.0, 0.0) }) { mut v => label(mut v, "t", "Mine, written here", 12.0, FACE_MED, look.muted) }
+        v.row("t", ui.Box { w: .Fixed(half), pad: ui.Insets.xy(10.0, 0.0) }) { mut v => label(mut v, "t", "Theirs, now in the note", 12.0, FACE_MED, look.muted) }
+    }
+    let above = if editing { tall * 0.4 } else { tall }
+    let page = v.style(ui.Style { bg: .Some(look.bg), radius: 2.0, border_w: 1.0, border: .Some(look.line) })
+    v.scroll("both", ui.Box { w: .Fixed(w), h: .Fixed(above), style: page }) { mut v =>
+        for i in 0..std.num.min(c.rows.len(), 500) { pair_row(c.rows[i], i, mut v, look, half) }
+        if c.rows.len() > 500 { aside(mut v, look, "more", "There are more differences than fit here.") }
+    }
+    if c.result is .Some(b) {
+        v.stack("result", ui.Box { w: .Fixed(w), h: .Fixed(tall - above) }) { mut v => text_area(s, b, mut v, look, w, tall - above, 1.0, .Some((c.scroll, c.follow))) }
+    }
+    v.row("do", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+        if editing {
+            pill(mut v, look, "keep", "Keep the result", true, .Clash(.KeepResult))
+            pill(mut v, look, "back", "Back", false, .Clash(.Back))
+        } else {
+            pill(mut v, look, "mine", "Keep mine", true, .Clash(.KeepMine))
+            pill(mut v, look, "theirs", "Keep theirs", true, .Clash(.KeepTheirs))
+            // A canvas is written in a way that isn't meant to be edited by hand.
+            if !bloodmark.core.is_canvas_path(c.path) { pill(mut v, look, "edit", "Edit the result", false, .Clash(.Edit)) }
+        }
+        v.space()
+        pill(mut v, look, "close", "Decide later", false, .Dismiss)
+    }
+}
+
+priv fn pair_row(p: Pair, ix: u64, mut v: ui.View<Msg>, look: Look, half: f32) {
+    if p.skipped > 0 {
+        v.row_ix(ix, ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => label(mut v, "t", "${p.skipped} lines are the same", 11.5, FACE_TEXT, look.faint) }
+        return
+    }
+    let font = ui.Font.sized(13.0, FACE_TEXT)
+    let sides: Vec<Vec<str>> = []
+    for side in [p.mine.clone(), p.theirs.clone()] { sides.push(if side is .Some(line) { wrap(mut v, line, font, half - 26.0, 0) } else { [] }) }
+    let high = std.num.max(std.num.max(sides[0].len(), sides[1].len()), 1).to_f32() * 19.0
+    let marked = v.style(ui.Style { bg: .Some(look.hover) })
+    v.row_ix(ix, ui.Box { h: .Fixed(high), gap: 10.0 }) { mut v =>
+        for n in 0..2 {
+            let box = ui.Box { w: .Fixed(half), h: .Fixed(high), pad: ui.Insets.xy(10.0, 0.0) }
+            if !p.same && !sides[n].is_empty() { box.style = marked }
+            v.col_ix(n, box) { mut v => for r in 0..sides[n].len() { label(mut v, "l$r", sides[n][r], 13.0, FACE_TEXT, if p.same { look.muted } else { look.accent }) } }
+        }
+    }
+}

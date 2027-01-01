@@ -1,0 +1,262 @@
+/// Notes changed here and on disk at once. Edits to different lines are merged when the note is
+/// saved. When both changed the same lines, the note keeps what is on disk, and the text from here
+/// waits in a hidden folder, out of reach of the search and the file list, until the user picks.
+namespace bloodmark.app
+
+/// Holds the texts that wait, each at the path of its note. Further ones of a note end in `.2`, `.3`.
+const CONFLICTS: str = ".bloodmark/conflicts"
+
+/// Two versions of a note side by side.
+pub struct Clash {
+    pub path: str
+    /// The waiting text's path inside `CONFLICTS`.
+    pub copy: str
+    pub mine: str
+    pub theirs: str
+    pub rows: Vec<Pair>
+    /// The text being put together from both, once the user asks to.
+    pub result: Option<bloodmark.core.Buffer> = .None
+    pub scroll: f32 = 0.0
+    /// Keep the caret in view on the next frame.
+    pub follow: bool = false
+}
+
+/// A line of each version next to the other. One has none where the other added lines.
+@derive(Eq, Show)
+pub struct Pair {
+    pub mine: Option<str>
+    pub theirs: Option<str>
+    pub same: bool
+    /// Stands for this many lines that are the same in both, when not zero.
+    pub skipped: u64 = 0
+}
+
+@derive(Eq, Show)
+pub enum ClashMsg {
+    /// Shows the versions of the note at this path.
+    Open(str)
+    KeepMine
+    KeepTheirs
+    /// Starts a text from both, to be edited.
+    Edit
+    Type { act: Act, scroll: f32 }
+    /// Back from editing to the two versions.
+    Back
+    KeepResult
+}
+
+/// The note that the waiting text `copy` belongs to.
+fn note_of(copy: str) -> str {
+    if bloodmark.core.is_text_path(copy) { return copy.clone() }
+    let at = copy.len()
+    while at > 0 && copy.byte(at - 1) >= '0' && copy.byte(at - 1) <= '9' { at -= 1 }
+    if at < 2 || at == copy.len() || copy.byte(at - 1) != '.' { return copy.clone() }
+    bloodmark.core.cut(copy, 0, at - 1)
+}
+
+/// The texts that wait for the note at `path`, oldest first.
+pub fn State.waiting(s: State, path: str) -> Vec<str> {
+    let out: Vec<str> = [c.clone() for c in s.conflicts if note_of(c) == path]
+    out.sort_by { a, b => if a.len() != b.len() { a.len().cmp(b.len()) } else { a.cmp(b) } }
+    out
+}
+
+/// Every waiting text in the vault.
+fn list_conflicts(vault: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$vault/$CONFLICTS")? { return }
+    let todo: Vec<str> = [""]
+    while (try todo.pop()).ok() is .Some(dir) {
+        for e in std.sys.Fs.list("$vault/$CONFLICTS/$dir")? {
+            if e.name.starts_with(".") { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind is .Dir { todo.push(move path) } else if bloodmark.core.is_text_path(note_of(path)) { out.push(move path) }
+        }
+    }
+    out.sort()
+}
+
+/// A path in `CONFLICTS` for the note at `path` that nothing uses yet.
+priv fn free_copy(vault: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    loop {
+        let to = if n == 1 { path.clone() } else { "$path.$n" }
+        if !std.sys.Fs.exists("$vault/$CONFLICTS/$to")? { return to }
+        n += 1
+    }
+}
+
+/// Puts `text` where it waits for the user to pick between it and the note at `path`.
+fn set_aside(mut s: State, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copy = free_copy(s.vault, path)?
+    std.sys.Fs.make_dir_all("${s.vault}/$CONFLICTS/${bloodmark.core.folder_of(copy)}")?
+    std.sys.Fs.write_atomic("${s.vault}/$CONFLICTS/$copy", std.bytes.of_str(text))?
+    s.epoch += 1
+    s.conflicts.push(move copy)
+}
+
+/// Lets the texts waiting for a note, or for those in a folder, follow it to its new path.
+fn move_conflicts(mut s: State, source: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..s.conflicts.len() {
+        let copy = s.conflicts[i].clone()
+        let note = note_of(copy)
+        if !bloodmark.core.inside(note, source) { continue }
+        let to = free_copy(s.vault, moved(note, source, target))?
+        std.sys.Fs.make_dir_all("${s.vault}/$CONFLICTS/${bloodmark.core.folder_of(to)}")?
+        std.sys.Fs.rename("${s.vault}/$CONFLICTS/$copy", "${s.vault}/$CONFLICTS/$to")?
+        s.conflicts[i] = move to
+    }
+}
+
+/// Moves the texts waiting for a deleted note, or for those in a deleted folder, to `.trash` too,
+/// so that a new note of the same name doesn't get them.
+fn trash_conflicts(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for copy in s.conflicts.clone() {
+        let note = note_of(copy)
+        if !bloodmark.core.inside(note, path) { continue }
+        let to = unused(s.vault, ".trash/${bloodmark.core.base_name(note)}", "bloodmark conflict")?
+        std.sys.Fs.rename("${s.vault}/$CONFLICTS/$copy", "${s.vault}/$to")?
+        s.conflicts = [c.clone() for c in s.conflicts if c != copy]
+    }
+}
+
+/// `mine` and `theirs`, both made from `base`, as one text, or nothing when they can't be.
+fn join_edits(path: str, base: str, mine: str, theirs: str) -> Option<str> {
+    // Another program may have emptied the file only to fill it again.
+    if theirs.is_empty() && !base.is_empty() { return .None }
+    let both = bloodmark.core.merge(base, mine, theirs)?
+    // Lines of a canvas that go together can still miss a comma.
+    if bloodmark.core.is_canvas_path(path) && bloodmark.core.parse_canvas(both) is .None { return .None }
+    .Some(both)
+}
+
+/// The newest text that the save of `text` is about: a tab may have got more typing since.
+fn latest(s: State, path: str, text: str) -> str {
+    for t in s.tabs { if t.path == path && t.base == text { return t.buf.text.clone() } }
+    text.clone()
+}
+
+/// Whether tab `t` shows the text being saved, rather than edits that text doesn't have.
+fn Tab.shows(t: Tab, path: str, text: str) -> bool { t.path == path && (t.base == text || t.buf.text == text) }
+
+/// Gives the tabs that show `text` the text `next` instead, as an edit that can be undone.
+fn retext(mut s: State, path: str, text: str, next: str) {
+    for t in mut s.tabs {
+        if !t.shows(path, text) { continue }
+        let (caret, anchor) = (bloodmark.core.carried(t.buf.text, next, t.buf.caret), bloodmark.core.carried(t.buf.text, next, t.buf.anchor))
+        t.buf.become(next)
+        t.buf.place(anchor, false)
+        t.buf.place(caret, true)
+        t.base = next.clone()
+    }
+}
+
+/// The lines of both versions side by side. Long stretches without a difference are left out.
+pub fn pairs(mine: str, theirs: str) -> Vec<Pair> {
+    let (a, b) = (mine.split("\n"), theirs.split("\n"))
+    let out: Vec<Pair> = []
+    let at: u64 = 0
+    let all = bloodmark.core.swaps("$mine\n", "$theirs\n")
+    for i in 0..all.len() + 1 {
+        let to = if i < all.len() { all[i].from } else { a.len() }
+        // Two lines stay above and below each difference.
+        let (head, tail) = (if i == 0 { at } else { std.num.min(at + 2, to) }, if i == all.len() { to } else if to > at + 2 { to - 2 } else { at })
+        for n in at..to {
+            if tail > head + 1 && n >= head && n < tail {
+                if n == head { out.push(Pair { mine: .None, theirs: .None, same: true, skipped: tail - head }) }
+                continue
+            }
+            out.push(Pair { mine: .Some(a[n].clone()), theirs: .Some(a[n].clone()), same: true })
+        }
+        if i == all.len() { break }
+        let c = all[i]
+        for n in 0..std.num.max(c.to - c.from, c.end - c.start) {
+            out.push(Pair { mine: if c.from + n < c.to { .Some(a[c.from + n].clone()) } else { .None }, theirs: if c.start + n < c.end { .Some(b[c.start + n].clone()) } else { .None }, same: false })
+        }
+        at = c.to
+    }
+    out
+}
+
+fn on_clash(mut s: State, move what: ClashMsg) {
+    match move what {
+        .Open(path) => {
+            // What was typed since goes into the note first.
+            s.flush_all()
+            s.subject = path.clone()
+            s.modal = .Conflict
+            s.jobs.push(.Clash { path: move path })
+        }
+        .KeepMine => if s.clash is .Some(c) { let text = c.mine.clone(); settle_on(mut s, text) }
+        .KeepTheirs => if s.clash is .Some(c) { let text = c.theirs.clone(); settle_on(mut s, text) }
+        .KeepResult => if s.clash is .Some(c) { if c.result is .Some(b) { let text = b.text.clone(); settle_on(mut s, text) } }
+        .Edit => {
+            let .Some(c) = std.mem.replace(mut s.clash, .None) else { return }
+            c.result = .Some(bloodmark.core.Buffer.new(bloodmark.core.both_of(c.theirs, c.mine)))
+            c.scroll = 0.0
+            s.clash = .Some(move c)
+        }
+        .Back => {
+            let .Some(c) = std.mem.replace(mut s.clash, .None) else { return }
+            c.result = .None
+            s.compose = ""
+            s.clash = .Some(move c)
+        }
+        .Type { act, scroll } => {
+            let .Some(c) = std.mem.replace(mut s.clash, .None) else { return }
+            if std.mem.replace(mut c.result, .None) is .Some(b) {
+                c.scroll = scroll
+                c.follow = !(act is .Scroll) && !(act is .Place { .. }) && !(act is .All)
+                if act is .Place { .. } { s.dragging = true }
+                if act is .Compose(part) { s.compose = part.clone() }
+                if act is .Insert(_) { s.compose = "" }
+                apply(mut b, mut s.jobs, move act)
+                c.result = .Some(move b)
+            }
+            s.clash = .Some(move c)
+        }
+    }
+}
+
+priv fn settle_on(mut s: State, move text: str) {
+    let .Some(c) = std.mem.replace(mut s.clash, .None) else { return }
+    s.modal = .None
+    s.compose = ""
+    s.jobs.push(.Settle { path: c.path.clone(), copy: c.copy.clone(), text: move text, theirs: c.theirs.clone() })
+}
+
+/// Reads the two versions of the note at `path` for the dialog.
+pub fn show_clash(mut s: State, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if s.modal != .Conflict || s.subject != path { return }
+    errdefer s.modal = .None
+    let all = s.waiting(path)
+    if all.is_empty() { s.modal = .None; return }
+    let copy = all[0].clone()
+    let mine = std.sys.Fs.read_text("${s.vault}/$CONFLICTS/$copy")?
+    let theirs = std.sys.Fs.read_text("${s.vault}/$path")?
+    // A text that was being put together when the dialog closed is still there.
+    if s.clash is .Some(c) { if c.copy == copy && c.mine == mine && c.theirs == theirs { return } }
+    let rows = pairs(mine, theirs)
+    s.clash = .Some(Clash { path: path.clone(), copy: move copy, mine: move mine, theirs: move theirs, rows: move rows })
+}
+
+/// Gives the note at `path` the text the user picked over `theirs`, and only then lets the waiting
+/// text go. If the note changed yet again, saving merges that in or sets the picked text aside.
+pub fn settle_clash(mut s: State, path: str, copy: str, text: str, theirs: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let full = "${s.vault}/$CONFLICTS/$copy"
+    let mine = std.sys.Fs.read_text(full)?
+    if text != theirs {
+        for t in mut s.tabs { if t.path == path && t.buf.text == theirs { t.buf.become(text); t.base = text.clone() } }
+        s.keep_next = path.clone()
+        save(mut s, path, text, theirs)?
+    }
+    // What the user passed over can still be found among the earlier versions.
+    if text != mine {
+        s.keep_next = path.clone()
+        keep_version(mut s, path, mine)
+    }
+    s.epoch += 1
+    std.sys.Fs.remove(full)?
+    s.conflicts = [c.clone() for c in s.conflicts if c != copy]
+    let left = s.waiting(path).len()
+    say(mut s, if left == 0 { "Resolved the conflict in ${bare_name(path)}" } else { "${bare_name(path)} has another version to compare" })
+}

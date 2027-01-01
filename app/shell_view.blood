@@ -12,6 +12,8 @@ const TAB_X: f32 = 12.0
 const LIGHTS_W: f32 = 78.0
 const LIGHTS_H: f32 = 30.0
 const HEAD_H: f32 = 36.0
+/// The strip above a note that has another version to compare.
+const STRIP_H: f32 = 40.0
 /// The dock along the bottom of the window.
 const DOCK_H: f32 = 42.0
 /// The vault's name, and the words under it that pick what the left column shows.
@@ -33,6 +35,7 @@ pub fn hold_id() -> ui.Id { ui.key("window").child("modal").child("card") }
 /// What takes the keyboard in the open dialog.
 priv fn State.dialog_id(s: State) -> ui.Id {
     if s.modal == .Spotlight { return spot_id() }
+    if s.modal == .Conflict { return if s.merging() { result_id() } else { hold_id() } }
     let field = match s.modal { .Delete | .Plugins | .History => false, .Settings => s.settings == .Hotkeys, _ => true }
     if s.modal == .Settings && s.settings == .Notes { return place_id(PLACES[0].0) }
     if s.modal == .Settings && s.listening is .Some(_) { listen_id() } else if field { query_id() } else { hold_id() }
@@ -587,7 +590,9 @@ priv fn draw_pane(s: State, pane: u64, tab: u64, size: ui.Size, mut v: ui.View<M
     paint_box(mut v, 0.0, TAB_H, w, std.num.max<f32>(h - TAB_H, 0.0), look.bg, 0.0)
     tab_bar(s, pane, tab, size, mut v, look, w)
     header(s, tab, mut v, look)
-    let page_h = std.num.max<f32>(h - TAB_H - HEAD_H, 40.0)
+    let more = if s.conflicts.is_empty() { 0 } else { s.waiting(s.tabs[tab].path).len() }
+    if more > 0 { clash_strip(s, s.tabs[tab].path, mut v, look, w) }
+    let page_h = std.num.max<f32>(h - TAB_H - HEAD_H - (if more > 0 { STRIP_H } else { 0.0 }), 40.0)
     if s.tabs[tab].graph {
         draw_graph(s, false, mut v, look, w, page_h)
     } else if s.canvas_tab(tab) {
@@ -831,13 +836,18 @@ priv fn modal(s: State, mut v: ui.View<Msg>, look: Look) {
     let card = v.style(ui.Style { bg: .Some(look.card), radius: 2.0, border_w: 1.0, border: .Some(look.line), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4 })
     v.col("modal", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), align: .Center, style: shade, pad: ui.Insets { left: 0.0, top: 90.0, right: 0.0, bottom: 0.0 } }) { mut v =>
         v.on_click(.Dismiss)
-        v.col("card", ui.Box { w: .Fixed(560.0), gap: 8.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
+        let wide: f32 = if s.modal == .Conflict { clash_width(size.w) } else { 560.0 }
+        v.col("card", ui.Box { w: .Fixed(wide), gap: 8.0, style: card, pad: ui.Insets.all(12.0) }) { mut v =>
             if s.modal == .Settings {
                 settings_card(s, mut v, look, std.num.clamp<f32>(size.h - 330.0, 160.0, 480.0))
                 return
             }
             if s.modal == .History {
                 if s.versions.is_empty() { label(mut v, "none", "There are no earlier versions of ${bare_name(s.subject)} yet.", 14.0, FACE_TEXT, look.text) } else { history_card(s, mut v, look, std.num.clamp<f32>(v.vp().h - 260.0, 160.0, 440.0)) }
+                return
+            }
+            if s.modal == .Conflict {
+                if s.clash is .Some(c) { clash_card(s, c, mut v, look, wide - 24.0, std.num.clamp<f32>(size.h - 260.0, 200.0, 620.0)) }
                 return
             }
             if s.modal == .Plugins {
@@ -1004,6 +1014,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     // Typing in the settings leaves the keys where they are.
     let tuned = msg is .Settings(_) && !(msg is .Settings(.Place { to: .Some(_), .. }))
     let had_find = s.find.on
+    let merged = s.merging()
     let had_menu = s.menu is .Some(_)
     let had_cell = s.sheet.cell
     let had_prop = s.prop_tag()
@@ -1018,7 +1029,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if s.inset_tag() != had_inset { if s.inset_cell is .Some(_) { cmds.focus(inset_id(s)) } else if own_inset && s.modal == .None { cmds.focus(page_id(s)) } }
     if finding && s.find.on { cmds.focus(find_id(s)) }
     if !had_menu && s.menu is .Some(_) { cmds.focus(menu_id()) }
-    if s.modal != .None && (s.modal != was || tuned) { cmds.focus(s.dialog_id()) }
+    if s.modal != .None && (s.modal != was || tuned || s.merging() != merged) { cmds.focus(s.dialog_id()) }
     let moved = s.active != tab || s.pane() != pane || s.tabs[s.active].path != path
     if s.modal == .None && (moved || was != .None) && !s.tabs[s.active].path.is_empty() { cmds.focus(if s.find.on && !had_find { find_id(s) } else { page_id(s) }) }
 }
