@@ -1,0 +1,11 @@
+namespace bloodmark.core
+
+test "date parsing treats non-ascii text as plain text" {
+ for s in ["我的中文笔记", "читаю русские заметки", "😀😀😀😀"] {
+   assert parse_moment(s) is .None
+   assert guess(s) is .Str(_)
+ }
+ assert parse_moment("2026-07-22") is .Some(_)
+ assert parse_moment("2026-07-22T09:30") is .Some(_)
+ assert parse_moment("not a date at all") is .None
+}

@@ -1,0 +1,7 @@
+namespace bloodmark.app
+
+test "notes with non-ascii property text open without crashing" {
+ let r = rig("---\ntitle: 我的中文笔记\ndate: 今天写的日记\ntags:\n  - 日记\n---\n你好世界\n")
+ r.show()
+ assert r.text().contains("你好世界")
+}
