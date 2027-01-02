@@ -31,3 +31,13 @@ test "the setting for pinches on a note stands over Obsidian's" {
     update(mut s, .Settings(.Set { name: "pinch", to: "off" }))
     assert !s.config.pinch
 }
+
+test "letters are dropped every few zooms, and never while the zoom stays" {
+    let l = Letters {}
+    let drops: u64 = 0
+    for i in 1..=12 {
+        if l.stale(i.to_f32()) { drops += 1 }
+        for _ in 0..10 { assert !l.stale(i.to_f32()) }
+    }
+    assert drops == 3
+}
