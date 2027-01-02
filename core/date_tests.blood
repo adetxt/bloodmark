@@ -1,0 +1,19 @@
+namespace bloodmark.core
+
+test "a moment is a day, or a day with a time" {
+    assert parse_moment("2026-12-18") is .Some((_, false))
+    assert parse_moment("2026-12-18T09:30:00") is .Some((_, true))
+    assert parse_moment("2026-12-18 09:30") is .Some((_, true))
+    assert parse_moment("2026-12-18T09:30:00") is .Some((ms, _)) && ms % DAY_MS == (9 * 3600 + 30 * 60) * 1000
+    assert parse_moment("2026-12-1") is .None
+    assert parse_moment("yesterday") is .None
+    assert parse_moment("2026-12-18T25:00") is .None
+}
+
+test "words that are ten bytes long are not cut as a date" {
+    // Four Chinese letters take twelve bytes: the tenth is inside the third one.
+    assert parse_moment("使用指南") is .None
+    assert guess("使用指南") == .Str("使用指南")
+    assert guess("2026-12-18") is .Date { time: false, .. }
+    assert parse_moment("二〇二六年十二月十八日") is .None
+}
