@@ -1,4 +1,4 @@
-/// bloodmark: an Obsidian-compatible notes app. This file owns the window and every side
+/// bloodmark: a native notes app for plain Markdown files. This file owns the window and every side
 /// effect; the rest of the program is state in, state out.
 namespace bloodmark
 
