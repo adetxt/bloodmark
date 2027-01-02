@@ -118,7 +118,7 @@ Search takes words, `"a phrase"`, `/a pattern/`, `OR`, `-` and brackets, and the
 - Editor: the name and properties in the page, and slash commands.
 - Notes: daily notes, templates and the first note to open. Folders and notes are picked from a list. Daily notes can also go to a new folder: type its name there.
 - Hotkeys: the keys for every command. Find one by its name or its keys. Giving a command keys that another one has takes them from it, and says so.
-- Agents: the AI agents connected to the vault, and [how to connect one](#ai-agents).
+- Agents: the [chat agents](#chat-in-the-right-sidebar) on this Mac with what is left of their plans, the AI agents connected to the vault, and [how to connect one](#ai-agents).
 
 A setting you changed has an arrow beside it that undoes that: it goes back to what the vault has in Obsidian, or to what bloodmark comes with.
 If bloodmark can't save the settings, it says so and keeps trying. If it can't read the file they are in, it keeps that file, with `.damaged` after its name, and uses the settings it can still make out.
@@ -331,7 +331,7 @@ most of them is a company's servers. Notes can also hold text from others that t
 ## Work on it
 
 `blood check && blood test && blood lint`. `core/` is the note format, index and text editing;
-`app/` is state, disk and views; `main.blood` is the window loop, `mac/menu.m` adds to the app menu, `listen.blood` the background reader, and `serve.blood` the server for AI agents.
+`app/` is state, disk and views; `main.blood` is the window loop, `mac/menu.m` adds to the app menu, `mac/chat*.m` runs the chat agents (`mac/chat_test.m` tests that, with the command at its top), `listen.blood` the background reader, and `serve.blood` the server for AI agents.
 
 `bloodmark VAULT --shot FILE.png [STEP...]` runs steps such as `open:Note.md`, `type:text`,
 `wait:5`, `find:replace`, `seek:text`, `rclick:X,Y`, `hover:X,Y` (with ⌘ held), `drag:X,Y,X,Y`, `view:N`, `keys:WORDS`, `cam:X,Y,ZOOM`, `pinch:X,Y,PERCENT`, `print:/path/File.pdf`, `attach:/path/File.png` or `graph`, writes a screenshot and quits.
@@ -348,7 +348,7 @@ with a bigger mark for 16 and 32 points.
 
 ## Fonts
 
-The text is in [OpenMono](https://github.com/anomalyco/openmono) Kinky 1.002 and names are in [Anton](https://github.com/googlefonts/AntonFont), as on blood-lang.org. Both are under the SIL Open Font License. The files are in `fonts`, their licences in `licenses/openmono.txt` and `licenses/anton.txt`. The app carries them packed as `fonts.zst`, and unpacks them into `~/Library/Caches/bloodmark/fonts` the first time it runs, so it stays small.
+The text is in [OpenMono](https://github.com/anomalyco/openmono) Kinky 1.002 and names are in [Anton](https://github.com/googlefonts/AntonFont), as on blood-lang.org. Both are under the SIL Open Font License. The files are in `fonts`, their licences in `licenses/openmono.txt` and `licenses/anton.txt`. The app carries them packed as `fonts.zst`, and unpacks them into `~/Library/Caches/bloodmark/fonts` the first time it runs, so it stays small. `fonts/fonts.zst` holds the same files as the folder, so change both together. The fonts here have no hinting, which macOS ignores, and no glyph names. Their outlines, characters and ligatures are as they were.
 
 ## Maps
 
