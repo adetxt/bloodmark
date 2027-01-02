@@ -105,6 +105,8 @@ fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 /// The faces everything is set in, registered by `main`. All of a page is in one width, as in a
 /// terminal; the poster face is for the one name that matters most.
 pub const FACE_TEXT: u8 = 20
+/// Nothing is drawn in this one. Registering it again drops the letters kept for every font.
+pub const FACE_SPARE: u8 = 40
 pub const FACE_MED: u8 = 21
 pub const FACE_STRONG: u8 = 22
 /// Labels in capitals.

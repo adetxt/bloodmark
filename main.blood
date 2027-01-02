@@ -455,6 +455,9 @@ priv fn put_faces(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, fonts: str) need
     r.font(bloodmark.app.FACE_MATH, "STIXTwoMath-Regular")
 }
 
+/// Makes the toolkit drop the letters it keeps, which it does whenever a font is registered.
+priv fn drop_letters(mut r: ui.app.Runner<Win, bloodmark.app.Msg>) needs { ui.WindowHost } { r.font(bloodmark.app.FACE_SPARE, "Menlo-Regular") }
+
 /// Sends one of `taps` to the window.
 priv fn tap(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, t: (u32, u32, i32, i32)) needs { ui.WindowHost } {
     let _ = r.with_window(.Main, { mut w => { let _ = w.post_event(t.0, t.1, if t.0 < 6 { t.2 * 16 } else { t.2 }, if t.0 < 6 { t.3 * 16 } else { t.3 }) } })
@@ -524,6 +527,7 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
     let getter = Getter { child: .None }
     defer { let Getter { child } = move getter; if move child is .Some(c) { std.sys.IoChild.abort(move c) }; bloodmark.app.clear_update(s.updates.dir) }
     let zoom: u64 = 100
+    let letters = bloodmark.app.Letters {}
     let pad: Option<Trackpad> = .None
     let menus = false
     // The step `ink` lets a screenshot run it too, and tells how fast its frames came.
@@ -554,6 +558,7 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
             s.rev += 1
             r.invalidate(.Main)
         }
+        if letters.stale(s.desk.cam.k) { drop_letters(mut r) }
         if s.prefs.zoom != zoom && r.is_open(.Main) {
             zoom = s.prefs.zoom
             let _ = r.with_window(.Main, { mut w => { let _ = w.set_ui_scale(zoom * 10) } })

@@ -12,6 +12,27 @@ pub fn zoom_by(dy: f32) -> f32 { std.f32.exp(0.0 - std.num.clamp<f32>(dy, -120.0
 /// gives it.
 pub fn pinch_scroll(k: f32) -> i32 { std.f32.round(std.f32.ln(std.num.clamp<f32>(k, 0.6, 1.7)) / ZOOM_PACE * 16.0).to_i32() }
 
+/// How many zooms of a canvas are drawn before the letters kept for them are dropped.
+const LETTER_ZOOMS: u64 = 4
+
+/// Counts the zooms a canvas was drawn at. The toolkit keeps the letters of every size it draws, and
+/// draws boxes for new ones once it has no room left.
+@derive(Copy)
+pub struct Letters {
+    k: f32 = 0.0
+    zooms: u64 = 0
+}
+
+/// Notes that the canvas is now at zoom `k`, and returns whether to drop the letters kept so far.
+pub fn Letters.stale(mut l: Letters, k: f32) -> bool {
+    if k == l.k { return false }
+    l.k = k
+    l.zooms += 1
+    if l.zooms < LETTER_ZOOMS { return false }
+    l.zooms = 0
+    true
+}
+
 /// How far a pinch goes before a note's text changes by one point.
 const TEXT_STEP: f32 = 1.06
 
