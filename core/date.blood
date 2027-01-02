@@ -62,7 +62,7 @@ priv fn digits(s: str, at: u64, n: u64) -> Option<i64> {
 
 /// Reads `2026-07-22`, or that with a time after a `T` or a space. The flag says it has a time.
 pub fn parse_moment(s: str) -> Option<(i64, bool)> {
-    if s.len() < 10 { return .None }
+    if s.len() < 10 || !s.is_char_boundary(10) { return .None }
     let day = std.time.parse_date(cut(s, 0, 10)) catch { std.Malformed { .. } => return .None }
     let ms = std.time.days_from_civil(day) * DAY_MS
     if s.len() == 10 { return .Some((ms, false)) }
