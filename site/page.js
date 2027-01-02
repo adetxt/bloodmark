@@ -166,7 +166,7 @@
 
   // ---- The scale ----
   {
-    const canvas = $("scale"), p = press(canvas), OURS = 6.92
+    const canvas = $("scale"), p = press(canvas), OURS = 7
     const THINGS = {
       song: { mb: 9.6, say: () => "9.6 MB. The song is heavier." },
       floppy: { mb: 1.474, most: 5, say: n => n < 5 ? `${n} ${n > 1 ? "floppies hold" : "floppy holds"} ${(n * 1.474).toFixed(1)} MB. bloodmark is still heavier.` : "5 floppies hold 7.4 MB, so bloodmark would come on five." },
