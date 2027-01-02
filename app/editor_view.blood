@@ -1050,6 +1050,7 @@ fn paint_note(mut v: ui.View<Msg>, s: State, look: Look, l: Laid, text: str, not
 
 /// Paints the caret, and before it the letters an input method is still composing.
 fn paint_caret(mut v: ui.View<Msg>, s: State, look: Look, r: Row, caret_x: f32, at: Page) {
+    if s.chat.typing { return }
     let k = at.k
     let x = at.x + caret_x * k
     let r = Row { y: r.y + r.rise, h: r.h - r.rise - r.sink, ..r }

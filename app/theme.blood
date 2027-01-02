@@ -32,6 +32,9 @@ pub struct Look {
     pub heads: Vec<Option<ui.Color>> = []
 }
 
+/// What is well, or goes in: a live connection, lines added.
+fn Look.good(l: Look) -> ui.Color { ui.Color.from_rgb(if l.bg.r + l.bg.g + l.bg.b < 1.5 { 0x35b46f } else { 0x1f7f4b }, 1.0) }
+
 /// The dark and the light side of a theme read from its stylesheet.
 pub struct Looks {
     pub dark: Look

@@ -143,11 +143,15 @@ priv fn place_in(mut v: ui.View<Msg>, text: str, at: Vec<(u64, u64)>, font: ui.F
 }
 
 /// A property's text while it is written: it wraps, Shift-Return starts a line, Return saves.
-priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, f: ui.Rect, k: f32) { text_area(s, b, mut v, look, f.w, f.h, k, .None) }
+priv fn prop_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, f: ui.Rect, k: f32) { text_area(s, b, mut v, look, f.w, f.h, k, .None, .Value) }
+
+/// What a box of text is for: a property's value, two versions put together, or a message to an agent.
+@derive(Copy, Eq)
+enum Writing { Value, Result, Message }
 
 /// Text being written in a box `w` by `h`, as a property or, when `page` tells how far that is
 /// scrolled and whether to keep the caret in view, as the text put together from two versions.
-fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, k: f32, page: Option<(f32, bool)>) {
+fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look, w: f32, h: f32, k: f32, page: Option<(f32, bool)>, to: Writing) {
     let small = ui.Font.sized(14.0, FACE_TEXT)
     let font = zoomed(mut v, small, k)
     let lines = wrap_places(mut v, b.text, small, w - 16.0)
@@ -159,6 +163,11 @@ fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look
     let above = if row == 0 { 0 } else { place_in(mut v, b.text, lines, small, caret_x, (row - 1).to_f32() * LINE_H + 1.0) }
     let below = if row + 1 >= lines.len() { b.text.len() } else { place_in(mut v, b.text, lines, small, caret_x, (row + 1).to_f32() * LINE_H + 1.0) }
     let whole = page is .Some(_)
+    let chat = to == .Message
+    let part = if chat { s.chat.compose.clone() } else { s.compose.clone() }
+    let hints: Vec<str> = if chat { s.chat_hints() } else { [] }
+    // The message box is always there, so its caret shows only while it has the keys.
+    let caret = !chat || s.chat.typing
     let most = std.num.max<f32>(lines.len().to_f32() * LINE_H + 9.0 - h, 0.0)
     let scroll: f32 = 0.0
     if page is .Some(p) {
@@ -176,29 +185,51 @@ fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look
         while to < l.1 { to = std.text.next_grapheme(b.text, to); one.push((to, v.measure_text(bloodmark.core.cut(b.text, l.0, to), small))) }
         steps.push(move one)
     }
-    let st = v.style(ui.Style { clip_children: true, bg: .Some(look.hover), radius: 2.0 * k })
+    let st = v.style(ui.Style { clip_children: true, bg: if chat { .None } else { .Some(look.hover) }, radius: 2.0 * k })
     v.stack("q", ui.Box { w: .Fixed(w * k), h: .Fixed(h * k), style: st }) { mut v =>
-        if b.text.is_empty() && s.compose.is_empty() { paint_mid(mut v, "empty", 8.0 * k, 0.0, w * k, 30.0 * k, font, look.faint) }
+        if b.text.is_empty() && part.is_empty() { paint_mid(mut v, if chat { "Ask, or type @ to mention a file" } else { "empty" }, 8.0 * k, 0.0, w * k, 30.0 * k, font, look.faint) }
         for i in 0..lines.len() {
             let (a, z) = lines[i]
             let y = (4.5 + i.to_f32() * LINE_H - scroll) * k
             if whole && (y < -LINE_H || y > h) { continue }
+            let words = bloodmark.core.cut(b.text, a, z)
+            if chat {
+                for p in pills_in(words, s.chat.mentions) {
+                    let from = v.measure_text(bloodmark.core.cut(words, 0, p.0), small)
+                    paint_box(mut v, 8.0 + from, y + 1.0, v.measure_text(bloodmark.core.cut(words, p.0, p.1), small), LINE_H - 2.0, look.hover, 5.0)
+                }
+            }
             if sel_a < sel_z && sel_a <= z && sel_z > a {
                 let x0 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.max(sel_a, a)), small)
                 let x1 = v.measure_text(bloodmark.core.cut(b.text, a, std.num.min(sel_z, z)), small)
                 paint_box(mut v, (8.0 + x0) * k, y, std.num.max<f32>(x1 - x0, 4.0) * k, LINE_H * k, look.select, 2.0)
             }
-            if i == row && !s.compose.is_empty() {
-                let before = "${bloodmark.core.cut(b.text, a, b.caret)}${s.compose}"
+            if i == row && !part.is_empty() {
+                let before = "${bloodmark.core.cut(b.text, a, b.caret)}$part"
                 paint_mid(mut v, "$before${bloodmark.core.cut(b.text, b.caret, z)}", 8.0 * k, y, w * k, LINE_H * k, font, look.text)
                 paint_box(mut v, (8.0 + v.measure_text(before, small)) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0)
                 continue
             }
-            paint_mid(mut v, bloodmark.core.cut(b.text, a, z), 8.0 * k, y, w * k, LINE_H * k, font, look.text)
-            if i == row { paint_box(mut v, (8.0 + caret_x) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0) }
+            if chat {
+                for p in pill_inks(words, s.chat.mentions, look, look.text) { paint_mid(mut v, bloodmark.core.cut(words, p.0, p.1), 8.0 + v.measure_text(bloodmark.core.cut(words, 0, p.0), small), y, w, LINE_H, font, p.2) }
+            } else { paint_mid(mut v, words, 8.0 * k, y, w * k, LINE_H * k, font, look.text) }
+            if i == row && caret { paint_box(mut v, (8.0 + caret_x) * k, y + 2.0 * k, 1.5, (LINE_H - 4.0) * k, look.accent, 0.0) }
+        }
+        // The icons are children of this box, and those come after all that is painted.
+        if chat {
+            for i in 0..lines.len() {
+                let (a, z) = lines[i]
+                let y = 4.5 + i.to_f32() * LINE_H - scroll
+                if y < -LINE_H || y > h || (i == row && !part.is_empty()) { continue }
+                let words = bloodmark.core.cut(b.text, a, z)
+                for p in pills_in(words, s.chat.mentions) {
+                    let x = 8.0 + v.measure_text("${bloodmark.core.cut(words, 0, p.0)}$BLANK@$BLANK", small)
+                    v.row("pill${a + p.0}", placed(x, y + (LINE_H - 14.0) / 2.0, 14.0, 14.0)) { mut v => glyph(mut v, "i", pill_icon(s.chat.mentions[p.2].path), 14.0, look.muted) }
+                }
+            }
         }
     }
-    v.describe_label(if whole { "Result" } else { "Property value" })
+    v.describe_label(match to { .Result => "Result", .Value => "Property value", .Message => "Message" })
     v.on_input { move e =>
         // The letter under the pointer.
         let i = std.num.min(std.num.max<f32>((e.y / k - 4.5 + scroll) / LINE_H, 0.0).to_u64(), steps.len() - 1)
@@ -206,13 +237,22 @@ fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look
         let x = e.x / k - 8.0
         for n in 1..steps[i].len() { if x > (steps[i][n - 1].1 + steps[i][n].1) / 2.0 { at = steps[i][n].0 } }
         match e.kind {
-            .Down { clicks, .. } => .Send(typed(whole, scroll, if clicks == 2 { .Word { at } } else if clicks > 2 { if whole { .Line { at } } else { .All } } else { .Place { at, extend: e.mods.shift } }))
-            .Move => if whole && s.dragging { .Send(typed(whole, scroll, .Place { at, extend: true })) } else { .Pass }
+            .Down { clicks, .. } => .Send(typed(to, scroll, if clicks == 2 { .Word { at } } else if clicks > 2 { if whole { .Line { at } } else { .All } } else { .Place { at, extend: e.mods.shift } }))
+            .Move => if whole && s.dragging { .Send(typed(to, scroll, .Place { at, extend: true })) } else { .Pass }
             .Up { .. } | .Cancel => if whole { .Send(.DragEnd) } else { .Pass }
-            .Wheel { dy, .. } => if whole { .Send(typed(whole, std.num.clamp<f32>(scroll + dy, 0.0, most), .Scroll)) } else { .Pass }
-            .Text { text } => .Send(typed(whole, scroll, .Insert(text.clone())))
-            .Composing { text, .. } => .Send(typed(whole, scroll, .Compose(text.clone())))
+            .Wheel { dy, .. } => if whole { .Send(typed(to, std.num.clamp<f32>(scroll + dy, 0.0, most), .Scroll)) } else { .Pass }
+            .Text { text } => .Send(typed(to, scroll, .Insert(text.clone())))
+            .Composing { text, .. } => .Send(typed(to, scroll, .Compose(text.clone())))
             .Key { key, .. } => {
+                if chat && part.is_empty() && !e.mods.cmd {
+                    let hinted = !hints.is_empty() && !e.mods.shift
+                    if key == .Enter && (e.mods.shift || e.mods.opt) { return .Send(typed(to, scroll, .Insert("\n"))) }
+                    if hinted && (key == .Enter || key == .Tab) { return .Send(.Chat(.Mention(hints[std.num.min(s.chat.pick, hints.len() - 1)].clone()))) }
+                    if hinted && (key == .Up || key == .Down) { return .Send(.Chat(.Step { up: key == .Up })) }
+                    if hinted && key == .Escape { return .Send(.Chat(.Hush)) }
+                }
+                if chat && key == .Enter { return if part.is_empty() { .Send(.Chat(.Send)) } else { .Pass } }
+                if chat && key == .Tab { return .Pass }
                 if !whole {
                     if key == .Enter { return .Send(.Prop(if e.mods.shift { .Type(.Insert("\n")) } else { .Done })) }
                     if key == .Tab { return .Send(.Prop(.Next)) }
@@ -220,17 +260,17 @@ fn text_area(s: State, b: bloodmark.core.Buffer, mut v: ui.View<Msg>, look: Look
                 }
                 if key == .Up || key == .Down {
                     let up = key == .Up
-                    if !e.mods.cmd { return .Send(typed(whole, scroll, .Jump { at: if up { above } else { below }, extend: e.mods.shift })) }
-                    if whole { return .Send(typed(whole, scroll, .Go { to: if up { .DocStart } else { .DocEnd }, extend: e.mods.shift })) }
+                    if !e.mods.cmd { return .Send(typed(to, scroll, .Jump { at: if up { above } else { below }, extend: e.mods.shift })) }
+                    if whole { return .Send(typed(to, scroll, .Go { to: if up { .DocStart } else { .DocEnd }, extend: e.mods.shift })) }
                 }
-                if key_act(key, e.mods) is .Some(act) { .Send(typed(whole, scroll, act.clone())) } else { .Pass }
+                if key_act(key, e.mods) is .Some(act) { .Send(typed(to, scroll, act.clone())) } else { .Pass }
             }
             _ => .Pass
         }
     }
 }
 
-priv fn typed(whole: bool, scroll: f32, move act: Act) -> Msg { if whole { .Clash(.Type { act: move act, scroll }) } else { .Prop(.Type(move act)) } }
+priv fn typed(to: Writing, scroll: f32, move act: Act) -> Msg { match to { .Result => .Clash(.Type { act: move act, scroll }), .Value => .Prop(.Type(move act)), .Message => .Chat(.Type { act: move act, scroll }) } }
 
 /// Lays out a note's name and properties `wide` across, for card `id` or for the note's own page.
 fn lay_head(mut v: ui.View<Msg>, s: State, look: Look, id: str, title: str, rows: Vec<PropRow>, wide: f32, page: Option<PageHead>) -> Head {

@@ -5,7 +5,7 @@ namespace bloodmark.app
 /// Whether pasted files belong in the open note, rather than in a box that takes only words.
 pub fn State.takes_files(s: State) -> bool {
     let t = s.tabs[s.active]
-    bloodmark.core.is_note_path(t.path) && t.mode != .Reading && !s.pasting && s.modal == .None && s.prop is .None && s.area is .None
+    bloodmark.core.is_note_path(t.path) && t.mode != .Reading && !s.pasting && !s.chat.pasting && s.modal == .None && s.prop is .None && s.area is .None
 }
 
 /// The folder for attachments of the note at `path`.

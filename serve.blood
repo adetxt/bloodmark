@@ -6,15 +6,18 @@ namespace bloodmark
 const SERVE: str = "--mcp"
 /// This one keeps the agent from changing anything.
 const READ_ONLY: str = "--read-only"
+/// And this one that it serves the window's own chat, which isn't counted among the connected agents.
+const FOR_CHAT: str = "--for-chat"
 /// Where in bloodmark's folder the connected agents are told of.
 const AGENTS: str = "agents"
 
 /// Serves the vault that `args` name, or all that were opened in bloodmark, until the agent hangs up.
 /// Returns the exit code.
 fn serve(args: Vec<str>, library: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let (vault, writes) = ("", true)
+    let (vault, writes, quiet) = ("", true, false)
     for i in 1..args.len() {
         if args[i] == READ_ONLY { writes = false; continue }
+        if args[i] == FOR_CHAT { quiet = true; continue }
         // An empty folder is a slip, such as a variable that isn't set, and mustn't open every vault.
         if args[i].is_empty() || args[i].starts_with("--") || !vault.is_empty() { std.sys.Stdio.eprintln("usage: bloodmark $SERVE [VAULT] [$READ_ONLY]"); return 2 }
         vault = bare_folder(args[i])
@@ -36,7 +39,7 @@ fn serve(args: Vec<str>, library: str) -> u8 needs { std.sys.Fs, std.sys.Clock, 
                 let (now, _): (i64, i64) = bloodmark.app.clock() catch { std.sys.IoError { .. } => (0, 0) }
                 let _ = session.reply_tool(call.id, reach.answer(call.name, call.arguments_raw, now))
             }
-            if library.is_empty() || reach.last.is_empty() || reach.last == told { continue }
+            if quiet || library.is_empty() || reach.last.is_empty() || reach.last == told { continue }
             if name is .Some(n) {
                 told = reach.last.clone()
                 here.announce("$library/$AGENTS", std.time.wall_ns(), told, n, writes) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodmark: its windows can't be told of this agent") }

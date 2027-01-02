@@ -39,7 +39,7 @@ What the app does in detail, one part at a time. For what it is and how to insta
 
 ## Going online
 
-bloodmark doesn't go online unless you ask it to, in one of two ways.
+bloodmark doesn't go online unless you ask it to, in one of three ways. Agents you chat with go online themselves.
 
 "Web pages on a canvas" in the settings loads the pages that the link
 cards on an open canvas lead to, with their styles and pictures. Those sites see your internet address, as they do when you
@@ -51,6 +51,8 @@ bar at the bottom and in `About bloodmark`. `download` there gets it from GitHub
 checksum published with it, and `restart to update` saves your notes, replaces the app and opens the vault again. If the app can't be replaced, the old one stays.
 Windows of other vaults keep running the old version until you close them.
 `About bloodmark` in the same menu shows the version you have.
+
+Opening **Settings → Agents → Chat agents** asks for [what is left of your plans](#chat-in-the-right-sidebar). If Command Code is installed and signed in, bloodmark asks its server itself, with your Command Code key.
 
 ## Tabs and panes
 
@@ -231,8 +233,49 @@ other programs.
 
 ## AI agents
 
+### Chat in the right sidebar
+
+Drag either sidebar’s inside edge to resize it. Bloodmark remembers the file list, chat and other right sidebar widths separately for each vault.
+
+Choose the robot on the right or run **Open AI chat** from the command palette, and write. The agent starts with your first message. Sign in through the agent’s own command first.
+
+| Agent | What bloodmark starts | How they talk |
+| --- | --- | --- |
+| Claude Code | `claude -p` | its own stream of JSON |
+| Codex | `codex app-server` | its own app server |
+| OpenCode | `opencode acp` | Agent Client Protocol (ACP) |
+| Command Code | `commandcode acp` or `command-code acp` | Agent Client Protocol (ACP) |
+
+Claude Code and Codex need no adapter. After installing an agent, click the refresh icon in **Settings → Agents → Chat agents**. For Claude Code, Codex and Command Code, bars there show how much is left of your plan’s limits, such as the 5-hour session and the week. bloodmark asks for them each time the settings open, and the refresh icon asks again. Claude Code and Codex answer through their own programs. For Command Code, bloodmark reads the key that `commandcode login` left in `~/.commandcode/auth.json`, sends it to `api.commandcode.ai` and nowhere else, and doesn’t keep it. OpenCode has no way to ask. The chat shows how full the conversation is, above the message box.
+
+**Messages.** Return sends and Shift-Return starts a new line. A message sent while a reply is coming waits above the box and goes next, once there are no edits left to review. The stop button ends the reply but keeps the conversation, and puts messages that were waiting back in the box. If a message got no reply, **Try again** sends it once more.
+
+**The vault.** The agent can look through the whole vault by itself: it searches, lists and reads files with the tools of bloodmark’s own [MCP server](#connect-an-external-agent-over-mcp), which the chat starts for it, for this vault and for reading only. With each message it is also told which files are open in tabs and which one is in front, so “this note” means that one.
+
+**Steps.** While the agent works, a line above the reply says what it is doing, how many tools it used and for how long. Click it to unfold the steps, and click a step for the thought, or for what went into the tool and what came out. The line stays with the reply, folded again with another click. Not every model shares its thoughts.
+
+**Mentions.** Type `@` to point at a note, canvas, base or folder by name. The arrow keys choose, Return or Tab takes the choice, and Escape puts the list away. **+** opens a list to search instead. A mention stands in the text and goes with that one message: a file with its current text, a folder with the list of its files, and a base with the rows of its first view, up to 200. Delete it like a letter. What is too long to come along, past 200 KB in all, the agent reads by itself.
+
+**Chats.** A chat is one conversation with one agent, and every message in it goes to that same conversation. The clock in the header lists earlier chats to go on with or delete. The pencil starts a new one, and so does choosing another agent.
+
+**Agent and model.** Both menus sit beside the send button. Opening the model menu starts the agent to ask what it offers. bloodmark remembers the model for each agent and the effort for each model in this vault.
+
+The agent can suggest new text for a note, new notes, canvases, bases and folders, and new names or places for files and folders. The mode beside **+** says what happens to that:
+
+- **Ask** answers without changing anything.
+- **Review** is the default. Red lines leave the note and green lines go in. Accept or reject one change at a time, or decide on all of them together. Pending edits are held in memory until you decide or quit.
+- **Auto** applies valid proposals immediately. It can change any note in the vault, and rename or move any file. Choosing another agent resets the mode to Review.
+
+The text of any Markdown note can change through chat, mentioned or not. Canvases and bases that exist can be renamed and moved, but what is in them can’t change. Nothing is deleted, and a new file never replaces one that is there. Renaming rewrites the links in other notes, as it does by hand. A reply with one suggestion that can’t be carried out is turned down whole. If a note that wasn’t mentioned changed while the agent worked, Auto shows its edits instead of saving them. If a note changes during a turn, reject the stale edits and ask again. Other notes in the same batch may still be saved. Accepted edits use normal saves and version history when enabled. The agent has to return the requested edit format. An ordinary answer alone never changes a note.
+
+The agent runs in a folder of its own, and the macOS sandbox denies it any direct reading or writing of the open vault. It reads only through bloodmark’s server, which runs outside the sandbox and can’t write. bloodmark turns off the agent’s other tools and MCP servers where it can, and declines every other request for permission. Only use agents you trust: their own configuration, outside services and files outside the vault are beyond these protections. An agent can send your messages, and any note it reads, to the company that runs its model.
+
+Chats are kept on this Mac in plain text beside the vault’s settings: the latest 50, with up to 200 messages each. Going on with an old chat resumes the agent’s own conversation. If the agent no longer has it, bloodmark starts another with the last ten messages. Deleting a chat doesn’t erase the agent’s own records.
+
+### Connect an external agent over MCP
+
 An AI agent that speaks MCP (Model Context Protocol), such as Claude Code or Claude Desktop, can work in your vaults. bloodmark is the server itself.
-"Agents" in the settings shows how to set one up, with the paths filled in and a button to copy it. "Set up for" has two versions:
+**Settings → Agents → Vault access** shows how to set one up, with the paths filled in and a button to copy it. "Set up for" has two versions:
 
 - Every vault: the agent can use any vault you have opened in bloodmark, also ones you open later. It sees them with `list_vaults`, and every answer says which one it is about.
   When it names none, it gets the one you had opened last when it started. Vaults that only Obsidian knows are left out.
@@ -262,7 +305,7 @@ For one vault, its folder comes after `--mcp`: `--mcp '/Users/you/Notes'`, or `[
 The agent starts this bloodmark itself, without a window, and it stops when the agent does. The app needn't be open, but can be. To keep an agent to two
 vaults out of several, add an entry for each, under different names.
 
-While an agent is connected, the bar at the bottom of the window of the vault it last used says so. Click it for the agents' names and whether they can edit.
+While agents are connected, the bar at the bottom of the window of the vault they last used shows a green dot and `MCP •` with how many there are. Click it for the agents' names and whether they can edit.
 
 | Tool | What it does |
 |---|---|
@@ -282,7 +325,7 @@ To let an agent read and nothing else, add `--read-only`: at the end of the comm
 An agent's changes are saved like your own. They are merged with what you are writing in the window, and the text a note had before the agent first changed it is kept as
 an earlier version, if version history is on. Agents can't reach files outside their vaults, or hidden folders such as `.obsidian`.
 
-bloodmark talks only to the program that started it and opens no connection. What the agent reads, though, goes wherever the agent sends it, which for
+In MCP server mode, bloodmark talks only to the program that started it and opens no connection. What the agent reads, though, goes wherever the agent sends it, which for
 most of them is a company's servers. Notes can also hold text from others that tries to steer an agent, so look at what it asks to do.
 
 ## Work on it

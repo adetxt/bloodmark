@@ -1,0 +1,527 @@
+namespace bloodmark.app
+
+/// A window with the chat open and an agent ready in it.
+priv fn chatting(text: str) -> Rig {
+    let r = rig(text)
+    r.rail("chat")
+    chat_event(mut r.s, r#"{"kind":"catalog","value":"Codex","agents":[{"installed":true,"name":"Codex","command":"codex"},{"installed":true,"name":"OpenCode","command":"opencode"}]}"#)
+    chat_event(mut r.s, r#"{"kind":"session","value":"one","detail":"Codex"}"#)
+    r.show()
+    r
+}
+
+priv fn Rig.type_chat(mut r: Rig, words: str) { r.send(.Commit { text: words.clone() }) }
+
+/// What the agents' side sends for a whole reply.
+priv fn Rig.reply(mut r: Rig, words: str) {
+    chat_event(mut r.s, "{\"kind\":\"chunk\",\"value\":\"$words\"}")
+    chat_event(mut r.s, "{\"kind\":\"done\",\"value\":\"$words\"}")
+    chat_event(mut r.s, r#"{"kind":"status","value":"Ready"}"#)
+    r.show()
+}
+
+priv fn Rig.sent(r: Rig) -> Vec<ChatRequest> { [ChatRequest { kind: q.kind.clone(), value: q.value.clone(), key: q.key.clone(), notes: [ChatNote { path: n.path.clone(), text: n.text.clone() } for n in q.notes] } for q in r.s.chat.outbox if q.kind == "send"] }
+
+test "chat opens ready to type, sends with Enter and shows edits to review" {
+    let r = chatting("first")
+    assert r.s.right && r.s.right_pane == .Chat && r.w.focused() == chat_input_id()
+    r.press(chat_id().child("composer").child("tools").child("plus"))
+    r.press(chat_id().child("pickernotes").child("attach"))
+    r.type_chat("improve")
+    r.key(.Enter, ui.Mods {})
+    assert r.s.chat.status == "Writing" && r.s.chat.draft.text.is_empty()
+    let sent = r.sent()
+    assert sent.len() == 1 && sent[0].notes[0].text == "first" && sent[0].key == "Review"
+    chat_event(mut r.s, r#"{"kind":"chunk","value":"Hello"}"#)
+    assert r.s.chat.stream == "Hello"
+    chat_event(mut r.s, r#"{"kind":"done","value":"Edited","edits":[{"path":"A.md","text":"second"}]}"#)
+    chat_event(mut r.s, r#"{"kind":"status","value":"Ready"}"#)
+    assert r.text() == "first" && r.s.chat.changes.len() == 1
+    r.show()
+    r.press(chat_id().child("review").child("edit0").child("buttons").child("no"))
+    assert r.s.chat.changes.is_empty() && r.text() == "first"
+}
+
+/// Whether the window drew `words` in its last frame.
+priv fn Rig.drew(r: Rig, words: str) -> bool {
+    for t in r.w.slab.v.decl.paint_texts {
+        let (a, n) = (t.byte_off.to_u64(), t.byte_len.to_u64())
+        if n == words.len() && a + n <= r.w.slab.v.decl.bytes.len() && r.w.slab.v.decl.bytes.view_of()[a..a + n] == std.bytes.of_str(words).view_of() { return true }
+    }
+    false
+}
+
+test "every message of a chat stays on screen in one conversation" {
+    let r = chatting("x")
+    for i in 0..3 {
+        r.type_chat("question $i")
+        r.key(.Enter, ui.Mods {})
+        r.reply("answer $i")
+    }
+    assert r.s.chat.messages.len() == 6 && r.sent().len() == 3
+    // No message starts another conversation.
+    for q in r.s.chat.outbox { assert q.kind == "send" || q.kind == "scan" }
+    for i in [1u64, 3, 5] { assert r.w.rect_of(chat_id().child("body").child("said").child("copy$i")) is .Some(_) }
+    for i in 0..3 { assert r.drew("question $i") && r.drew("answer $i") }
+}
+
+test "a long chat follows its newest words until it is scrolled back" {
+    let r = chatting("x")
+    for i in 0..30 { r.s.chat.messages.push(ChatLine { role: if i % 2 == 0 { "You" } else { "Codex" }, text: "line $i\n\nmore\n\nand more" }) }
+    r.show()
+    let said = chat_id().child("body").child("said")
+    let at = r.w.rect_of(said) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert at.h > 300.0
+    assert r.w.rect_of(said.child("copy29")) is .Some(_) && r.w.rect_of(said.child("copy1")) is .None
+    let (x, y) = (at.x + 20.0, at.y + 100.0)
+    r.send(.Wheel { x, y, dy: -100_000.0 })
+    assert !r.s.chat.follow
+    assert r.w.rect_of(said.child("copy1")) is .Some(_) && r.w.rect_of(said.child("copy29")) is .None
+    // New words don't pull away from what is being read. The end takes hold of them again.
+    r.s.chat.messages.push(ChatLine { role: "Codex", text: "late" })
+    r.show()
+    assert r.w.rect_of(said.child("copy1")) is .Some(_)
+    r.send(.Wheel { x, y, dy: 100_000.0 })
+    assert r.s.chat.follow && r.w.rect_of(said.child("copy30")) is .Some(_)
+}
+
+/// The message box as the user reads it, with each mention as `@` and its path.
+priv fn Rig.draft(r: Rig) -> str { undressed(r.s.chat.draft.text, r.s.chat.mentions) }
+
+test "@ suggests files and folders, and the one picked goes with the message" {
+    let r = chatting("open note")
+    let _ = r.s.index.put("Plans/Board.canvas", "{\"nodes\":[]}", 1)
+    let _ = r.s.index.put("Books.base", "views:\n  - type: table\n    name: All\n", 1)
+    r.s.index.link()
+    r.type_chat("see @")
+    // The open file comes first, then the folders at the top.
+    assert r.s.chat_hints() == ["A.md", "Plans/", "Works/", "Works/B.md", "Plans/Board.canvas", "Books.base"]
+    r.type_chat("boa")
+    assert r.s.chat_hints()[0] == "Plans/Board.canvas"
+    r.key(.Enter, ui.Mods {})
+    assert r.draft() == "see @Plans/Board.canvas " && r.s.chat.status != "Writing"
+    assert r.s.chat.mentioned() == ["Plans/Board.canvas"] && r.s.chat_hints().is_empty()
+    // It stands in the text with its icon.
+    assert r.w.rect_of(chat_input_id().child("pill4")) is .Some(_)
+    r.type_chat("and @")
+    r.key(.Down, ui.Mods {})
+    r.key(.Up, ui.Mods {})
+    r.type_chat("books")
+    r.key(.Tab, ui.Mods {})
+    r.type_chat("in @works")
+    assert r.s.chat_hints()[0] == "Works/"
+    r.key(.Enter, ui.Mods {})
+    assert r.draft() == "see @Plans/Board.canvas and @Books.base in @Works/ "
+    r.key(.Enter, ui.Mods {})
+    let sent = r.sent()
+    assert sent.len() == 1 && sent[0].notes.len() == 3 && sent[0].value == "see @Plans/Board.canvas and @Books.base in @Works/"
+    assert sent[0].notes[0].path == "Plans/Board.canvas" && sent[0].notes[0].text == "{\"nodes\":[]}"
+    // A base goes with the rows it has now, and a folder with what is in it.
+    assert sent[0].notes[1].text.contains("rows now") && sent[0].notes[1].text.contains("| Board")
+    assert sent[0].notes[2].text.contains("Works/B.md")
+    // Nothing of it is left for the next message.
+    r.reply("yes")
+    r.type_chat("next")
+    r.key(.Enter, ui.Mods {})
+    assert r.sent()[1].notes.is_empty() && r.s.chat.messages[0].files.len() == 3
+}
+
+test "a mention is one letter to the keys" {
+    let r = chatting("x")
+    r.type_chat("@")
+    r.key(.Escape, ui.Mods {})
+    assert r.s.chat_hints().is_empty() && r.s.chat.draft.text == "@"
+    r.key(.Backspace, ui.Mods {})
+    r.type_chat("a @B")
+    r.key(.Enter, ui.Mods {})
+    let end = r.s.chat.draft.caret
+    // Over it and back.
+    r.key(.Left, ui.Mods {})
+    r.key(.Left, ui.Mods {})
+    assert r.s.chat.draft.caret == 2
+    r.key(.Right, ui.Mods {})
+    assert r.s.chat.draft.caret == end - 1
+    // A press inside lands beside it, and a selection takes all of it.
+    update(mut r.s, .Chat(.Type { act: .Place { at: 6, extend: false }, scroll: 0.0 }))
+    assert r.s.chat.draft.caret == 2 || r.s.chat.draft.caret == end - 1
+    update(mut r.s, .Chat(.Type { act: .Word { at: 20 }, scroll: 0.0 }))
+    assert r.s.chat.draft.range() == (2, end - 1)
+    // What is copied reads as it is sent.
+    r.s.jobs.clear()
+    update(mut r.s, .Chat(.Type { act: .Copy, scroll: 0.0 }))
+    assert r.s.jobs[0] is .Copy { text, .. } && text == "@Works/B.md"
+    r.s.chat.draft.place(end, false)
+    r.key(.Backspace, ui.Mods {})
+    r.key(.Backspace, ui.Mods {})
+    assert r.s.chat.draft.text == "a " && r.s.chat.mentioned().is_empty()
+    r.key(.Char { ch: 'z' }, ui.Mods { cmd: true })
+    assert r.s.chat.mentioned() == ["Works/B.md"]
+    // An address isn't a mention.
+    r.type_chat("mail me@B")
+    assert r.s.chat_hints().is_empty()
+}
+
+test "long and like paths still make mentions that can be told apart" {
+    assert pill_words("Works/B.md") == ("Works/", "B") && pill_words("A.md") == ("", "A") && pill_words("Big/Plans/") == ("Big/", "Plans")
+    let long = "A folder with quite a long name/and more/The note.md"
+    assert pill_words(long) == ("…/", "The note")
+    let all: Vec<Mention> = [new_mention(long, [])]
+    let other = new_mention("Another folder with a long name/too/The note.md", all)
+    assert other.label != all[0].label && !other.label.contains(" ")
+    let pills: Vec<Mention> = []
+    let files: Vec<str> = ["Plans/", "Plans/My board.canvas"]
+    let text = dressed("in @Plans/My board.canvas and @Plans/", files, mut pills)
+    assert pills.len() == 2 && undressed(text, pills) == "in @Plans/My board.canvas and @Plans/"
+}
+
+test "a reply can change a note that wasn't mentioned, but not unseen if it moved" {
+    let r = chatting("x")
+    r.s.chat.mode = "Auto"
+    r.type_chat("fix B")
+    r.key(.Enter, ui.Mods {})
+    chat_event(mut r.s, r#"{"kind":"done","value":"ok","edits":[{"path":"Works/B.md","text":"about nothing"}]}"#)
+    assert r.s.chat.changes.len() == 1 && r.s.chat.accept is .Some(_)
+    r.s.chat.accept = .None
+    r.s.chat.changes.clear()
+    chat_event(mut r.s, r#"{"kind":"status","value":"Ready"}"#)
+    r.type_chat("again")
+    r.key(.Enter, ui.Mods {})
+    let _ = r.s.index.put("Works/B.md", "# Top\nchanged by hand", 2)
+    chat_event(mut r.s, r#"{"kind":"done","value":"ok","edits":[{"path":"Works/B.md","text":"about nothing"}]}"#)
+    assert r.s.chat.changes.len() == 1 && r.s.chat.accept is .None && r.s.chat.detail.contains("changed")
+}
+
+test "a message written during a reply waits for it, and Stop gives it back" {
+    let r = chatting("x")
+    r.type_chat("one")
+    r.key(.Enter, ui.Mods {})
+    r.type_chat("two")
+    r.key(.Enter, ui.Mods {})
+    assert r.sent().len() == 1 && r.s.chat.queue.len() == 1
+    r.reply("first answer")
+    assert r.sent().len() == 2 && r.s.chat.queue.is_empty() && r.s.chat.status == "Writing"
+    r.type_chat("three @B")
+    r.key(.Enter, ui.Mods {})
+    r.key(.Enter, ui.Mods {})
+    r.press(chat_id().child("composer").child("tools").child("send"))
+    assert r.s.chat.status == "Stopping"
+    chat_event(mut r.s, r#"{"kind":"stopped","value":"half an ans"}"#)
+    chat_event(mut r.s, r#"{"kind":"status","value":"Ready"}"#)
+    assert r.s.chat.messages[r.s.chat.messages.len() - 1].text == "half an ans"
+    assert r.draft() == "three @Works/B.md" && r.s.chat.mentioned().len() == 1 && r.s.chat.queue.is_empty() && r.sent().len() == 2
+}
+
+test "a message that got no reply can be sent again" {
+    let r = chatting("x")
+    r.type_chat("hello @A")
+    r.key(.Enter, ui.Mods {})
+    r.key(.Enter, ui.Mods {})
+    chat_event(mut r.s, r#"{"kind":"stopped","detail":"Not signed in"}"#)
+    chat_event(mut r.s, r#"{"kind":"status","value":"Offline","detail":"Not signed in"}"#)
+    r.show()
+    assert r.s.chat.detail == "Not signed in" && r.s.chat.messages.len() == 1
+    r.press(chat_id().child("body").child("said").child("retry").child("b"))
+    assert r.sent().len() == 2 && r.sent()[1].value == "hello @A.md" && r.sent()[1].notes.len() == 1
+    assert r.s.chat.messages.len() == 1 && r.s.chat.status == "Writing"
+}
+
+test "earlier chats open from the list, and another agent starts a new one" {
+    let r = chatting("x")
+    chat_event(mut r.s, r#"{"kind":"sessions","value":"one","sessions":[{"id":"one","agent":"Codex","title":"First","at":0},{"id":"two","agent":"OpenCode","title":"Second","at":1700000000}]}"#)
+    r.show()
+    r.press(chat_id().child("head").child("earlier"))
+    r.press(chat_id().child("sessions").child("s1").child("open"))
+    let last = r.s.chat.outbox[r.s.chat.outbox.len() - 1].clone()
+    assert last.kind == "open" && last.value == "two" && r.s.chat.picker.is_empty()
+    chat_event(mut r.s, r#"{"kind":"session","value":"two","detail":"OpenCode","messages":[{"role":"You","text":"about it","files":["A.md","Gone.md"]},{"role":"OpenCode","text":"yes"}]}"#)
+    assert r.s.chat.agent == "OpenCode" && r.s.chat.messages.len() == 2
+    on_chat(mut r.s, .Connect("Codex"))
+    let next = r.s.chat.outbox[r.s.chat.outbox.len() - 1].clone()
+    assert next.kind == "new" && next.value == "Codex" && r.s.chat.messages.is_empty()
+}
+
+test "typing in the chat leaves the note alone" {
+    let r = chatting("note")
+    r.type_chat("one")
+    r.key(.Enter, ui.Mods { shift: true })
+    r.type_chat("two")
+    r.key(.Char { ch: 'b' }, ui.Mods { cmd: true })
+    r.key(.Char { ch: 'v' }, ui.Mods { cmd: true })
+    update(mut r.s, .Pasted(" pasted"))
+    assert r.s.chat.draft.text == "one\ntwo pasted" && r.text() == "note"
+    let p = r.page()
+    r.click(p.x + p.w - 40.0, p.y + LINE_1)
+    r.send(.Commit { text: "!" })
+    assert r.text() == "note!" && !r.s.chat.typing
+}
+
+test "chat accepts independent changes and rejects stale disk snapshots" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        let text = "one\ntwo\nthree\n"
+        put("/v", "A.md", text)?
+        let _ = scan(mut s)?
+        update(mut s, .Open { path: "A.md", tab: false })
+        s.chat.base = [ChatNote { path: "A.md", text }]
+        stage(mut s, [ChatEdit { path: "A.md", text: "I\nII\ntwo\nIII\n" }])
+        assert s.chat.changes.len() == 2 && !apply_chat(mut s)
+        on_chat(mut s, .Accept(0))
+        assert apply_chat(mut s) && s.text_at("A.md") == "I\nII\ntwo\nthree\n"
+        assert s.chat.changes[0].line == 3
+        put("/v", "A.md", "another editor")?
+        on_chat(mut s, .Accept(std.u64.MAX))
+        assert apply_chat(mut s) && s.chat.changes.len() == 1
+        assert std.sys.Fs.read_text("/v/A.md")? == "another editor"
+    }
+}
+
+test "chat auto applies only attached notes and Ask ignores proposed edits" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        put("/v", "A.md", "a")?
+        put("/v", "B.md", "b")?
+        let _ = scan(mut s)?
+        s.chat.base = [ChatNote { path: "A.md", text: "a" }, ChatNote { path: "B.md", text: "b" }]
+        s.chat.mode = "Ask"
+        s.chat.status = "Writing"
+        let response = r#"{"kind":"done","value":"ok","edits":[{"path":"A.md","text":"A"},{"path":"B.md","text":"B"}]}"#
+        chat_event(mut s, response)
+        assert s.chat.changes.is_empty()
+        s.chat.mode = "Auto"
+        stage(mut s, [ChatEdit { path: "../other.md", text: "bad" }])
+        assert !apply_chat(mut s)
+        chat_event(mut s, response)
+        assert apply_chat(mut s)
+        assert s.text_at("A.md") == "A" && s.text_at("B.md") == "B"
+        assert s.chat.changes.is_empty()
+    }
+}
+
+test "a canvas can't be changed by a reply, and nothing leaves the vault" {
+    let s = State.new("/v")
+    let _ = s.index.put("Board.canvas", "{}", 1)
+    let _ = s.index.put("A.md", "a", 1)
+    s.chat.base = [ChatNote { path: "Board.canvas", text: "{}" }]
+    for bad in [
+        ChatEdit { path: "Board.canvas", text: "[]" }
+        ChatEdit { path: "../out.md", text: "x" }
+        ChatEdit { path: ".obsidian/app.md", text: "x" }
+        ChatEdit { path: "run.sh", text: "x" }
+        ChatEdit { path: "New.canvas", text: "not a canvas" }
+        ChatEdit { kind: "move", path: "A.md", to: "/tmp/A.md" }
+        ChatEdit { kind: "move", path: "A.md", to: "A.canvas" }
+        ChatEdit { kind: "move", path: "Gone.md", to: "B.md" }
+        ChatEdit { kind: "folder", path: "a/../../b" }
+    ] {
+        s.chat.detail = ""
+        stage(mut s, [ChatEdit { path: "Fine.md", text: "ok" }, bad.clone()])
+        assert s.chat.changes.is_empty() && !s.chat.detail.is_empty()
+    }
+}
+
+/// Does the saves, renames and new files that wait, as the window does.
+priv fn carry(mut s: State) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for job in std.mem.take(mut s.jobs) {
+        match job {
+            .Save { path, text, base } => save(mut s, path, text, base)?
+            .Create { path, text } => create(mut s, path, text)?
+            .Rename { source, target } => rename(mut s, source, target)?
+            .NewFolder { path } => new_folder(mut s, path)?
+            _ => {}
+        }
+    }
+}
+
+test "a reply can make notes and folders and rename them, once accepted" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        put("/v", "Plans/Trip.md", "go")?
+        put("/v", "Home.md", "see [[Trip]]")?
+        let _ = scan(mut s)?
+        s.chat.status = "Writing"
+        chat_event(mut s, r#"{"kind":"done","value":"ok","edits":[{"kind":"write","path":"Trips/New.md","text":"fresh"},{"kind":"folder","path":"Empty"},{"kind":"move","path":"Plans/","to":"Trips"},{"kind":"move","path":"Plans/Trip.md","to":"Plans/Rome.md"},{"kind":"write","path":"Plans/Trip.md","text":"went"}]}"#)
+        chat_event(mut s, r#"{"kind":"status","value":"Ready"}"#)
+        assert s.chat.changes.len() == 5 && s.chat.changes[0].kind is .Edit && s.chat.changes[1].kind is .Move
+        assert !apply_chat(mut s) && s.jobs.is_empty()
+        // One at a time: what is left follows the folder to its new name.
+        on_chat(mut s, .Accept(1))
+        assert apply_chat(mut s)
+        carry(mut s)?
+        assert s.chat.changes[0].path == "Trips/Trip.md" && s.chat.changes[1].path == "Trips/Trip.md" && s.chat.changes[1].to == "Trips/Rome.md"
+        on_chat(mut s, .Accept(std.u64.MAX))
+        assert apply_chat(mut s) && s.chat.changes.is_empty()
+        carry(mut s)?
+        assert std.sys.Fs.read_text("/v/Trips/Rome.md")? == "went" && std.sys.Fs.read_text("/v/Trips/New.md")? == "fresh"
+        assert std.sys.Fs.read_text("/v/Home.md")? == "see [[Rome]]"
+        assert std.sys.Fs.exists("/v/Empty")? && !std.sys.Fs.exists("/v/Plans")? && !std.sys.Fs.exists("/v/Trips/Trip.md")?
+    }
+}
+
+test "a new file never replaces one that came meanwhile" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        put("/v", "A.md", "a")?
+        let _ = scan(mut s)?
+        stage(mut s, [ChatEdit { path: "B.md", text: "agent" }, ChatEdit { kind: "move", path: "A.md", to: "C.md" }])
+        put("/v", "B.md", "mine")?
+        put("/v", "C.md", "mine too")?
+        on_chat(mut s, .Accept(std.u64.MAX))
+        assert apply_chat(mut s) && s.chat.changes.len() == 2 && s.jobs.is_empty()
+        assert s.chat.detail.contains("already exists")
+    }
+}
+
+test "a new note that is accepted by itself opens" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        put("/v", "A.md", "a")?
+        let _ = scan(mut s)?
+        stage(mut s, [ChatEdit { path: "Ideas/B.md", text: "b" }])
+        on_chat(mut s, .Accept(0))
+        assert apply_chat(mut s)
+        carry(mut s)?
+        assert s.tabs[s.active].path == "Ideas/B.md" && std.sys.Fs.read_text("/v/Ideas/B.md")? == "b"
+    }
+}
+
+priv fn Rig.fold(r: Rig, key: str) -> ui.Rect { r.w.rect_of(chat_id().child("body").child("said").child("fold$key").child("b")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+test "steps of a reply show folded, unfold, and stay with it" {
+    let r = rig("note")
+    r.rail("chat")
+    r.s.chat.agent = "Codex"
+    r.s.chat.messages = [ChatLine { role: "You", text: "hi" }]
+    r.s.chat.status = "Writing"
+    chat_event(mut r.s, r#"{"kind":"step","at":0,"steps":[{"kind":"thought","title":"Thought process","text":"Let me","state":"done"}]}"#)
+    chat_event(mut r.s, r#"{"kind":"thought","value":" look"}"#)
+    chat_event(mut r.s, r#"{"kind":"step","at":1,"steps":[{"kind":"tool","title":"Search notes","hint":"rome","state":"running"}]}"#)
+    chat_event(mut r.s, r#"{"kind":"activity","value":"Searching the vault"}"#)
+    chat_event(mut r.s, r#"{"kind":"tick","at":3}"#)
+    r.show()
+    assert r.drew("Searching the vault · 1 tool call · 3s") && !r.drew("Search notes")
+    let at = r.fold("1")
+    assert at.w > 0.0
+    r.click(at.x + 40.0, at.y + 8.0)
+    assert r.drew("Search notes") && r.drew("rome") && !r.drew("Let me look")
+    let steps = r#"[{"kind":"thought","title":"Thought process","text":"Let me look","state":"done"},{"kind":"tool","title":"Search notes","hint":"rome","text":"Trip.md","state":"failed"}]"#
+    chat_event(mut r.s, "{\"kind\":\"done\",\"value\":\"Found.\",\"at\":65,\"steps\":$steps}")
+    chat_event(mut r.s, r#"{"kind":"status","value":"Ready"}"#)
+    r.show()
+    assert r.drew("1 tool call · 1m 5s · 1 failed") && r.drew("Search notes") && r.drew("Found.")
+    let inner = r.fold("1/1")
+    r.click(inner.x + 10.0, inner.y + 8.0)
+    assert r.drew("Output") && r.drew("Trip.md")
+    let again = r.fold("1")
+    r.click(again.x + 40.0, again.y + 8.0)
+    assert !r.drew("Search notes") && r.drew("Found.")
+}
+
+test "a message says which tabs are open and which is in front" {
+    let r = rig("note")
+    update(mut r.s, .Open { path: "Works/B.md", tab: true })
+    r.s.chat.agent = "Codex"
+    r.s.chat.draft = bloodmark.core.Buffer.new("hi")
+    on_chat(mut r.s, .Send)
+    let last = r.s.chat.outbox[r.s.chat.outbox.len() - 1]
+    assert last.open == "Works/B.md" && last.tabs == ["A.md", "Works/B.md"]
+}
+
+test "chat saves all accepted hunks once and keeps the previous version" {
+    provide { std.sys.MemFs } {
+        let s = State.new("/v")
+        s.past = "/past"
+        s.clock = 1_000_000_000
+        put("/v", "Note.md", "one\ntwo\nthree")?
+        let _ = scan(mut s)?
+        update(mut s, .Open { path: "Note.md", tab: false })
+        s.chat.base = [ChatNote { path: "Note.md", text: "one\ntwo\nthree" }]
+        stage(mut s, [ChatEdit { path: "Note.md", text: "first\ntwo\nlast" }])
+        on_chat(mut s, .Accept(std.u64.MAX))
+        assert apply_chat(mut s)
+        let saves: Vec<Job> = [j.clone() for j in s.jobs if j is .Save { .. }]
+        assert saves.len() == 1
+        let .Save { path, text, base } = saves[0].clone() else { assert false; return }
+        save(mut s, path, text, base)?
+        assert std.sys.Fs.read_text("/v/Note.md")? == "first\ntwo\nlast"
+        ask_versions(mut s, path)
+        show_versions(mut s, path)
+        assert s.versions.len() == 1 && s.versions[0].text == "one\ntwo\nthree"
+    }
+}
+
+test "sidebar grips resize the editor and remember each vault's widths" {
+    let r = rig("Notes")
+    let initial = r.page()
+    let x = initial.x
+    r.send(.Down { x, y: 280.0 })
+    r.send(.Move { x: x + 30.0, y: 280.0 })
+    r.send(.Move { x: x + 56.0, y: 280.0 })
+    r.send(.Up { x: x + 56.0, y: 280.0 })
+    assert r.s.files_width == 320.0 && r.page().x == x + 56.0
+    r.rail("chat")
+    let right = r.page().x + r.page().w
+    r.send(.Down { x: right, y: 300.0 })
+    r.send(.Move { x: right - 80.0, y: 300.0 })
+    r.send(.Up { x: right - 80.0, y: 300.0 })
+    assert r.s.chat_width == 544.0
+    assert r.page().x + r.page().w == right - 80.0
+    let stored = std.json.decode<Memory>(std.json.encode(r.s.memory()))?
+    assert stored.files_width == 320.0 && stored.chat_width == 544.0
+    assert stored.info_width == RIGHT_W
+}
+
+test "composer selects permissions and effort without sending a message" {
+    let r = rig("Hello")
+    r.s.chat.agent = "Command Code"
+    r.s.chat.status = "Ready"
+    chat_event(mut r.s, r#"{"kind":"options","options":[{"key":"effort","category":"thought_level","current":"low","items":[{"name":"High","value":"high"}]}]}"#)
+    r.rail("chat")
+    let id = ui.key("window").child("root").child("info").child("chat")
+    let toolbar = id.child("composer").child("tools")
+    r.press(toolbar.child("mode"))
+    r.press(id.child("pickermode").child("Auto"))
+    assert r.s.chat.mode == "Auto"
+    r.press(toolbar.child("model"))
+    r.press(id.child("pickermodel").child("thought_level0"))
+    assert r.s.chat.outbox.len() == 1 && r.s.chat.outbox[0].kind == "config" && r.s.chat.outbox[0].value == "high"
+}
+
+test "chat settings keep vault setup separate and connect from the agent list" {
+    let r = rig("Test")
+    chat_event(mut r.s, r#"{"kind":"catalog","agents":[{"installed":true,"name":"OpenCode","command":"opencode"}]}"#)
+    r.s.program = "/tmp/bloodmark"
+    update(mut r.s, .Settings(.ChatSettings))
+    r.show()
+    let root = section_id(.Agents)
+    assert r.w.rect_of(root.child("claude")) is .None
+    r.press(root.child("view").child("access"))
+    assert r.s.agent_access
+    r.press(root.child("format").child("json"))
+    assert r.s.agent_setup_kind == .Other
+    assert r.w.rect_of(root.child("other")) is .Some(_)
+    r.press(root.child("view").child("local"))
+    r.press(root.child("listinstalled").child("cli0").child("head").child("use"))
+    assert r.s.modal == .None && r.s.right && r.s.right_pane == .Chat
+    assert r.s.chat.agent == "OpenCode" && r.s.chat.outbox[0].kind == "new"
+}
+
+test "agents show what is left of their plans, and only when they can tell" {
+    let r = rig("Test")
+    chat_event(mut r.s, r#"{"kind":"catalog","agents":[{"installed":true,"name":"Codex","command":"codex"},{"installed":true,"name":"OpenCode","command":"opencode"}]}"#)
+    update(mut r.s, .Settings(.ChatSettings))
+    on_chat(mut r.s, .Limits)
+    r.show()
+    let list = section_id(.Agents).child("listinstalled")
+    let fill = list.child("cli0").child("limit0").child("bar").child("fill")
+    assert r.s.chat.outbox[0].kind == "limits" && r.s.chat.outbox[0].vault == "/v" && r.w.rect_of(fill) is .None
+    chat_event(mut r.s, r#"{"kind":"limits","value":"Codex","limits":[{"label":"Session (5h)","left":50},{"label":"Weekly (7d)","left":0}]}"#)
+    r.show()
+    let half = r.w.rect_of(fill) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert half.w == (PAGE_ROOM - 24.0) / 2.0
+    assert r.w.rect_of(list.child("cli0").child("limit1")) is .Some(_) && r.w.rect_of(list.child("cli0").child("limit1").child("bar").child("fill")) is .None
+    assert r.w.rect_of(list.child("cli1").child("limit0")) is .None
+    // A new answer takes the place of the old one.
+    chat_event(mut r.s, r#"{"kind":"limits","value":"Codex","detail":"Couldn't get its limits."}"#)
+    r.show()
+    assert r.s.chat.limits.len() == 1 && r.w.rect_of(fill) is .None
+}

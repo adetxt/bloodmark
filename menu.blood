@@ -2,6 +2,9 @@
 namespace bloodmark
 
 extern service AppMenu {
+    fn send_chat(bytes: [u8]) = "bloodmark_chat_send"
+    fn poll_chat(mut bytes: [u8]) -> u64 = "bloodmark_chat_poll"
+    fn close_chat() = "bloodmark_chat_close"
     /// Adds the items. Returns false while there is no menu yet.
     fn add() -> bool = "bloodmark_menu_add"
     fn take() -> u32 = "bloodmark_menu_take"
@@ -10,4 +13,25 @@ extern service AppMenu {
 /// What was picked in the app menu since the last time.
 fn menu_pick() -> Option<bloodmark.app.Msg> needs { AppMenu } {
     match AppMenu.take() { 1 => .Some(.About { check: false }), 2 => .Some(.About { check: true }), _ => .None }
+}
+
+fn pump_chat(mut s: bloodmark.app.State) -> bool needs { AppMenu, std.sys.Fs } {
+    let visible = (s.right && s.right_pane == .Chat) || (s.modal == .Settings && s.settings == .Agents)
+    if visible && !s.chat.scanned { bloodmark.app.on_chat(mut s, .Scan) }
+    // Each time the agents' settings open, since the limits move with every reply.
+    let metered = s.modal == .Settings && s.settings == .Agents && !s.agent_access
+    if !metered { s.chat.metered = false } else if !s.chat.metered { bloodmark.app.on_chat(mut s, .Limits) }
+    for req in s.chat.outbox { AppMenu.send_chat(std.bytes.of_str(std.json.encode(req))) }
+    s.chat.outbox.clear()
+    if s.chat.looks > 0 { s.chat.looks -= 1 }
+    let changed = false
+    for _ in 0..128 {
+        let empty: Vec<u8> = []
+        let n = AppMenu.poll_chat(mut empty)
+        if n == 0 { break }
+        let data: Vec<u8> = Vec.filled(n, 0)
+        if AppMenu.poll_chat(mut data) != n { break }
+        if (try data.to_str()) is .Ok(line) { bloodmark.app.chat_event(mut s, line); changed = true }
+    }
+    bloodmark.app.apply_chat(mut s) || changed
 }
