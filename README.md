@@ -63,8 +63,8 @@ bloodmark stays offline unless you let canvases show web pages or have it check 
 
 You need a Mac with Apple silicon and macOS 15 or later.
 
-1. Download the zip from the [latest release](../../releases/latest) and unzip it.
-2. Move `bloodmark.app` to your Applications folder and open it.
+1. Download bloodmark from the [latest release](../../releases/latest) and open the file.
+2. Drag `bloodmark.app` to your Applications folder and open it from there.
 3. The app isn't notarized by Apple, so macOS blocks it the first time. Go to System Settings, then Privacy & Security, and click Open Anyway.
 
 bloodmark then asks for a vault: a new one, or any folder you have.

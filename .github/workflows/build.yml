@@ -52,7 +52,19 @@ jobs:
           zip="bloodmark-$version-macos-arm64.zip"
           mkdir dist
           ditto -c -k --keepParent build/bloodmark.app "dist/$zip"
-          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          # The disk image is for installing by hand. The app's own updater takes the zip.
+          dmg="bloodmark-$version-macos-arm64.dmg"
+          mkdir "$RUNNER_TEMP/dmg"
+          ditto build/bloodmark.app "$RUNNER_TEMP/dmg/bloodmark.app"
+          ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          # hdiutil now and then finds its own volume busy on GitHub's machines.
+          for try in 1 2 3; do
+            hdiutil create -volname bloodmark -srcfolder "$RUNNER_TEMP/dmg" -fs HFS+ -format UDZO -ov "dist/$dmg" && break
+            [ "$try" -lt 3 ] || exit 1
+            sleep 5
+          done
+          hdiutil verify "dist/$dmg"
+          (cd dist && for file in "$zip" "$dmg"; do shasum -a 256 "$file" > "$file.sha256"; done)
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
