@@ -2,9 +2,9 @@
   <img src="docs/images/banner.svg" alt="bloodmark: your notes, in plain files, in black and red" width="100%">
 </p>
 
-bloodmark is a notes app for the Mac. Point it at a folder of Markdown files and it gives you links, search, a graph, canvases and tables. The files stay yours, readable in any text editor.
+bloodmark is a native notes app for the Mac. Point it at a folder of plain Markdown files and it gives you links and backlinks, search, a graph, canvases, tables, maps and daily notes. The files stay yours, readable in any text editor.
 
-It's a native app written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song.
+It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song. The whole app is 6.7 MB, and its window opens in about 0.3 seconds.
 
 <p align="center">
   <img src="docs/images/dark.png" alt="A note called Red ink in the dark look: white text on black, tags and the open file stamped in red" width="49%">
@@ -19,22 +19,18 @@ It's a native app written in [Blood](https://github.com/anomalyco/blood), and it
 
 Fonts, icons and a world map are included.
 
-| | bloodmark | which is about | Obsidian |
-|---|---|---|---|
-| App on disk | **6.7 MB** | 2 min 47 s of MP3 | 504 MB |
-| Window on screen | **0.3 s** | a blink | 0.5 to 1 s |
-| Memory with 1,000 notes | **59 MB** | two uncompressed 4K pictures | 270 to 280 MB |
-| Memory with 10,000 notes | **159 MB** | five of them | 430 to 440 MB |
-| Power while idle, 10,000 notes | 5 mW | an eighth of one small red LED | 4 mW |
-
-You could keep 76 copies of bloodmark in the space of one Obsidian. Obsidian does more, though: it also runs on Windows, Linux and phones, and has a large library of plugins.
+| | bloodmark | which is about |
+|---|---|---|
+| App on disk | **6.7 MB** | 2 min 47 s of MP3 |
+| Window on screen | **0.3 s** | a blink |
+| Memory with 1,000 notes | **59 MB** | two uncompressed 4K pictures |
+| Memory with 10,000 notes | **159 MB** | five of them |
+| Power while idle, 10,000 notes | 5 mW | an eighth of one small red LED |
 
 <details>
 <summary>How this was measured</summary>
 
 On an M1 Pro with 16 GB and macOS 27, with made-up vaults of short notes, one note open and a window of 1280 × 820. The launch time is for an app that was opened before; the first launch after a restart wasn't measured. Power is what macOS counts for bloodmark's own process, so it leaves out the display and the drawing macOS does for it.
-
-Obsidian is version 1.16.2 without plugins, with the same vaults, note and window size. Its app carries code for both Intel and Apple chips; the Apple half alone would be about 290 MB.
 
 The MP3 is at 320 kbit/s, the CD audio is 16-bit stereo at 44.1 kHz, the picture is 3840 × 2160 at 4 bytes a pixel, and the LED runs on 20 mA at 2 V.
 
@@ -50,7 +46,9 @@ The MP3 is at 320 kbit/s, the CD audio is 16-bit stereo at 44.1 kHz, the picture
 - **Canvases, tables and maps.** The maps are drawn from outlines in the app, so they work on a plane.
 - **Panes and tabs** you can split and drag, and that come back the next time you open the vault.
 - **PDF export**, pictures, sound and video.
+- **Daily notes and templates.** A calendar shows the days that have a note. Click a day to open it or write a new one.
 - **Plugins in Lua** that work with your notes and can't reach the network or other programs.
+- **Obsidian vaults.** Already use Obsidian? Open your vault as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to `.obsidian`. Obsidian's own plugins don't run here.
 
 Every feature is described in the [manual](docs/manual.md).
 
@@ -59,8 +57,6 @@ Every feature is described in the [manual](docs/manual.md).
 If a save fails, the text comes back the next time you open the vault. If another program changed the file first, edits to different lines are merged, and for the same lines you pick from both versions side by side. Earlier versions stay for a week, and deleted notes go to `.trash` in the vault.
 
 bloodmark stays offline unless you let canvases show web pages or have it check for updates.
-
-Already have an Obsidian vault? Open it as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to `.obsidian`. Obsidian's own plugins don't run here.
 
 ## Install
 

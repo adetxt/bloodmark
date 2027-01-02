@@ -25,13 +25,13 @@ What the app does in detail, one part at a time. For what it is and how to insta
 
 - Deleted notes and folders move to `.trash` in the vault.
 - Renaming or moving a note, folder or attachment updates the links and canvas cards that would otherwise break, or lead to another
-  file of the same name. Only the address in a link changes, and it is written by the vault's "New link format" in Obsidian.
+  file of the same name. Only the address in a link changes, and bloodmark uses the shortest path by default, or the vault's "New link format" setting if it has one from Obsidian.
 - bloodmark has its own look, after blood-lang.org: black, red ink stamps and one fixed-width typeface, with a light side.
   "Colors" in the settings can use the vault's Obsidian theme
   instead, with the CSS snippets switched on there and the accent color.
   Fonts, spacing, a theme's options and rules for single parts of the window aren't read. For Minimal, its standard colors
   and heading sizes are built in. `Change theme` in the command list picks another installed theme, for bloodmark only.
-- Obsidian isn't needed. In a vault that has its `.obsidian` folder, bloodmark reads that for the theme, daily notes, templates, homepage, graph settings, hotkeys, bookmarks, slash commands, and where attachments go. It never writes there.
+- Start with a new vault or any folder of Markdown files. If the vault has a `.obsidian` folder, bloodmark reads that for the theme, daily notes, templates, homepage, graph settings, hotkeys, bookmarks, slash commands, and where attachments go. It never writes there.
 - "Notes" in the settings has the daily notes folder, name and template, the templates folder and the first note to open.
   One you haven't changed follows `.obsidian`.
 - What you set in bloodmark, the open tabs and panes, and bookmarks made here are kept in `~/Library/Application Support/bloodmark/vaults`,
@@ -68,8 +68,8 @@ Windows of other vaults keep running the old version until you close them.
 
 ## Pictures, PDFs, sound and video
 
-- Paste a picture or files copied in Finder into a note, or run `Insert attachment` to pick some. They are copied to the folder set in
-  Obsidian under "Default location for new attachments", and linked the way its settings for links say. Files can't be dragged in from Finder.
+- Paste a picture or files copied in Finder into a note, or run `Insert attachment` to pick some. They are copied to the top folder of the vault by default, or to the folder set in
+  the vault's Obsidian settings under "Default location for new attachments", and linked the way its settings for links say. Files can't be dragged in from Finder.
 - PDFs open in a tab, and `![[File.pdf#page=3]]` shows a page in a note. Pinch or ⌘-scroll to zoom. Text in a PDF can't be selected or searched.
 - Sounds play in a tab, in a note and on a canvas card. Click the line to move to another place.
 - Videos show a still. Click it to play the video in your Mac's own player.
@@ -121,14 +121,14 @@ A setting you changed has an arrow beside it that undoes that: it goes back to w
 If bloodmark can't save the settings, it says so and keeps trying. If it can't read the file they are in, it keeps that file, with `.damaged` after its name, and uses the settings it can still make out.
 
 Going from dark to light and back, ink runs down the window. With "Reduce motion" on in macOS the colors change at once.
-Keys start from the ones set in Obsidian. A key given to the search of the Omnisearch or Vault search plugin opens the box that searches everything.
+Keys start from bloodmark's defaults, with any hotkeys saved in the vault's Obsidian settings taking their place. A key given to the search of the Omnisearch or Vault search plugin opens the box that searches everything.
 
 A pinch on a note changes its text size if Obsidian's "Quick font size adjustment" is on. "Pinch to size text" in the settings turns this on or
 off for bloodmark only.
 
 ## Name and properties
 
-A note starts with its name and its properties, as in Obsidian. Source mode shows the properties as they are written in the file.
+A note starts with its name and its properties. Source mode shows the properties as they are written in the file.
 
 - Click the name to rename the note. Links to it are updated.
 - Click a value to write it. Enter or a click elsewhere saves, Tab saves and goes to the next property, Escape cancels. × removes an item from a list.
@@ -164,7 +164,7 @@ doesn't know is kept, and a file it can't read is never written to.
 - Scroll to pan, and pinch or ⌘-scroll to zoom. Space-drag also pans. With a card selected, scrolling over it scrolls its text.
 - Right-click for colors, labels, groups and adding notes. Delete, ⌘A, ⌘Z and the arrow keys work on cards.
 
-A note's card starts with its name and properties. Dates are written the way your Mac's region writes them. Long text wraps to three lines, as in Obsidian.
+A note's card starts with its name and properties. Dates are written the way your Mac's region writes them. Long text wraps to three lines.
 The gear turns off snapping or makes canvases read-only until you quit, and ? lists the keys.
 
 Link cards show the address, or a still picture of the top of the page if "Web pages on a canvas" is on. The page can't be used
@@ -194,7 +194,7 @@ own tab, and + and − do in a note. Click a marker to open its note. In a map's
 
 ## Graph
 
-The graph starts from Obsidian's own filters, colour groups and forces. Drag a note to move it,
+The graph uses the filters, colour groups and forces saved by Obsidian, if the vault has any. Drag a note to move it,
 scroll or pinch to zoom at the pointer, drag the background to pan, and hover to see a note's links. The gear
 changes the settings until you quit; Obsidian's saved settings stay as they are.
 
@@ -206,9 +206,10 @@ slider for links of links, and switches for incoming, outgoing and neighbor link
 
 ## Plugins
 
-Obsidian's plugins are JavaScript written against Obsidian's own program, so they don't run here.
 bloodmark runs Lua plugins from `.bloodmark/plugins/NAME.lua` in the vault. Each command appears in
 the command palette as `NAME: Command`. Plugins load when bloodmark starts.
+
+Obsidian's plugins are JavaScript written for Obsidian itself, so they don't run here.
 
 ```lua
 bloodmark.command("Collect open tasks", function(note, notes)

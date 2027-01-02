@@ -170,7 +170,7 @@
     const THINGS = {
       song: { mb: 9.6, say: () => "9.6 MB. The song is heavier." },
       floppy: { mb: 1.474, most: 5, say: n => n < 5 ? `${n} ${n > 1 ? "floppies hold" : "floppy holds"} ${(n * 1.474).toFixed(1)} MB. bloodmark is still heavier.` : "5 floppies hold 7.4 MB, so bloodmark would come on five." },
-      obsidian: { mb: 504, say: () => "504 MB. That's about 75 bloodmarks. Sorry, bloodmark." }
+      picture: { mb: 33.2, say: () => "33.2 MB. The picture is heavier." }
     }
     let W = 0, H = 0, L = 0, k = 1, th = -.3, thv = 0, kind = "song", load = []
     const app = { up: 0, v: 0, turn: 0, spin: 0 }
@@ -190,9 +190,9 @@
           b.v += 1700 * dt; b.up -= b.v * dt
           if (b.up <= 0) {
             b.up = 0; b.down = true
-            const heavy = kind === "obsidian" ? 1 : kind === "song" ? .4 : .1
+            const heavy = kind === "picture" ? .7 : kind === "song" ? .4 : .1
             thud(heavy); thv += heavy * 1.5
-            if (kind === "obsidian") { app.v = 560; app.spin = 7.5 }
+            if (kind === "picture") { app.v = 300; app.spin = 0 }
           }
         }
         const right = load.filter(b => b.down).length * t.mb, aim = .31 * Math.tanh(3.2 * (right - OURS) / (right + OURS))
@@ -232,7 +232,7 @@
               bookmark(g, -18 * s, -27 * s, .54 * s); g.restore()
             } else for (const b of load) {
               g.save(); g.translate(x, pan - b.up * k)
-              if (kind === "song") record(g, 50 * s); else if (kind === "obsidian") rock(g, 84 * s); else floppy(g, b.n, s)
+              if (kind === "song") record(g, 50 * s); else if (kind === "picture") picture(g, 84 * s); else floppy(g, b.n, s)
               g.restore()
             }
             g.fillStyle = metal(g, x - size, 0, x + size, 0, "#444", "#fff", "#555")
@@ -259,13 +259,13 @@
       g.fillStyle = "#222"; g.fillRect(q * .1, -q * .9, q * .22, q * .42)
       g.fillStyle = RED; g.fillRect(-q * .7, q * .08, q * 1.4, q * .92)
     }
-    // A lump of obsidian, which is volcanic glass.
-    function rock(g, r) {
-      const P = [[-1, 0], [-.86, -.62], [-.42, -1.22], [.14, -1.42], [.66, -1.02], [1, -.44], [.92, 0], [-.1, -.72], [.4, -.38], [-.46, -.3]]
-      for (const [a, b, c, v] of [[0, 1, 9, "#777"], [1, 2, 7, "#eee"], [1, 7, 9, "#444"], [2, 3, 7, "#999"], [3, 4, 7, "#3a3a3a"], [4, 8, 7, "#ccc"], [4, 5, 8, "#555"], [5, 6, 8, "#222"], [7, 8, 9, "#2c2c2c"], [9, 8, 6, "#666"], [0, 9, 6, "#1c1c1c"]]) {
-        g.fillStyle = v; g.beginPath(); for (const i of [a, b, c]) g.lineTo(P[i][0] * r, P[i][1] * r); g.fill()
-      }
-      g.strokeStyle = ink.dark ? "#fff" : "#000"; g.lineWidth = 2.5; g.beginPath(); for (let i = 0; i < 7; i++) g.lineTo(P[i][0] * r, P[i][1] * r); g.closePath(); g.stroke()
+    // An uncompressed 3840 × 2160 picture.
+    function picture(g, r) {
+      const w = r * 1.8, h = w * 9 / 16, x = -w / 2, y = -h
+      g.fillStyle = "#ddd"; g.fillRect(x, y, w, h)
+      g.fillStyle = "#e62a45"; g.beginPath(); g.arc(x + w * .72, y + h * .3, h * .12, 0, 7); g.fill()
+      g.fillStyle = "#555"; g.beginPath(); g.moveTo(x, 0); g.lineTo(x + w * .32, y + h * .28); g.lineTo(x + w * .62, y + h * .72); g.lineTo(x + w * .78, y + h * .5); g.lineTo(x + w, 0); g.closePath(); g.fill()
+      g.strokeStyle = ink.dark ? "#fff" : "#000"; g.lineWidth = 2.5; g.strokeRect(x, y, w, h)
     }
     const picks = [...document.querySelectorAll("[data-weigh]")]
     for (const b of picks) b.addEventListener("click", () => {

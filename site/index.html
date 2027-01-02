@@ -39,7 +39,7 @@
     <div class="hero">
       <p class="lead">A notes app for the Mac that weighs less than a song.</p>
       <div>
-        <p>Point it at a folder of Markdown files and you get links, search, a graph, canvases and tables. The files stay plain text, so any editor can read them.</p>
+        <p>bloodmark is a native app for writing and connecting notes. You get links, search, a graph, canvases, tables, maps and daily notes, and your files stay plain Markdown, so any editor can read them.</p>
         <p class="hold"><a class="get" href="https://github.com/adetxt/bloodmark/releases/latest">Download for Mac</a></p>
         <p class="small">A 4.4 MB zip. Needs Apple silicon and macOS 15 or later. Free, with the source under the MIT license.</p>
       </div>
@@ -54,26 +54,25 @@
       <div class="picks" role="group" aria-label="What to weigh bloodmark against">
         <button type="button" data-weigh="song" aria-pressed="true">a 4-minute song</button>
         <button type="button" data-weigh="floppy" aria-pressed="false">add a floppy disk</button>
-        <button type="button" data-weigh="obsidian" aria-pressed="false">Obsidian</button>
+        <button type="button" data-weigh="picture" aria-pressed="false">an uncompressed 4K picture</button>
       </div>
       <canvas id="scale" class="dots" role="img" aria-label="A balance scale with bloodmark on its left pan"></canvas>
       <p class="say" id="weight" aria-live="polite"></p>
     </div>
     <table>
       <caption>Measured on an M1 Pro</caption>
-      <thead><tr><td></td><th scope="col">bloodmark</th><th scope="col">Obsidian</th></tr></thead>
+      <thead><tr><td></td><th scope="col">bloodmark</th></tr></thead>
       <tbody>
-        <tr><th scope="row">App on disk</th><td>6.7 MB</td><td>504 MB</td></tr>
-        <tr><th scope="row">Window on screen <small>about a blink</small></th><td>0.3 s</td><td>0.5 to 1 s</td></tr>
-        <tr><th scope="row">Memory, 1,000 notes <small>two uncompressed 4K pictures</small></th><td>59 MB</td><td>270 to 280 MB</td></tr>
-        <tr><th scope="row">Memory, 10,000 notes <small>five of them</small></th><td>159 MB</td><td>430 to 440 MB</td></tr>
-        <tr><th scope="row">Power while idle, 10,000 notes <small>an eighth of one small red LED</small></th><td>5 mW</td><td>4 mW</td></tr>
+        <tr><th scope="row">App on disk <small>2 min 47 s of MP3</small></th><td>6.7 MB</td></tr>
+        <tr><th scope="row">Window on screen <small>about a blink</small></th><td>0.3 s</td></tr>
+        <tr><th scope="row">Memory, 1,000 notes <small>two uncompressed 4K pictures</small></th><td>59 MB</td></tr>
+        <tr><th scope="row">Memory, 10,000 notes <small>five of them</small></th><td>159 MB</td></tr>
+        <tr><th scope="row">Power while idle, 10,000 notes <small>an eighth of one small red LED</small></th><td>5 mW</td></tr>
       </tbody>
     </table>
-    <p>Obsidian does more: it also runs on Windows, Linux and phones, and has a large library of plugins.</p>
     <details>
       <summary>How this was measured</summary>
-      <p>On macOS 27 with 16 GB of memory, with made-up vaults of short notes, one note open and a window of 1280 × 820. Obsidian is version 1.16.2 without plugins. Its app carries code for both Intel and Apple chips; the Apple half alone would be about 290 MB.</p>
+      <p>On macOS 27 with 16 GB of memory, with made-up vaults of short notes, one note open and a window of 1280 × 820.</p>
       <p>Launches are of an app that was opened before. Power is what macOS counts for the app's own processes, without the display. The MP3 is at 320 kbit/s, and the LED runs on 20 mA at 2 V.</p>
     </details>
   </section>
@@ -122,7 +121,7 @@
       <canvas id="plug" class="dots" aria-hidden="true"></canvas>
     </div>
     <p style="margin-top:2.5rem">If another program changed the file first, both versions are kept. Earlier versions stay for a week, and deleted notes go to <code>.trash</code> in the vault.</p>
-    <p>An Obsidian vault opens as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to <code>.obsidian</code>. Obsidian's plugins don't run here. The app stays offline unless you let canvases show web pages or have it check for updates.</p>
+    <p>The app stays offline unless you let canvases show web pages or have it check for updates.</p>
   </section>
 
   <section class="wrap" aria-labelledby="inside">
@@ -133,7 +132,9 @@
       <div><dt>Canvases and tables</dt><dd>Lay notes out on a board, or sort and filter them by their properties.</dd></div>
       <div><dt>Files</dt><dd>PDFs, pictures, sound and video open in the app, and notes export to PDF.</dd></div>
       <div><dt>Mentions you missed</dt><dd>Backlinks also show where a note is named but not linked yet.</dd></div>
+      <div><dt>Daily notes</dt><dd>A calendar shows the days that have a note. Click a day to open it or write a new one.</dd></div>
       <div><dt>Plugins in Lua</dt><dd>They work with your notes and can't reach the network or other programs.</dd></div>
+      <div><dt>Obsidian vaults</dt><dd>Already use Obsidian? Open your vault as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to <code>.obsidian</code>. Obsidian's plugins don't run here.</dd></div>
     </dl>
   </section>
 
