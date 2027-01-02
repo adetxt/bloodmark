@@ -4,7 +4,7 @@
 
 bloodmark is a native notes app for the Mac. Point it at a folder of plain Markdown files and it gives you links and backlinks, search, a graph, canvases, tables, maps and daily notes. The files stay yours, readable in any text editor.
 
-It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song. The whole app is 6.7 MB, and its window opens in about 0.3 seconds.
+It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song. The whole app is 6.9 MB, and its window opens in about 0.3 seconds.
 
 <p align="center">
   <img src="docs/images/dark.png" alt="A note called Red ink in the dark look: white text on black, tags and the open file stamped in red" width="49%">
@@ -14,14 +14,14 @@ It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less 
 ## Less than a song
 
 <p align="center">
-  <img src="docs/images/size.svg" alt="bloodmark, the whole app: 6.7 MB. One 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
+  <img src="docs/images/size.svg" alt="bloodmark, the whole app: 6.9 MB. One 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
 </p>
 
 Fonts, icons and a world map are included.
 
 | | bloodmark | which is about |
 |---|---|---|
-| App on disk | **6.7 MB** | 2 min 47 s of MP3 |
+| App on disk | **6.9 MB** | 2 min 53 s of MP3 |
 | Window on screen | **0.3 s** | a blink |
 | Memory with 1,000 notes | **59 MB** | two uncompressed 4K pictures |
 | Memory with 10,000 notes | **159 MB** | five of them |
