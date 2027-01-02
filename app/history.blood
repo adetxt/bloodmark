@@ -37,12 +37,13 @@ priv fn write_past(s: State, p: Past) needs { std.sys.Fs } fails { std.sys.IoErr
 
 /// Keeps `was`, which is about to be replaced. A failure here never stops the save.
 fn keep_version(mut s: State, path: str, was: str) needs { std.sys.Fs } {
+    let from_chat = s.chat_versions.remove(path)
     if s.past.is_empty() || !s.prefs.history || was.trim().is_empty() { return }
     let p = read_past(s, path)
     // What a restore replaces is always kept, however recent the last one is.
     let now = s.clock
-    let forced = s.keep_next == path
-    if forced { s.keep_next = "" }
+    let forced = from_chat || s.keep_next == path
+    if s.keep_next == path { s.keep_next = "" }
     if !p.versions.is_empty() {
         let last = p.versions[p.versions.len() - 1].clone()
         if last.text == was || (!forced && now >= last.at && now - last.at < APART) { return }

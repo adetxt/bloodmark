@@ -199,6 +199,7 @@ test "the bar tells of connected agents and leads to them" {
     assert r.w.rect_of(at) is .None
     r.s.agents = [Agent { folder: "", name: "claude-code", writes: true }]
     r.show()
+    assert r.w.rect_of(at.child("on")) is .Some(_) && r.w.rect_of(at.child("t")) is .Some(_)
     r.press(at)
     assert r.s.modal == .Settings && r.s.settings == .Agents
 }

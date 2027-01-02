@@ -48,6 +48,7 @@ The MP3 is at 320 kbit/s, the CD audio is 16-bit stereo at 44.1 kHz, the picture
 - **PDF export**, pictures, sound and video.
 - **Daily notes and templates.** A calendar shows the days that have a note. Click a day to open it or write a new one.
 - **Plugins in Lua** that work with your notes and can't reach the network or other programs.
+- **[AI chat](docs/manual.md#chat-in-the-right-sidebar)** opens beside your notes. Talk to Claude Code, Codex, OpenCode or Command Code, which can search and read the vault by themselves. Type `@` to point at a file or folder. They can suggest edits, new notes and folders, and renames. Review those one by one or let Auto apply them.
 - **AI agents** can search, read and edit a vault through the built-in [MCP server](docs/manual.md#ai-agents), once you set one up.
 - **Obsidian vaults.** Already use Obsidian? Open your vault as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to `.obsidian`. Obsidian's own plugins don't run here.
 

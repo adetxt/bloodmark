@@ -9,7 +9,7 @@ pub enum Mode { Live, Source, Reading }
 pub enum LeftPane { Files, Search, Tags, Marks }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing }
+pub enum RightPane { Backlinks, Outline, Properties, Calendar, Local, Outgoing, Chat }
 
 @derive(Copy, Eq, Show)
 pub enum Modal { None, Switcher, Palette, Templates, Rename, Delete, Plugins, Move, NewFolder, AddFile, AddMedia, Label, Settings, Extract, History, Themes, Paper, Spotlight, Conflict, About, Place }
@@ -205,6 +205,9 @@ pub struct State {
     pub left: bool
     pub right: bool
     pub left_pane: LeftPane
+    pub files_width: f32 = 264.0
+    pub info_width: f32 = 272.0
+    pub chat_width: f32 = 464.0
     pub right_pane: RightPane
     pub open_folders: Set<str>
     pub modal: Modal
@@ -238,6 +241,10 @@ pub struct State {
     /// those connected to this vault.
     pub program: str = ""
     pub agents_room: str = ""
+    pub agent_setup_kind: AgentSetup = .ClaudeCode
+    pub agent_access: bool = false
+    pub chat: Chat = Chat {}
+    pub chat_versions: Set<str> = Set.new()
     pub agents: Vec<Agent> = []
     /// The agent setup in the settings is for this vault only, and not for all of them.
     pub agents_one: bool = false
@@ -401,6 +408,7 @@ pub enum GraphMsg {
 
 @derive(Eq, Show)
 pub enum Msg {
+    Chat(ChatMsg)
     Media(MediaMsg)
     /// An editor action, with the scroll offset on screen when it happened.
     Edit { act: Act, scroll: f32 }
@@ -419,6 +427,7 @@ pub enum Msg {
     /// Opens the note closed last.
     Reopen
     /// Moves the line after a column, or after a pane in it.
+    ResizeSidebar { left: bool, width: f32 }
     Divide { col: u64, row: Option<u64>, to: f32 }
     TabDrag { tab: u64, x: f32, y: f32, to: Option<Landing> }
     TabDrop { tab: u64, to: Option<Landing> }
@@ -838,6 +847,7 @@ pub fn run_command(mut s: State, name: str) {
         "Open today's daily note" => update(mut s, .Daily)
         "Insert template" => show(mut s, .Templates)
         "Open graph view" => update(mut s, .Graph)
+        "Open AI chat" => update(mut s, .ShowRight(.Chat))
         "Open local graph" => update(mut s, .ShowRight(.Local))
         "Start graph time-lapse" => {
             update(mut s, .Graph)
@@ -1272,6 +1282,9 @@ pub fn update(mut s: State, move msg: Msg) {
         // What was pressed still goes by the note's old name, so this press only finishes that.
         if s.renaming() && (msg is .Menu { .. } || msg is .Prop(_) || msg is .Drag { .. }) { s.rev += 1; return }
     }
+    // Nor the message being written to an agent.
+    if s.chat.typing && msg is .Run(at) { if at < COMMANDS.len() && act_for(COMMANDS[at].0) is .Some(_) { return } }
+    if (msg is .Edit { act, .. } && !(act is .Scroll)) || msg is .Prop(_) || msg is .Inset(_) { s.chat.typing = false; s.chat.pasting = false }
     let quiet = graph_only(msg)
     act_on(mut s, move msg)
     if s.stamp == 0 || s.tabs[s.active].seen != s.stamp { s.stamp += 1; s.tabs[s.active].seen = s.stamp }
@@ -1326,6 +1339,9 @@ fn act_on(mut s: State, move msg: Msg) {
                 if s.index.find_path(path) is .Some(_) { open(mut s, path, true); return }
             }
         }
+        .ResizeSidebar { left, width } => {
+            if left { s.files_width = width } else if s.right_pane == .Chat { s.chat_width = width } else { s.info_width = width }
+        }
         .Divide { col, row, to } => divide(mut s, col, row, to)
         .TabDrag { tab, x, y, to } => s.tab_drag = .Some(TabDrag { tab, x, y, to })
         .TabDrop { tab, to } => { s.tab_drag = .None; if to is .Some(l) { land_tab(mut s, tab, l) } }
@@ -1351,7 +1367,7 @@ fn act_on(mut s: State, move msg: Msg) {
         .Left => s.left = !s.left
         .Right => s.right = !s.right
         .ShowLeft(p) => { s.left = true; s.left_pane = p }
-        .ShowRight(p) => { s.right = true; s.right_pane = p }
+        .ShowRight(p) => { s.right = true; s.right_pane = p; if p == .Chat { s.chat.grab = true } }
         .Show(m) => show(mut s, m)
         .Query(q) => { s.query = move q; s.pick = 0; if s.modal == .Spotlight { s.found = s.look_up(s.query) } }
         .Pick { down } => {
@@ -1386,6 +1402,7 @@ fn act_on(mut s: State, move msg: Msg) {
         .Month(by) => s.month = if by == 0 { 0 } else { s.month + by }
         .Poll => {}
         .Suggest(n) => suggest_pick(mut s, n)
+        .Chat(what) => on_chat(mut s, move what)
         .Settings(what) => on_settings(mut s, move what)
         .Inset(what) => on_inset(mut s, move what)
         .Versions(path) => ask_versions(mut s, path)
@@ -1420,6 +1437,7 @@ fn act_on(mut s: State, move msg: Msg) {
         .Tick => tick(mut s)
         .Pasted(text) => {
             if std.mem.take(mut s.pasting) { paste_props(mut s, text); return }
+            if std.mem.take(mut s.chat.pasting) { let y = s.chat.draft_scroll; on_chat(mut s, .Type { act: .Insert(move text), scroll: y }); return }
             if s.area is .Some(_) { on_prop(mut s, .Type(.Insert(move text))); return }
             if s.modal == .Conflict {
                 let y: f32 = if s.clash is .Some(c) { c.scroll } else { 0.0 }

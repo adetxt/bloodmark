@@ -34,7 +34,7 @@ fn clash_card(s: State, c: Clash, mut v: ui.View<Msg>, look: Look, w: f32, tall:
         if c.rows.len() > 500 { aside(mut v, look, "more", "There are more differences than fit here.") }
     }
     if c.result is .Some(b) {
-        v.stack("result", ui.Box { w: .Fixed(w), h: .Fixed(tall - above) }) { mut v => text_area(s, b, mut v, look, w, tall - above, 1.0, .Some((c.scroll, c.follow))) }
+        v.stack("result", ui.Box { w: .Fixed(w), h: .Fixed(tall - above) }) { mut v => text_area(s, b, mut v, look, w, tall - above, 1.0, .Some((c.scroll, c.follow)), .Result) }
     }
     v.row("do", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
         if editing {

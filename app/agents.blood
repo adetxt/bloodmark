@@ -146,7 +146,7 @@ priv fn use_tool(mut s: State, mut g: Visit, name: str, args: str) -> str needs 
 }
 
 /// A path the agent gave, if it can only mean a place in the vault that bloodmark shows.
-priv fn place(s: State, path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+fn place(s: State, path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
     let to = bloodmark.core.compose(path)
     for part in to.split("/") {
         if !valid_name(part) || part.contains("\n") || part.contains("\0") { fail Refused { why: "\"$path\" can't be a path in the vault. It starts at the top of the vault, without a slash, and no name in it starts with a dot. $BAD_NAME." } }
@@ -162,7 +162,7 @@ priv fn place(s: State, path: str) -> str needs { std.sys.Fs } fails { Refused, 
 }
 
 /// The same, for a file that isn't there yet.
-priv fn new_place(s: State, path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
+fn new_place(s: State, path: str) -> str needs { std.sys.Fs } fails { Refused, std.sys.IoError } {
     let to = place(s, path)?
     if std.sys.Fs.exists("${s.vault}/$to")? { fail Refused { why: "$to already exists." } }
     to

@@ -543,7 +543,7 @@ priv struct Tie {
     start: u64
 }
 
-priv fn moved(path: str, source: str, target: str) -> str {
+fn moved(path: str, source: str, target: str) -> str {
     if !bloodmark.core.inside(path, source) { return path.clone() }
     "$target${bloodmark.core.cut(path, source.len(), path.len())}"
 }
@@ -679,7 +679,7 @@ pub fn script(mut s: State, step: str) {
     match bloodmark.core.cut(step, 0, at) {
         "open" => update(mut s, .Open { path: move rest, tab: true })
         "mode" => { let t = s.active; s.tabs[t].mode = match rest { "reading" => .Reading, "source" => .Source, _ => .Live } }
-        "pane" => update(mut s, .ShowRight(match rest { "outline" => .Outline, "properties" => .Properties, "calendar" => .Calendar, "local" => .Local, _ => .Backlinks }))
+        "pane" => update(mut s, .ShowRight(match rest { "chat" => .Chat, "outline" => .Outline, "properties" => .Properties, "calendar" => .Calendar, "local" => .Local, _ => .Backlinks }))
         "show" => update(mut s, .Show(match rest { "palette" => .Palette, "plugins" => .Plugins, "everything" => .Spotlight, _ => .Switcher }))
         "query" => update(mut s, .Query(move rest))
         "search" => { update(mut s, .ShowLeft(.Search)); update(mut s, .Search(move rest)) }

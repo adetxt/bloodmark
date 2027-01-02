@@ -87,6 +87,9 @@ pub struct Memory {
     pub left: bool = true
     pub right: bool = true
     pub left_pane: LeftPane = .Files
+    pub files_width: f32 = 264.0
+    pub info_width: f32 = 272.0
+    pub chat_width: f32 = 464.0
     pub right_pane: RightPane = .Backlinks
     pub open_folders: Vec<str> = []
     pub folded: Vec<str> = []
@@ -122,7 +125,7 @@ priv struct JustPrefs {
 pub fn memory_file(home: str, vault: str) -> str { "$home/vaults/${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(vault)))}.json" }
 
 fn State.memory(s: State) -> Memory {
-    let m = Memory { vault: s.vault.clone(), active: s.active, left: s.left, right: s.right, left_pane: s.left_pane, right_pane: s.right_pane, prefs: s.prefs.clone() }
+    let m = Memory { vault: s.vault.clone(), active: s.active, left: s.left, right: s.right, left_pane: s.left_pane, right_pane: s.right_pane, files_width: s.files_width, info_width: s.info_width, chat_width: s.chat_width, prefs: s.prefs.clone() }
     for t in s.tabs { m.tabs.push(KeptTab { path: t.path.clone(), graph: t.graph, pane: t.pane, seen: t.seen, mode: t.mode, caret: t.buf.caret, scroll: t.scroll.to_f64() }) }
     for c in s.cols { m.cols.push(KeptColumn { wide: c.wide.to_f64(), panes: [KeptPane { id: p.id, tall: p.tall.to_f64() } for p in c.panes] }) }
     for f in s.open_folders.items_view() { m.open_folders.push(f.clone()) }
@@ -203,6 +206,9 @@ pub fn reopen(mut s: State, m: Memory) {
     s.right = m.right
     s.left_pane = m.left_pane
     s.right_pane = m.right_pane
+    s.files_width = m.files_width
+    s.info_width = m.info_width
+    s.chat_width = m.chat_width
     for f in m.open_folders { let _ = s.open_folders.insert(f.clone()) }
     for f in m.folded { let _ = s.folded.insert(f.clone()) }
     for f in m.folds {

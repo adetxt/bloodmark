@@ -508,6 +508,7 @@ priv fn welcome(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.a
 
 priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.app.State, asks: std.sync.Channel<bloodmark.app.Ask>, sights: std.sync.Channel<bloodmark.app.Sight>, news: News, errands: std.sync.Channel<bloodmark.app.Errand>, back: std.sync.Channel<bloodmark.app.Fetched>, shot: str, steps: Vec<str>, memory: Option<bloodmark.app.Memory>) -> u8
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, AppKit, AppMenu } {
+    defer AppMenu.close_chat()
     let frames: u64 = 0
     // `wait:N` holds the screenshot for N seconds of normal running.
     let hold: u64 = 0
@@ -538,7 +539,7 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
         { st, mut sh => {
             show_window(mut sh)
             sh.every("tick", std.time.millis(1000), .Tick)
-            if st.reading || st.fetching || st.updates.step == .Loading { sh.every("poll", std.time.millis(50), .Poll) }
+            if st.chat.waits() || st.reading || st.fetching || st.updates.step == .Loading { sh.every("poll", std.time.millis(50), .Poll) }
         } },
         { _w, st, mut v => bloodmark.app.draw(st, mut v) },
         { mut st, move msg, mut cmds => bloodmark.app.on(mut st, move msg, mut cmds) },
@@ -549,7 +550,8 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
             r.invalidate(.Main)
         }
         let arrived = exchange(mut s, asks, sights, news, steps, memory)
-        let ran = drain(mut s, mut r)
+        let chat_changed = pump_chat(mut s)
+        let ran = drain(mut s, mut r) || chat_changed
         let drawn = run_errands(mut s, mut r, errands, back)
         if s.ready && draw_tiles(mut s, mut r) { drawn = true }
         play(mut s, mut player, r.now_ns())

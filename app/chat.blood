@@ -1,0 +1,820 @@
+/// The chat beside the notes. An agent can look through the vault but not write to it. What it wants
+/// changed comes with its reply, and is for the user to accept.
+namespace bloodmark.app
+
+@derive(std.Json)
+pub struct ChatNote { pub path: str, pub text: str }
+@derive(std.Json)
+pub struct ChatLine {
+    pub role: str
+    pub text: str
+    pub files: Vec<str> = []
+    /// What the agent did for this reply, and how long it took.
+    pub steps: Vec<ChatStep> = []
+    pub seconds: u64 = 0
+}
+/// A thought of the agent, or its use of a tool: `hint` is what it was about, `input` what went in
+/// and `text` what came out. `state` is running, done or failed.
+@derive(std.Json)
+pub struct ChatStep { pub kind: str, pub title: str, pub hint: str = "", pub input: str = "", pub text: str = "", pub state: str = "done" }
+/// What an agent wants changed. `kind` is write, move or folder.
+@derive(std.Json)
+pub struct ChatEdit { pub path: str, pub kind: str = "write", pub text: str = "", pub to: str = "" }
+@derive(std.Json)
+pub struct ChatAgent { pub name: str, pub installed: bool, pub command: str }
+/// How much is left of one limit of a plan, in percent.
+@derive(std.Json)
+pub struct ChatLimit { pub label: str, pub left: u64 }
+/// The limits of an agent's plan, or why there are none to show.
+pub struct ChatLimits { pub agent: str, pub windows: Vec<ChatLimit>, pub trouble: str }
+@derive(std.Json)
+pub struct ChatItem { pub name: str, pub value: str }
+@derive(std.Json)
+pub struct ChatOption { pub key: str, pub category: str, pub current: str, pub items: Vec<ChatItem> }
+/// A conversation in the list. `at` is in seconds since 1970.
+@derive(std.Json)
+pub struct ChatSession { pub id: str, pub agent: str, pub title: str, pub at: i64 }
+@derive(std.Json)
+pub struct ChatRequest {
+    pub kind: str
+    pub value: str = ""
+    pub key: str = ""
+    pub notes: Vec<ChatNote> = []
+    pub vault: str = ""
+    pub memory: str = ""
+    /// The file in front, and all that are open in tabs.
+    pub open: str = ""
+    pub tabs: Vec<str> = []
+}
+@derive(std.Json)
+struct ChatEvent {
+    kind: str
+    value: str = ""
+    detail: str = ""
+    agents: Vec<ChatAgent> = []
+    options: Vec<ChatOption> = []
+    messages: Vec<ChatLine> = []
+    sessions: Vec<ChatSession> = []
+    edits: Vec<ChatEdit> = []
+    steps: Vec<ChatStep> = []
+    limits: Vec<ChatLimit> = []
+    /// Which step, or how many seconds.
+    at: u64 = 0
+}
+
+pub enum ChangeKind { Edit, Create, Move, Folder }
+
+/// One thing to accept or reject: some lines of a note, a new file, a new place for a file or folder,
+/// or a new folder.
+pub struct Change {
+    pub kind: ChangeKind = .Edit
+    pub path: str
+    pub to: str = ""
+    pub line: u64 = 0
+    pub removed: str = ""
+    pub added: str = ""
+}
+
+/// A file or folder brought into the message with `@`, and the letters that stand for it there. A
+/// folder's path ends in a slash.
+pub struct Mention { pub label: str, pub path: str }
+
+/// A message written while the agent was still answering.
+pub struct Queued { pub text: str, pub files: Vec<str> }
+
+pub struct Chat {
+    pub agents: Vec<ChatAgent> = []
+    pub agent: str = ""
+    pub version: str = ""
+    /// Offline, Connecting, Ready, Updating, Writing or Stopping.
+    pub status: str = "Offline"
+    /// What the agent is doing, while it is busy.
+    pub activity: str = ""
+    pub detail: str = ""
+    pub usage: str = ""
+    pub mode: str = "Review"
+    pub options: Vec<ChatOption> = []
+    pub sessions: Vec<ChatSession> = []
+    pub session: str = ""
+    pub filter: str = ""
+    pub picker: str = ""
+    pub draft: bloodmark.core.Buffer = bloodmark.core.Buffer.new("")
+    pub compose: str = ""
+    pub draft_scroll: f32 = 0.0
+    pub draft_follow: bool = true
+    /// The message box has the keys.
+    pub typing: bool = false
+    /// The message box is to get the keys.
+    pub grab: bool = false
+    pub pasting: bool = false
+    pub mentions: Vec<Mention> = []
+    /// The suggestion that Return takes, and whether Escape put the suggestions away.
+    pub pick: u64 = 0
+    pub hush: bool = false
+    pub messages: Vec<ChatLine> = []
+    pub stream: str = ""
+    /// What the agent did so far in the reply that is coming, and for how many seconds.
+    pub steps: Vec<ChatStep> = []
+    pub seconds: u64 = 0
+    /// The steps that are unfolded: `3` for those of message 3, and `3/0` for the first of them.
+    pub unfolded: Set<str> = Set.new()
+    pub scroll: f32 = 0.0
+    /// The newest words stay in sight.
+    pub follow: bool = true
+    pub queue: Vec<Queued> = []
+    pub base: Vec<ChatNote> = []
+    /// When each note was last changed, as it was when the message went.
+    pub before: Map<str, i64> = Map.new()
+    pub changes: Vec<Change> = []
+    pub outbox: Vec<ChatRequest> = []
+    /// Looks left at the queue from the agents before the window rests again.
+    pub looks: u64 = 0
+    pub accept: Option<u64> = .None
+    pub limits: Vec<ChatLimits> = []
+    /// The limits were asked for since the agents' settings opened.
+    pub metered: bool = false
+    pub scanned: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ChatMsg {
+    Filter(str), Type { act: Act, scroll: f32 }, Send, Stop, Retry, Attach(str), Mode(str), Pick(str), New, Scan
+    /// Asks the agents what is left of their plans.
+    Limits
+    /// Looks again for agents and for their limits.
+    Refresh
+    /// Chats with this agent, in a new conversation unless this one is empty.
+    Connect(str)
+    Open(str), Forget(str), Unqueue(u64)
+    Mention(str), Step { up: bool }, Hush
+    Scroll { to: f32, end: bool }
+    /// Folds or unfolds steps. `top` is how far the chat is scrolled.
+    Fold { key: str, top: f32 }
+    Choose { key: str, value: str }, Accept(u64), Reject(u64)
+}
+
+/// The most of files and words that goes with one message, in bytes.
+const CHAT_MOST: u64 = 200_000
+/// The most suggestions after an `@`.
+const CHAT_HINTS: u64 = 8
+/// The most rows of a base that go with it.
+const CHAT_ROWS: u64 = 200
+
+pub fn Chat.busy(c: Chat) -> bool { c.status == "Connecting" || c.status == "Writing" || c.status == "Updating" || c.status == "Stopping" }
+
+/// Something may come from the agents soon.
+pub fn Chat.waits(c: Chat) -> bool { c.busy() || c.looks > 0 }
+
+/// The last message got no reply.
+fn Chat.unanswered(c: Chat) -> bool { !c.busy() && !c.messages.is_empty() && c.messages[c.messages.len() - 1].role == "You" }
+
+priv fn Chat.ask(mut c: Chat, move what: ChatRequest) { c.looks = 40; c.outbox.push(move what) }
+
+/// Where `@` and the words after it start, if the caret is in them.
+fn Chat.asking(c: Chat) -> Option<(u64, str)> {
+    let b = c.draft
+    if c.hush || b.caret != b.anchor { return .None }
+    let at = b.caret
+    while at > 0 && b.text.byte(at - 1) != '@' {
+        if b.text.byte(at - 1) == '\n' || b.caret - at > 80 { return .None }
+        at -= 1
+    }
+    if at == 0 { return .None }
+    // An address such as me@example.com isn't a mention.
+    if at > 1 { let was = b.text.byte(at - 2); if was != ' ' && was != '\n' && was != '(' && was != '"' { return .None } }
+    let words = bloodmark.core.cut(b.text, at, b.caret)
+    if words.starts_with(" ") { return .None }
+    // A mention that was picked already.
+    if words.starts_with(BLANK) { return .None }
+    .Some((at - 1, move words))
+}
+
+/// A space that holds words together. A mention is letters in the message like all others, and has
+/// these inside so that it is never broken over two lines.
+const BLANK: str = "\u{a0}"
+/// What a mention starts with. The icon is drawn over the blanks.
+const PILL: str = "\u{a0}@\u{a0}\u{a0}\u{a0}\u{a0}"
+/// The most letters of a path that a mention shows.
+const PILL_MOST: u64 = 34
+
+/// The folder and the name that a mention of `path` shows.
+fn pill_words(path: str) -> (str, str) {
+    let bare = if path.ends_with("/") { bloodmark.core.cut(path, 0, path.len() - 1) } else { bloodmark.core.strip_md(path) }
+    let name = bloodmark.core.base_name(bare)
+    let folder = bloodmark.core.folder_of(bare)
+    let letters: u64 = 0
+    let end: u64 = 0
+    while end < name.len() && letters < PILL_MOST - 2 { end = std.text.next_grapheme(name, end); letters += 1 }
+    if end < name.len() { name = "${bloodmark.core.cut(name, 0, end)}…" }
+    if folder.is_empty() { return ("", move name) }
+    if folder.len() + 1 + letters > PILL_MOST { return ("…/", move name) }
+    ("$folder/", move name)
+}
+
+priv fn pill_of(path: str) -> str {
+    let (folder, name) = pill_words(path)
+    "$PILL${"$folder$name".replace(" ", BLANK)}$BLANK"
+}
+
+/// The letters for a mention of `path`, which no other of `taken` has.
+priv fn new_mention(path: str, taken: Vec<Mention>) -> Mention {
+    let label = pill_of(path)
+    for m in taken { if m.label == label && m.path != path { label = "$PILL${path.replace(" ", BLANK)}$BLANK"; break } }
+    Mention { label: move label, path: path.clone() }
+}
+
+/// Where the mentions are in `text`, in order, with which one each is.
+fn pills_in(text: str, all: Vec<Mention>) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0..all.len() {
+        let at: u64 = 0
+        while bloodmark.core.find_at(text, all[i].label, at) is .Some(from) { at = from + all[i].label.len(); out.push((from, at, i)) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+/// The message as it is sent: each mention as `@` and its path.
+fn undressed(text: str, all: Vec<Mention>) -> str {
+    let out = text.clone()
+    for m in all { out = out.replace(m.label, "@${m.path}") }
+    out
+}
+
+/// The other way round, for a message that is shown or comes back to be written on.
+fn dressed(text: str, files: Vec<str>, mut all: Vec<Mention>) -> str {
+    let out = text.clone()
+    let order = files.clone()
+    // `@Plans/` is also the start of `@Plans/Board.canvas`.
+    order.sort_by { a, b => b.len().cmp(a.len()) }
+    for p in order {
+        if !out.contains("@$p") { continue }
+        let m = new_mention(p, all)
+        out = out.replace("@$p", m.label)
+        if ![o.path.clone() for o in all].contains(p) { all.push(move m) }
+    }
+    out
+}
+
+/// Whether there is such a file or folder for a message to be about.
+fn State.chat_has(s: State, path: str) -> bool {
+    if path.ends_with("/") { return s.all_folders().contains(bloodmark.core.cut(path, 0, path.len() - 1)) }
+    bloodmark.core.is_text_path(path) && s.index.find_path(path) is .Some(_)
+}
+
+/// The files and folders that fit what was typed after `@`: the open one first when nothing was, and
+/// otherwise by name and then by path.
+fn State.chat_hints(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(asked) = s.chat.asking() else { return out }
+    let query = asked.1.trim()
+    if query.is_empty() {
+        let first: Vec<str> = [s.tabs[s.active].path.clone()]
+        for t in s.tabs { first.push(t.path.clone()) }
+        for d in s.all_folders() { if !d.contains("/") { first.push("$d/") } }
+        for f in s.index.files { first.push(f.path.clone()) }
+        for p in first {
+            if out.len() == CHAT_HINTS { break }
+            if !out.contains(p) && s.chat_has(p) { out.push(p.clone()) }
+        }
+        return out
+    }
+    let names: Vec<(str, str)> = []
+    let paths: Vec<(str, str)> = []
+    for f in s.index.files {
+        if !bloodmark.core.is_text_path(f.path) { continue }
+        names.push((bloodmark.core.strip_md(bloodmark.core.base_name(f.path)), f.path.clone()))
+        paths.push((bloodmark.core.strip_md(f.path), f.path.clone()))
+    }
+    for d in s.all_folders() {
+        names.push((bloodmark.core.base_name(d), "$d/"))
+        paths.push(("$d/", "$d/"))
+    }
+    for found in [rank(move names, query), rank(move paths, query)] {
+        // With a space in it, it may well be the rest of the sentence, so only exact words count.
+        for r in found { if query.contains(" ") && !std.text.ascii_lower_str(r.0).contains(std.text.ascii_lower_str(query)) { continue }; if out.len() < CHAT_HINTS && !out.contains(r.1) { out.push(r.1.clone()) } }
+    }
+    out
+}
+
+/// What the message being written is about.
+fn Chat.mentioned(c: Chat) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pills_in(c.draft.text, c.mentions) { if !out.contains(c.mentions[p.2].path) { out.push(c.mentions[p.2].path.clone()) } }
+    out
+}
+
+/// What an agent gets of a file. A base comes with the rows that its first view has now.
+/// A folder is the list of what is in it.
+priv fn State.chat_copy(s: State, path: str) -> str {
+    if path.ends_with("/") {
+        let all = [f.path.clone() for f in s.index.files if f.path.starts_with(path)]
+        let some = all.slice(0, std.num.min(all.len(), CHAT_ROWS))
+        return "A folder with ${all.len()} files${if all.len() > some.len() { ", of which these are the first ${some.len()}" } else { "" }}:\n${std.text.join(some, "\n")}"
+    }
+    let text = s.text_at(path)
+    if !bloodmark.core.is_base_path(path) { return text }
+    let b = bloodmark.core.parse_base(text)
+    if b.views.is_empty() || !b.trouble.is_empty() { return text }
+    let sheet = bloodmark.core.run_base(b, 0, s.index, bloodmark.core.Setting { me: s.index.find_path(path) ?? std.u64.MAX, now: s.clock, shift: s.shift })
+    if !sheet.trouble.is_empty() { return text }
+    text.push("\n\n# ${sheet.rows.len()} rows now\n| ${std.text.join([b.label(c) for c in sheet.columns], " | ")} |\n")
+    for i in 0..std.num.min(sheet.rows.len(), CHAT_ROWS) { text.push("| ${std.text.join([c.show(s.index).replace("\n", " ") for c in sheet.rows[i].cells], " | ")} |\n") }
+    if sheet.rows.len() > CHAT_ROWS { text.push("(only the first $CHAT_ROWS rows)\n") }
+    text
+}
+
+/// Sends `words` with copies of `files`. Returns false, and says why, if they can't go.
+priv fn send_chat(mut s: State, words: str, files: Vec<str>) -> bool {
+    let (base, notes): (Vec<ChatNote>, Vec<ChatNote>) = ([], [])
+    let total = words.len()
+    if total > CHAT_MOST { s.chat.detail = "That is over 200 KB. Shorten the message."; return false }
+    for p in files {
+        if !s.chat_has(p) { s.chat.detail = "$p isn't in the vault any more. Take it out first."; return false }
+        let text = s.chat_copy(p)
+        if total + text.len() > CHAT_MOST { notes.push(ChatNote { path: p.clone(), text: "(Too long to come along. Read it with read_note.)" }); continue }
+        total += text.len()
+        if bloodmark.core.is_note_path(p) { base.push(ChatNote { path: p.clone(), text: text.clone() }) }
+        notes.push(ChatNote { path: p.clone(), text: move text })
+    }
+    s.chat.base = move base
+    let before: Map<str, i64> = Map.new()
+    for f in s.index.files { if f.note { before.insert(f.path.clone(), f.modified) } }
+    s.chat.before = move before
+    s.chat.messages.push(ChatLine { role: "You", text: words.clone(), files: files.clone() })
+    let (key, vault, open) = (s.chat.mode.clone(), s.vault.clone(), s.tabs[s.active].path.clone())
+    let tabs: Vec<str> = []
+    for t in s.tabs { if !t.path.is_empty() && !tabs.contains(t.path) { tabs.push(t.path.clone()) } }
+    s.chat.ask(ChatRequest { kind: "send", key: move key, value: words.clone(), notes: move notes, vault: move vault, open: move open, tabs: move tabs })
+    s.chat.detail = ""
+    s.chat.stream = ""
+    s.chat.steps.clear()
+    s.chat.seconds = 0
+    s.chat.activity = ""
+    s.chat.follow = true
+    s.chat.status = "Writing"
+    true
+}
+
+priv fn Chat.write(mut c: Chat, move text: str) {
+    c.draft = bloodmark.core.Buffer.new(move text)
+    c.draft.go(.DocEnd, false)
+    c.draft_follow = true
+    c.pick = 0
+}
+
+/// Sends the next message that waited, unless edits are still to be looked at.
+priv fn send_next(mut s: State) {
+    if s.chat.queue.is_empty() || s.chat.status != "Ready" || !s.chat.changes.is_empty() || s.chat.accept is .Some(_) { return }
+    let q = s.chat.queue[0]
+    let (text, files) = (q.text.clone(), q.files.clone())
+    if send_chat(mut s, text, files) { s.chat.queue = s.chat.queue.slice(1, s.chat.queue.len()) } else { s.chat.unqueue() }
+}
+
+/// Puts messages that waited back in the message box.
+priv fn Chat.unqueue(mut c: Chat) {
+    if c.queue.is_empty() { return }
+    let parts: Vec<str> = []
+    for i in 0..c.queue.len() { let (text, files) = (c.queue[i].text.clone(), c.queue[i].files.clone()); parts.push(dressed(text, files, mut c.mentions)) }
+    if !c.draft.text.trim().is_empty() { parts.push(c.draft.text.clone()) }
+    c.queue.clear()
+    c.write(std.text.join(parts, "\n"))
+}
+
+pub fn on_chat(mut s: State, move what: ChatMsg) {
+    match what {
+        .Refresh => { on_chat(mut s, .Scan); on_chat(mut s, .Limits); return }
+        .Limits => {
+            s.chat.metered = true
+            let vault = s.vault.clone()
+            s.chat.ask(ChatRequest { kind: "limits", vault: move vault })
+            // They have to start first, which takes some seconds.
+            s.chat.looks = 800
+            return
+        }
+        .Scan => { s.chat.scanned = true; let memory = s.memory_path.clone(); s.chat.ask(ChatRequest { kind: "scan", memory: move memory }); return }
+        .Filter(q) => { s.chat.filter = q.clone(); return }
+        .Scroll { to, end } => { s.chat.scroll = to; s.chat.follow = end; return }
+        .Fold { key, top } => {
+            if !s.chat.unfolded.remove(key) { let _ = s.chat.unfolded.insert(key.clone()) }
+            // What was clicked stays where it is, unless the reply is still coming.
+            if !s.chat.busy() { s.chat.scroll = top; s.chat.follow = false }
+            return
+        }
+        .Type { act, scroll } => { type_chat(mut s, act.clone(), scroll); return }
+        .Hush => { s.chat.hush = true; return }
+        .Step { up } => {
+            let n = s.chat_hints().len()
+            if n > 0 { s.chat.pick = (s.chat.pick + (if up { n - 1 } else { 1 })) % n }
+            return
+        }
+        .Mention(path) => { mention(mut s, path); return }
+        .Unqueue(i) => { let _ = s.chat.queue.remove(i) catch { std.NotFound { .. } => return }; return }
+        .Attach(p) => {
+            s.chat.picker = ""
+            s.chat.grab = true
+            if s.chat.mentioned().contains(p) { unmention(mut s, p); return }
+            let (from, to) = s.chat.draft.range()
+            put_mention(mut s, p, from, to)
+            return
+        }
+        .Mode(m) => { s.chat.mode = m.clone(); s.chat.picker = ""; s.chat.grab = true; return }
+        .Pick(k) => {
+            s.chat.filter = ""
+            s.chat.picker = if s.chat.picker == k { "" } else { k.clone() }
+            // The models are known once the agent runs.
+            if s.chat.picker == "model" && s.chat.options.is_empty() && s.chat.status == "Offline" && !s.chat.agent.is_empty() {
+                s.chat.status = "Connecting"
+                s.chat.detail = ""
+                let vault = s.vault.clone()
+                s.chat.ask(ChatRequest { kind: "connect", vault: move vault })
+            }
+            return
+        }
+        .Stop => {
+            if !s.chat.busy() || s.chat.status == "Stopping" { return }
+            s.chat.status = "Stopping"
+            s.chat.ask(ChatRequest { kind: "stop" })
+            return
+        }
+        .Send => {
+            // The blanks of a mention are no blanks to trim.
+            let words = undressed(s.chat.draft.text, s.chat.mentions).trim()
+            if words.is_empty() { return }
+            if s.chat.agent.is_empty() { s.chat.picker = "agent"; return }
+            if !s.chat.changes.is_empty() { s.chat.detail = "Accept or reject the changes first."; return }
+            let files = s.chat.mentioned()
+            if s.chat.busy() || s.chat.accept is .Some(_) { s.chat.queue.push(Queued { text: move words, files: move files }) }
+            else if !send_chat(mut s, words, files) { return }
+            s.chat.mentions.clear()
+            s.chat.picker = ""
+            s.chat.write("")
+            return
+        }
+        _ => {}
+    }
+    if s.chat.accept is .Some(_) { return }
+    if s.chat.busy() { s.chat.detail = "Stop the reply first."; return }
+    match what {
+        .Accept(i) => s.chat.accept = .Some(i)
+        .Reject(i) => {
+            if i == std.u64.MAX { s.chat.changes.clear() } else { let _ = s.chat.changes.remove(i) catch { std.NotFound { .. } => return } }
+            s.chat.detail = if s.chat.changes.is_empty() { "No more changes to review." } else { "" }
+            send_next(mut s)
+        }
+        .Retry => {
+            if !s.chat.unanswered() { return }
+            let last = s.chat.messages.pop() catch { std.NotFound { .. } => return }
+            let files = [f.clone() for f in last.files if s.chat_has(f)]
+            if !send_chat(mut s, last.text, files) { s.chat.messages.push(move last) }
+        }
+        .Choose { key, value } => {
+            s.chat.picker = ""
+            s.chat.detail = ""
+            s.chat.status = "Updating"
+            s.chat.ask(ChatRequest { kind: "config", key: key.clone(), value: value.clone() })
+        }
+        .Connect(name) => {
+            s.chat.picker = ""
+            s.chat.grab = true
+            if s.chat.agent == name && s.chat.messages.is_empty() { return }
+            if s.chat.agent != name { s.chat.mode = "Review" }
+            leave_chat(mut s, "new", name)
+        }
+        .New => { let name = s.chat.agent.clone(); if !name.is_empty() { leave_chat(mut s, "new", name) } }
+        .Open(id) => { s.chat.picker = ""; if id != s.chat.session { leave_chat(mut s, "open", id) } }
+        .Forget(id) => if id == s.chat.session { let open = s.chat.picker.clone(); leave_chat(mut s, "forget", id); s.chat.picker = move open } else { s.chat.ask(ChatRequest { kind: "forget", value: id.clone() }) }
+        _ => {}
+    }
+}
+
+/// Goes to another conversation. Edits that weren't accepted go with the one that is left.
+priv fn leave_chat(mut s: State, kind: str, value: str) {
+    if !s.chat.changes.is_empty() { s.chat.detail = "Accept or reject the changes first."; return }
+    s.chat.picker = ""
+    s.chat.detail = ""
+    s.chat.grab = true
+    if kind == "new" { s.chat.agent = value.clone(); s.chat.messages.clear() }
+    let vault = s.vault.clone()
+    s.chat.ask(ChatRequest { kind: kind.clone(), value: value.clone(), vault: move vault })
+}
+
+priv fn type_chat(mut s: State, move act: Act, scroll: f32) {
+    s.chat.typing = true
+    s.chat.draft_scroll = scroll
+    s.chat.draft_follow = !(act is .Scroll) && !(act is .Place { .. }) && !(act is .All)
+    if act is .Scroll { return }
+    if act is .Place { .. } { s.dragging = true }
+    if act is .Compose(part) { s.chat.compose = part.clone() }
+    if act is .Insert(words) { s.chat.compose = ""; if words.contains("@") { s.chat.hush = false } }
+    if act is .Paste { s.chat.pasting = true }
+    s.chat.pick = 0
+    let all = pills_in(s.chat.draft.text, s.chat.mentions)
+    if act is .Copy || act is .Cut {
+        let words = undressed(s.chat.draft.selected(), s.chat.mentions)
+        if words.is_empty() { return }
+        s.jobs.push(.Copy { text: move words })
+        if act is .Cut { s.chat.draft.erase(.Left) }
+        return
+    }
+    // A mention goes as one letter does: all of it or nothing.
+    if act is .Erase(m) {
+        let (from, to) = s.chat.draft.range()
+        if from == to {
+            let there = s.chat.draft.target(m)
+            from = std.num.min(from, there)
+            to = std.num.max(to, there)
+            for p in all { if p.0 < to && p.1 > from { from = std.num.min(from, p.0); to = std.num.max(to, p.1); s.chat.draft.place(from, false); s.chat.draft.place(to, true) } }
+        }
+    }
+    let was = s.chat.draft.caret
+    apply(mut s.chat.draft, mut s.jobs, move act)
+    for p in pills_in(s.chat.draft.text, s.chat.mentions) {
+        let (at, other) = (s.chat.draft.caret, s.chat.draft.anchor)
+        let inside = at > p.0 && at < p.1
+        if !inside && !(other > p.0 && other < p.1) { continue }
+        let to = if !inside { at } else if at > other || (at == other && at >= was) { p.1 } else { p.0 }
+        let from = if at == other { to } else if other <= p.0 || other >= p.1 { other } else if at > other { p.0 } else { p.1 }
+        s.chat.draft.place(from, false)
+        s.chat.draft.place(to, true)
+    }
+}
+
+priv fn mention(mut s: State, path: str) {
+    let .Some(asked) = s.chat.asking() else { return }
+    let end = s.chat.draft.caret
+    put_mention(mut s, path, asked.0, end)
+}
+
+/// Puts a mention of `path` where the message has `from..to`, apart from the words around it.
+priv fn put_mention(mut s: State, path: str, from: u64, to: u64) {
+    if !s.chat_has(path) { return }
+    let m = new_mention(path, s.chat.mentions)
+    let text = s.chat.draft.text.clone()
+    let lead = if from == 0 || text.byte(from - 1) == ' ' || text.byte(from - 1) == '\n' || text.byte(from - 1) == '(' { "" } else { " " }
+    let tail = if to < text.len() && text.byte(to) == ' ' { "" } else { " " }
+    s.chat.draft.replace(from, to, "$lead${m.label}$tail")
+    s.chat.draft.place(from + lead.len() + m.label.len() + 1, false)
+    if ![o.path.clone() for o in s.chat.mentions].contains(path) { s.chat.mentions.push(move m) }
+    s.chat.draft_follow = true
+    s.chat.pick = 0
+    s.chat.grab = true
+}
+
+/// Takes `path` out of the message.
+priv fn unmention(mut s: State, path: str) {
+    let text = s.chat.draft.text.clone()
+    for m in s.chat.mentions { if m.path == path { text = text.replace("${m.label} ", "").replace(m.label, "") } }
+    s.chat.draft.become(text)
+}
+
+pub fn chat_event(mut s: State, raw: str) {
+    let e = std.json.decode<ChatEvent>(raw) catch { std.json.Bad { .. } => { s.chat.detail = "The agent sent something that can't be read."; return } }
+    match e.kind {
+        "limits" => {
+            s.chat.limits = [ChatLimits { agent: l.agent.clone(), windows: l.windows.clone(), trouble: l.trouble.clone() } for l in s.chat.limits if l.agent != e.value]
+            s.chat.limits.push(ChatLimits { agent: e.value.clone(), windows: e.limits.clone(), trouble: e.detail.clone() })
+        }
+        "catalog" => { s.chat.agents = e.agents.clone(); if s.chat.agent.is_empty() { s.chat.agent = e.value.clone() } }
+        "version" => s.chat.version = e.value.clone()
+        "options" => s.chat.options = e.options.clone()
+        "sessions" => { s.chat.sessions = e.sessions.clone(); s.chat.session = e.value.clone() }
+        "session" => {
+            s.chat.session = e.value.clone()
+            s.chat.agent = e.detail.clone()
+            s.chat.messages = e.messages.clone()
+            s.chat.usage = ""
+            s.chat.version = ""
+            s.chat.stream = ""
+            s.chat.steps.clear()
+            s.chat.unfolded = Set.new()
+            s.chat.options.clear()
+            s.chat.follow = true
+        }
+        "usage" => s.chat.usage = e.value.clone()
+        "notice" => s.chat.detail = e.value.clone()
+        "activity" => s.chat.activity = e.value.clone()
+        "status" => {
+            s.chat.status = e.value.clone()
+            s.chat.activity = ""
+            if !e.detail.is_empty() { s.chat.detail = e.detail.clone() }
+            if e.value == "Offline" { s.chat.stream = ""; s.chat.options.clear(); s.chat.unqueue() } else { send_next(mut s) }
+        }
+        "chunk" => if s.chat.status == "Writing" { s.chat.stream.push(e.value) }
+        "step" => if e.steps.len() == 1 {
+            if e.at < s.chat.steps.len() { s.chat.steps[e.at] = e.steps[0].clone() } else { s.chat.steps.push(e.steps[0].clone()) }
+        }
+        "thought" => if !s.chat.steps.is_empty() { let last = s.chat.steps.len() - 1; s.chat.steps[last].text.push(e.value) }
+        "tick" => s.chat.seconds = e.at
+        // What had come of a reply before it was stopped or failed. Its edits are never used.
+        "stopped" => {
+            s.chat.stream = ""
+            s.chat.steps.clear()
+            if !e.value.is_empty() { let role = s.chat.agent.clone(); s.chat.messages.push(ChatLine { role: move role, text: e.value.clone(), steps: e.steps.clone(), seconds: e.at }) }
+            s.chat.detail = if e.detail.is_empty() { "Stopped." } else { e.detail.clone() }
+            s.chat.unqueue()
+        }
+        "done" => {
+            s.chat.stream = ""
+            s.chat.steps.clear()
+            let role = s.chat.agent.clone()
+            s.chat.messages.push(ChatLine { role: move role, text: e.value.clone(), steps: e.steps.clone(), seconds: e.at })
+            if s.chat.mode == "Ask" { return }
+            // The agent may have read any note by itself. Only what it got with the message is known for
+            // sure to be what it worked from, so a note that changed meanwhile is never saved unseen.
+            let changed = false
+            for edit in e.edits {
+                let path = bare_path(edit.path)
+                if edit.kind != "write" || [b.path.clone() for b in s.chat.base].contains(path) || !bloodmark.core.is_note_path(path) { continue }
+                let .Some(f) = s.index.find_path(path) else { continue }
+                let text = s.text_at(path)
+                if text != s.index.texts[f] || s.chat.before.lookup(path) != .Some(s.index.files[f].modified) { changed = true }
+                s.chat.base.push(ChatNote { path: move path, text: move text })
+            }
+            stage(mut s, e.edits)
+            if changed && !s.chat.changes.is_empty() { s.chat.accept = .None; s.chat.detail = "A note changed while the agent worked. Look at the changes closely." }
+        }
+        _ => {}
+    }
+}
+
+priv fn chat_lines(lines: Vec<str>, from: u64, to: u64) -> str {
+    let text = ""
+    for i in from..to { text.push(lines[i]) }
+    text
+}
+
+/// Takes up what a reply wants changed, all of it or nothing. Every path is as the vault is now.
+fn stage(mut s: State, edits: Vec<ChatEdit>) {
+    let (writes, moves, folders, makes): (Vec<Change>, Vec<Change>, Vec<Change>, Vec<Change>) = ([], [], [], [])
+    let seen: Set<str> = Set.new()
+    for e in edits {
+        let path = bare_path(e.path)
+        let trouble = s.chat_trouble(e, path)
+        if trouble.is_empty() && !seen.insert("${e.kind == "move"} $path") { trouble = "$path twice" }
+        if trouble.is_empty() && e.kind == "move" && !seen.insert("to ${bare_path(e.to)}") { trouble = "two files into ${bare_path(e.to)}" }
+        if !trouble.is_empty() { s.chat.detail = "The agent tried to change $trouble, so nothing was changed."; return }
+        if e.kind == "move" { moves.push(Change { kind: .Move, path: move path, to: bare_path(e.to) }); continue }
+        if e.kind == "folder" { folders.push(Change { kind: .Folder, path: move path }); continue }
+        if s.index.find_path(path) is .None { makes.push(Change { kind: .Create, path: move path, added: e.text.clone() }); continue }
+        for base in s.chat.base {
+            if base.path != path { continue }
+            let lines = bloodmark.core.whole_lines(base.text)
+            let next = bloodmark.core.whole_lines(e.text)
+            for h in bloodmark.core.swaps(base.text, e.text) {
+                writes.push(Change { path: path.clone(), line: h.from, removed: chat_lines(lines, h.from, h.to), added: chat_lines(next, h.start, h.end) })
+            }
+        }
+    }
+    // Text goes first, while every note is still where the agent saw it. New files go last, since
+    // they may belong in a folder that gets its name here.
+    for c in moves { writes.push(c.clone()) }
+    for c in folders { writes.push(c.clone()) }
+    for c in makes { writes.push(c.clone()) }
+    s.chat.changes = move writes
+    if s.chat.mode == "Auto" && !s.chat.changes.is_empty() { s.chat.accept = .Some(std.u64.MAX) }
+}
+
+/// A path from an agent, which may end a folder's in a slash.
+priv fn bare_path(path: str) -> str {
+    let to = bloodmark.core.compose(path.trim())
+    if to.ends_with("/") { bloodmark.core.cut(to, 0, to.len() - 1) } else { move to }
+}
+
+/// What is wrong with a change that an agent wants, or nothing.
+priv fn State.chat_trouble(s: State, e: ChatEdit, path: str) -> str {
+    for p in [path.clone(), if e.kind == "move" { bare_path(e.to) } else { path.clone() }] {
+        for part in p.split("/") { if !valid_name(part) || part.contains("\n") || part.contains("\0") { return "\"$p\", which can't be a path in this vault" } }
+    }
+    let file = s.index.find_path(path) is .Some(_)
+    let folder = s.all_folders().contains(path)
+    if e.kind == "folder" { return if file || folder { "$path, which is there already" } else { "" } }
+    if e.kind == "move" {
+        let to = bare_path(e.to)
+        if !file && !folder { return "$path, which isn't in this vault" }
+        if to == path || to.starts_with("$path/") { return "where $path is, to a place it can't go" }
+        if file && extension(path) != extension(to) { return "what kind of file $path is" }
+        let recased = std.text.ascii_lower_str(path) == std.text.ascii_lower_str(to)
+        if !recased && (s.index.find_path(to) is .Some(_) || s.all_folders().contains(to)) { return "$path to $to, which is there already" }
+        return ""
+    }
+    if folder { return "$path, which is a folder" }
+    if file { return if bloodmark.core.is_note_path(path) { "" } else { "$path, which isn't a note" } }
+    if !bloodmark.core.is_text_path(path) { return "$path, which isn't a note, canvas or base" }
+    if bloodmark.core.is_canvas_path(path) && !e.text.trim().is_empty() && bloodmark.core.parse_canvas(e.text) is .None { return "$path to something that isn't a canvas" }
+    ""
+}
+
+/// Takes up a change that isn't to the text of a note. Returns what is in its way, or nothing.
+priv fn carry_out(mut s: State, c: Change, alone: bool) -> str needs { std.sys.Fs } {
+    let to = if c.kind is .Move { c.to.clone() } else { c.path.clone() }
+    let recased = c.kind is .Move && std.text.ascii_lower_str(c.path) == std.text.ascii_lower_str(to)
+    // A name in the way, or a folder that only looks like one of the vault's.
+    let free = try { if recased { place(s, to)? } else { new_place(s, to)? } } catch {
+        Refused { why } => return why
+        std.sys.IoError { .. } => return "Couldn't look at $to."
+    }
+    match c.kind {
+        .Move => {
+            let there = std.sys.Fs.exists("${s.vault}/${c.path}") catch { std.sys.IoError { .. } => false }
+            if !there { return "${c.path} isn't there any more." }
+            s.flush_all()
+            s.jobs.push(.Rename { source: c.path.clone(), target: move free })
+        }
+        .Folder => s.jobs.push(.NewFolder { path: move free })
+        // A note that was accepted by itself is opened. Many at once would only be in the way.
+        _ => if alone { s.jobs.push(.Create { path: move free, text: c.added.clone() }) } else { s.jobs.push(.Save { path: move free, text: c.added.clone(), base: "" }) }
+    }
+    ""
+}
+
+/// Makes what is left to review follow a file or folder that was moved.
+priv fn follow_move(mut c: Chat, source: str, target: str) {
+    for h in mut c.changes {
+        // Another file may go where a moved one was. Only what is inside a folder goes with it.
+        if h.kind is .Edit || h.kind is .Move { h.path = moved(h.path, source, target) }
+        else if h.path.starts_with("$source/") { h.path = moved(h.path, source, target) }
+        if h.to.starts_with("$source/") { h.to = moved(h.to, source, target) }
+    }
+    for b in mut c.base { b.path = moved(b.path, source, target) }
+}
+
+/// Carries out the accepted changes. Those to the text of a note are put together against one
+/// snapshot and saved once, so no versions in between reach the vault.
+pub fn apply_chat(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(which) = s.chat.accept else { return false }
+    s.chat.accept = .None
+    let all = which == std.u64.MAX
+    if !all && which >= s.chat.changes.len() { return false }
+    if !all && !(s.chat.changes[which].kind is .Edit) {
+        let c = s.chat.changes.remove(which) catch { std.NotFound { .. } => return false }
+        let trouble = carry_out(mut s, c, s.chat.mode != "Auto")
+        if trouble.is_empty() && c.kind is .Move { follow_move(mut s.chat, c.path, c.to) }
+        s.chat.detail = if trouble.is_empty() { "Done." } else { move trouble }
+        send_next(mut s)
+        return true
+    }
+    let applied: Set<str> = Set.new()
+    let failed = false
+    for b in 0..s.chat.base.len() {
+        let path = s.chat.base[b].path.clone()
+        let selected: Vec<Change> = []
+        for i in 0..s.chat.changes.len() {
+            if (all || i == which) && s.chat.changes[i].kind is .Edit && s.chat.changes[i].path == path { selected.push(s.chat.changes[i].clone()) }
+        }
+        if selected.is_empty() { continue }
+        let before = s.chat.base[b].text.clone()
+        let .Some(f) = s.index.find_path(path) else { failed = true; continue }
+        let disk = std.sys.Fs.read_text("${s.vault}/$path") catch { std.sys.IoError { .. } => { failed = true; continue }, std.Malformed { .. } => { failed = true; continue } }
+        if s.text_at(path) != before || disk != s.index.texts[f] || !s.waiting(path).is_empty() || s.unsafe_paths.contains(path) {
+            failed = true
+            continue
+        }
+        let lines = bloodmark.core.whole_lines(before)
+        let from: u64 = 0
+        let next = ""
+        let valid = for h in selected {
+            let end = h.line + bloodmark.core.whole_lines(h.removed).len()
+            if h.line < from || end > lines.len() || chat_lines(lines, h.line, end) != h.removed { break false }
+            next.push(chat_lines(lines, from, h.line))
+            next.push(h.added)
+            from = end
+        } else { true }
+        if !valid { failed = true; continue }
+        next.push(chat_lines(lines, from, lines.len()))
+        if !all {
+            let h = selected[0]
+            let removed = bloodmark.core.whole_lines(h.removed).len()
+            let added = bloodmark.core.whole_lines(h.added).len()
+            for other in mut s.chat.changes {
+                if other.kind is .Edit && other.path == path && other.line > h.line { other.line = other.line - removed + added }
+            }
+        }
+        s.chat.base[b].text = next.clone()
+        let _ = applied.insert(path.clone())
+        let _ = s.chat_versions.insert(path.clone())
+        put_text(mut s, path, .Some(move next))
+    }
+    let trouble = ""
+    if all {
+        let rest = std.mem.take(mut s.chat.changes)
+        let alone = rest.len() == 1 && s.chat.mode != "Auto"
+        while !rest.is_empty() {
+            let c = rest.remove(0) catch { std.NotFound { .. } => break }
+            if c.kind is .Edit { if !applied.contains(c.path) { s.chat.changes.push(move c) }; continue }
+            let why = carry_out(mut s, c, alone)
+            if !why.is_empty() { trouble = move why; s.chat.changes.push(move c); continue }
+            if !(c.kind is .Move) { continue }
+            // Those still to come, and those that failed, go by the new path.
+            let kept = s.chat.changes.len()
+            for r in rest { s.chat.changes.push(r.clone()) }
+            follow_move(mut s.chat, c.path, c.to)
+            rest = s.chat.changes.slice(kept, s.chat.changes.len())
+            s.chat.changes = s.chat.changes.slice(0, kept)
+        }
+    }
+    else if !failed { let _ = s.chat.changes.remove(which) catch { std.NotFound { .. } => return false } }
+    s.chat.detail = if failed { "The note has changed since. Reject the edit and ask again." } else if !trouble.is_empty() { move trouble } else if all { "Done." } else { "Saved." }
+    send_next(mut s)
+    true
+}

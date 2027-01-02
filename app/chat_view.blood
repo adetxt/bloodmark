@@ -1,0 +1,709 @@
+/// The chat beside the notes: what was said, the edits to look at, and the box to write in.
+namespace bloodmark.app
+
+fn chat_id() -> ui.Id { ui.key("window").child("root").child("info").child("chat") }
+
+pub fn chat_input_id() -> ui.Id { chat_id().child("composer").child("input").child("q") }
+
+priv fn agent_mark(mut v: ui.View<Msg>, name: str, size: f32) {
+    let color = ui.Color.from_rgb(match name {
+        "Command Code" => 0x9972f5
+        "OpenCode" => 0x438c83
+        "Claude Code" => 0xdb7953
+        _ => 0x6588ee
+    }, 1.0)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(color, 0.16)), radius: size * 0.32 })
+    v.row("mark", ui.Box { w: .Fixed(size), h: .Fixed(size), style: st, align: .Center, justify: .Center }) { mut v =>
+        glyph(mut v, "icon", match name { "Command Code" => "command", "Claude Code" => "sun", "OpenCode" => "square-terminal", _ => "bot" }, size * 0.66, color)
+    }
+}
+
+fn chat_button(mut v: ui.View<Msg>, look: Look, key: str, title: str, selected: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if selected { look.text } else { look.hover }), color: .Some(if selected { look.bg } else { look.text }), radius: 8.0, pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.sized(12.0, FACE_MED) })
+    v.button_styled(key, title, st, move msg)
+}
+
+fn chat_settings(c: Chat, mut v: ui.View<Msg>, look: Look) {
+    if c.agents.is_empty() { label(mut v, "loading", "Looking for local agents…", 12.0, FACE_TEXT, look.muted) }
+    for installed in [true, false] {
+        let rows = [a.clone() for a in c.agents if a.installed == installed]
+        if rows.is_empty() { continue }
+        let group = if installed { "installed" } else { "available" }
+        label(mut v, group, if installed { "On this Mac" } else { "Add an agent" }, 12.0, FACE_MED, look.muted)
+        let box = v.style(ui.Style { bg: .Some(look.bg), border: .Some(look.line), border_w: 1.0, radius: 12.0 })
+        v.col("list$group", ui.Box { style: box, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+            for i in 0..rows.len() {
+                let a = rows[i]
+                let current = c.agent == a.name && c.status != "Offline"
+                if i > 0 { v.row("line$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(look.line) }) }) { _ => {} } }
+                v.col("cli$i", ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+                    v.row("head", ui.Box { align: .Center, gap: 10.0, h: .Fixed(32.0) }) { mut v =>
+                        agent_mark(mut v, a.name, 28.0)
+                        v.col("info", ui.Box { gap: 4.0, w: .Fill }) { mut v =>
+                            label(mut v, "name", if current { "${a.name}  ${c.version}" } else { a.name.clone() }, 13.0, FACE_MED, look.text)
+                            if !installed { label(mut v, "needs", "Needs the ${a.command} command", 11.5, FACE_TEXT, look.muted) }
+                        }
+                        if installed {
+                            if current { label(mut v, "state", c.status, 12.0, FACE_MED, look.accent) }
+                            else { chat_button(mut v, look, "use", "Chat", false, .Settings(.UseAgent(a.name.clone()))) }
+                        } else {
+                            let cmd = match a.name { "Command Code" => "npm install -g command-code", "OpenCode" => "npm install -g opencode-ai", "Claude Code" => "npm install -g @anthropic-ai/claude-code", _ => "npm install -g @openai/codex" }
+                            chat_button(mut v, look, "install", "Copy install command", false, .Settings(.InstallAgent(cmd.clone())))
+                        }
+                    }
+                    if installed { agent_limits(c, mut v, look, a.name) }
+                }
+            }
+        }
+    }
+}
+
+/// How much is left of an agent's plan, with a bar for each of its limits.
+priv fn agent_limits(c: Chat, mut v: ui.View<Msg>, look: Look, name: str) {
+    if name == "OpenCode" { label(mut v, "limits", "$name doesn't share its limits.", 11.5, FACE_TEXT, look.muted); return }
+    let at: u64 = 0
+    while at < c.limits.len() && c.limits[at].agent != name { at += 1 }
+    if at == c.limits.len() { label(mut v, "limits", "Checking its limits…", 11.5, FACE_TEXT, look.muted); return }
+    if !c.limits[at].trouble.is_empty() { label(mut v, "limits", c.limits[at].trouble, 11.5, FACE_TEXT, look.muted); return }
+    let room = PAGE_ROOM - 24.0
+    for i in 0..c.limits[at].windows.len() {
+        let w = c.limits[at].windows[i]
+        let left = std.num.min(w.left, 100)
+        let dark = look.bg.r + look.bg.g + look.bg.b < 1.5
+        let ink = if left <= 20 { ui.Color.from_rgb(if dark { 0xf0716f } else { 0xc8322f }, 1.0) } else if left <= 45 { ui.Color.from_rgb(if dark { 0xe0ac48 } else { 0x9a6a00 }, 1.0) } else { look.good() }
+        v.col("limit$i", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("words", ui.Box { align: .Center }) { mut v =>
+                v.row("what", ui.Box { w: .Fill }) { mut v => label(mut v, "t", w.label, 12.0, FACE_TEXT, look.muted) }
+                label(mut v, "left", "$left%", 12.0, FACE_MED, look.text)
+            }
+            v.row("bar", ui.Box { w: .Fixed(room), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(look.line), radius: 2.5 }) }) { mut v =>
+                if left > 0 { v.row("fill", ui.Box { w: .Fixed(std.num.max<f32>(room * left.to_f32() / 100.0, 5.0)), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(ink), radius: 2.5 }) }) { _ => {} } }
+            }
+            v.describe_label("$name ${w.label}: $left% left")
+        }
+    }
+}
+
+/// One thing in the transcript, `y` below its top and `h` tall.
+priv struct Said { y: f32, h: f32, what: SaidAs }
+
+priv enum SaidAs {
+    Words { text: str, x: f32, font: ui.Font, ink: ui.Color }
+    Fill { x: f32, w: f32, ink: ui.Color, radius: f32 }
+    Copy(u64)
+    Retry
+    Icon { name: str, x: f32, ink: ui.Color }
+    /// Something to click that folds or unfolds steps.
+    Fold { key: str, x: f32, label: str }
+}
+
+const SAID_PT: f32 = 13.5
+const SAID_H: f32 = 20.0
+
+/// Takes the marks for bold and code off a line. What they mark stays.
+priv fn unmarked(line: str) -> str {
+    let out = line.clone()
+    for mark in ["**", "`"] { let parts = out.split(mark); if parts.len() % 2 == 1 { out = std.text.join(parts, "") } }
+    out
+}
+
+/// Lays Markdown out from `y` down and returns where it ends.
+priv fn lay_words(mut v: ui.View<Msg>, look: Look, text: str, x: f32, y: f32, width: f32, ink: ui.Color, mut out: Vec<Said>) -> f32 {
+    let y = y
+    let code = false
+    for line in text.split("\n") {
+        if line.trim().starts_with("```") { code = !code; y += 4.0; continue }
+        if !code && line.trim().is_empty() { y += 8.0; continue }
+        let (words, left, face, pt, tint) = (line.clone(), x, FACE_TEXT, SAID_PT, ink)
+        if code { face = FACE_CODE; pt = 12.0; left = x + 8.0 } else {
+            let hashes: u64 = 0
+            while hashes < line.len() && line.byte(hashes) == '#' { hashes += 1 }
+            let lead: u64 = 0
+            while lead < line.len() && line.byte(lead) == ' ' { lead += 1 }
+            let rest = bloodmark.core.cut(line, lead, line.len())
+            if hashes > 0 && hashes < 7 && hashes < line.len() && line.byte(hashes) == ' ' {
+                words = bloodmark.core.cut(line, hashes + 1, line.len())
+                face = FACE_STRONG
+                y += 4.0
+            } else if rest.starts_with("- ") || rest.starts_with("* ") {
+                words = bloodmark.core.cut(rest, 2, rest.len())
+                left = x + 14.0 + std.num.min(lead, 12).to_f32() * 5.0
+                out.push(Said { y, h: SAID_H, what: .Words { text: "•", x: left - 11.0, font: ui.Font.sized(SAID_PT, FACE_TEXT), ink } })
+            } else if rest.starts_with("> ") {
+                words = bloodmark.core.cut(rest, 2, rest.len())
+                left = x + 12.0
+                tint = look.muted
+            }
+            words = unmarked(words)
+        }
+        let font = ui.Font.sized(pt, face)
+        let first = y
+        for row in wrap(mut v, words, font, width - (left - x), 0) {
+            if code { out.push(Said { y, h: SAID_H, what: .Fill { x, w: width, ink: look.code_bg, radius: 0.0 } }) }
+            out.push(Said { y, h: SAID_H, what: .Words { text: row.clone(), x: left, font, ink: tint } })
+            y += SAID_H
+        }
+        if !code && line.trim().starts_with("> ") { out.push(Said { y: first, h: y - first, what: .Fill { x, w: 2.0, ink: look.line, radius: 0.0 } }) }
+    }
+    y
+}
+
+/// The most lines of what went into or came out of a tool.
+const STEP_LINES: u64 = 14
+const STEP_H: f32 = 24.0
+
+priv fn lasted(seconds: u64) -> str { if seconds < 60 { "${seconds}s" } else { "${seconds / 60}m ${seconds % 60}s" } }
+
+/// One line of words in the steps.
+priv fn step_words(mut v: ui.View<Msg>, text: str, x: f32, y: f32, width: f32, ink: ui.Color, mut out: Vec<Said>) -> f32 {
+    let font = ui.Font.sized(12.5, FACE_MED)
+    let shown = fit(mut v, text, 12.5, FACE_MED, std.num.max<f32>(width - x, 0.0))
+    let end = x + v.measure_text(shown, font)
+    out.push(Said { y, h: STEP_H, what: .Words { text: move shown, x, font, ink } })
+    end
+}
+
+/// What the agent did for one reply: a line to unfold, and below it each thought and use of a tool,
+/// which unfold too. `now` is what it is doing, if the reply is still coming.
+priv fn lay_steps(c: Chat, mut v: ui.View<Msg>, look: Look, key: str, steps: Vec<ChatStep>, seconds: u64, now: str, y: f32, width: f32, mut out: Vec<Said>) -> f32 {
+    if steps.is_empty() && now.is_empty() { return y }
+    let y = y
+    let (tools, failed): (u64, u64) = (0, 0)
+    for p in steps { if p.kind == "tool" { tools += 1; if p.state == "failed" { failed += 1 } } }
+    let parts: Vec<str> = []
+    if !now.is_empty() { parts.push(now.clone()) } else if tools == 0 { parts.push("Thought process") }
+    if tools > 0 { parts.push("$tools tool call${if tools == 1 { "" } else { "s" }}") }
+    if seconds > 0 { parts.push(lasted(seconds)) }
+    if failed > 0 { parts.push("$failed failed") }
+    let title = std.text.join(parts, " · ")
+    out.push(Said { y, h: STEP_H, what: .Icon { name: if tools > 0 { "wrench" } else { "sparkle" }, x: 2.0, ink: look.muted } })
+    let end = step_words(mut v, title, 21.0, y, width - 24.0, look.muted, mut out)
+    if steps.is_empty() { return y + STEP_H + 4.0 }
+    let open = c.unfolded.contains(key)
+    out.push(Said { y, h: STEP_H, what: .Icon { name: if open { "chevron-down" } else { "chevron-right" }, x: end + 5.0, ink: look.muted } })
+    out.push(Said { y, h: STEP_H, what: .Fold { key: key.clone(), x: 0.0, label: "${if open { "Hide" } else { "Show" }} steps: $title" } })
+    y += STEP_H
+    if !open { return y + 6.0 }
+    let first = y
+    let left: f32 = 21.0
+    for i in 0..steps.len() {
+        let p = steps[i]
+        let mine = "$key/$i"
+        let x = left
+        if p.state == "running" { out.push(Said { y: y + 9.0, h: 6.0, what: .Fill { x, w: 6.0, ink: look.accent, radius: 3.0 } }); x += 12.0 }
+        x = step_words(mut v, p.title, x, y, width - 30.0, if p.kind == "tool" { look.text } else { look.muted }, mut out) + 6.0
+        if p.state == "failed" { x = step_words(mut v, "failed", x, y, width - 20.0, look.bad, mut out) + 6.0 }
+        if !p.hint.is_empty() && x < width - 50.0 { x = step_words(mut v, p.hint.replace("\n", " "), x, y, width - 20.0, look.muted, mut out) + 6.0 }
+        if p.text.is_empty() && p.input.is_empty() { y += STEP_H; continue }
+        let shown = c.unfolded.contains(mine)
+        out.push(Said { y, h: STEP_H, what: .Icon { name: if shown { "chevron-down" } else { "chevron-right" }, x: x - 1.0, ink: look.muted } })
+        out.push(Said { y, h: STEP_H, what: .Fold { key: move mine, x: left, label: "${if shown { "Hide" } else { "Show" }} ${p.title} ${p.hint}" } })
+        y += STEP_H
+        if !shown { continue }
+        if p.kind != "tool" { y = lay_words(mut v, look, p.text, left + 2.0, y, width - left - 12.0, look.muted, mut out) + 6.0; continue }
+        // The fill goes in before the words, which it is behind.
+        let inside: Vec<Said> = []
+        let low = y + 6.0
+        for part in [("Input", p.input.clone()), ("Output", p.text.clone())] {
+            if part.1.is_empty() { continue }
+            out_line(part.0, ui.Font.sized(11.0, FACE_MED), look.muted, left + 10.0, low, mut inside)
+            low += 18.0
+            let font = ui.Font.sized(11.5, FACE_CODE)
+            let n: u64 = 0
+            for line in part.1.split("\n") {
+                if n >= STEP_LINES { break }
+                for row in wrap(mut v, line.replace("\t", "    "), font, width - left - 30.0, 0) {
+                    n += 1
+                    out_line(if n > STEP_LINES { "…" } else { row.clone() }, font, look.text, left + 10.0, low, mut inside)
+                    low += 17.0
+                    if n > STEP_LINES { break }
+                }
+            }
+            low += 6.0
+        }
+        out.push(Said { y, h: low - y, what: .Fill { x: left, w: width - left - 10.0, ink: look.code_bg, radius: 8.0 } })
+        for q in inside { out.push(q.clone()) }
+        y = low + 6.0
+    }
+    out.push(Said { y: first, h: y - first, what: .Fill { x: 8.0, w: 1.0, ink: look.line, radius: 0.0 } })
+    y + 8.0
+}
+
+priv fn out_line(text: str, font: ui.Font, ink: ui.Color, x: f32, y: f32, mut out: Vec<Said>) { out.push(Said { y, h: 17.0, what: .Words { text: text.clone(), x, font, ink } }) }
+
+/// The icon that a mention of `path` has.
+fn pill_icon(path: str) -> str { if path.ends_with("/") { "folder-closed" } else if bloodmark.core.is_canvas_path(path) { "square" } else if bloodmark.core.is_base_path(path) { "table" } else { "file-text" } }
+
+/// The parts of `row` that look different: where each starts, and its colour. In a mention only the
+/// name is bright.
+fn pill_inks(row: str, all: Vec<Mention>, look: Look, ink: ui.Color) -> Vec<(u64, u64, ui.Color)> {
+    let out: Vec<(u64, u64, ui.Color)> = []
+    let at: u64 = 0
+    for p in pills_in(row, all) {
+        if p.0 > at { out.push((at, p.0, ink)) }
+        let name = p.0 + PILL.len()
+        for i in name..p.1 { if row.byte(i) == '/' { name = i + 1 } }
+        out.push((p.0, name, look.muted))
+        out.push((name, p.1, look.text))
+        at = p.1
+    }
+    if at < row.len() { out.push((at, row.len(), ink)) }
+    out
+}
+
+/// Everything said so far, and how tall it is.
+priv fn lay_chat(c: Chat, mut v: ui.View<Msg>, look: Look, width: f32) -> (Vec<Said>, f32) {
+    let out: Vec<Said> = []
+    let y: f32 = 4.0
+    for i in 0..c.messages.len() {
+        let m = c.messages[i]
+        if m.role == "You" {
+            // To the right, as wide as its words.
+            let room = width * 0.86 - 24.0
+            let inside: Vec<Said> = []
+            let pills: Vec<Mention> = []
+            let shown = dressed(m.text, m.files, mut pills)
+            let end = lay_words(mut v, look, shown, 0.0, y + 9.0, room, look.text, mut inside)
+            // Chats from before mentions stood in the text.
+            let rest = [bloodmark.core.strip_md(bloodmark.core.base_name(f)) for f in m.files if ![o.path.clone() for o in pills].contains(f)]
+            let names = if rest.is_empty() { "" } else { fit(mut v, std.text.join(rest, ", "), 11.5, FACE_MED, room) }
+            let wide = v.measure_text(names, ui.Font.sized(11.5, FACE_MED))
+            for p in inside { if p.what is .Words { text, x, font, .. } { wide = std.num.max<f32>(wide, x + v.measure_text(text, font)) } else if p.what is .Fill { w, .. } { wide = std.num.max<f32>(wide, w) } }
+            let left = width - wide - 24.0
+            let tall = end - y + 9.0 + (if names.is_empty() { 0.0 } else { 20.0 })
+            out.push(Said { y, h: tall, what: .Fill { x: left, w: wide + 24.0, ink: look.hover, radius: 12.0 } })
+            for p in inside {
+                match p.what {
+                    .Words { text, x, font, ink } => {
+                        let x = x + left + 12.0
+                        for q in pills_in(text, pills) {
+                            let from = x + v.measure_text(bloodmark.core.cut(text, 0, q.0), font)
+                            let wide = v.measure_text(bloodmark.core.cut(text, q.0, q.1), font)
+                            out.push(Said { y: p.y + 1.0, h: p.h - 2.0, what: .Fill { x: from, w: wide, ink: look.card, radius: 5.0 } })
+                            let on = from + v.measure_text("$BLANK@$BLANK", font)
+                            out.push(Said { y: p.y, h: p.h, what: .Icon { name: pill_icon(pills[q.2].path), x: on, ink: look.muted } })
+                        }
+                        for part in pill_inks(text, pills, look, ink) {
+                            out.push(Said { y: p.y, h: p.h, what: .Words { text: bloodmark.core.cut(text, part.0, part.1), x: x + v.measure_text(bloodmark.core.cut(text, 0, part.0), font), font, ink: part.2 } })
+                        }
+                    }
+                    .Fill { x, w, ink, radius } => out.push(Said { y: p.y, h: p.h, what: .Fill { x: x + left + 12.0, w, ink, radius } })
+                    _ => {}
+                }
+            }
+            if !names.is_empty() { out.push(Said { y: end, h: 20.0, what: .Words { text: move names, x: left + 12.0, font: ui.Font.sized(11.5, FACE_MED), ink: look.muted } }) }
+            y += tall + 14.0
+        } else {
+            y = lay_steps(c, mut v, look, "$i", m.steps, m.seconds, "", y, width, mut out)
+            y = lay_words(mut v, look, m.text, 2.0, y, width - 10.0, look.text, mut out) + 2.0
+            out.push(Said { y, h: 28.0, what: .Copy(i) })
+            y += 40.0
+        }
+    }
+    if c.status == "Writing" || c.status == "Stopping" {
+        let parts = c.stream.split("```bloodmark")
+        // The message that comes of this takes the next number, so what is unfolded stays so.
+        let doing = if c.activity.is_empty() { "Thinking" } else { c.activity.clone() }
+        if c.stream.is_empty() || !c.steps.is_empty() { y = lay_steps(c, mut v, look, "${c.messages.len()}", c.steps, c.seconds, doing, y, width, mut out) }
+        if !parts[0].trim().is_empty() { y = lay_words(mut v, look, parts[0], 2.0, y, width - 10.0, look.text, mut out) + 6.0 }
+        let now = if c.status == "Stopping" { "Stopping…" } else if parts.len() > 1 { "Preparing changes…" } else { "" }
+        if !now.is_empty() {
+            out.push(Said { y, h: SAID_H, what: .Words { text: fit(mut v, now, 12.5, FACE_MED, width - 10.0), x: 2.0, font: ui.Font.sized(12.5, FACE_MED), ink: look.muted } })
+            y += SAID_H
+        }
+    } else if c.unanswered() {
+        out.push(Said { y, h: 30.0, what: .Retry })
+        y += 36.0
+    }
+    (move out, y + 4.0)
+}
+
+/// What was said, scrolled by hand or kept at its newest words. Only what is in sight is drawn.
+priv fn transcript(c: Chat, mut v: ui.View<Msg>, look: Look, width: f32, tall: f32) {
+    let (pieces, whole) = lay_chat(c, mut v, look, width)
+    let most = std.num.max<f32>(whole - tall, 0.0)
+    let top = if c.follow { most } else { std.num.clamp<f32>(c.scroll, 0.0, most) }
+    let st = v.style(ui.Style { clip_children: true })
+    v.stack("said", ui.Box { w: .Fixed(width), h: .Fixed(tall), style: st }) { mut v =>
+        // All the paint comes first: what is painted after a child of this node doesn't show.
+        for p in pieces {
+            let y = p.y - top
+            if y + p.h < 0.0 || y > tall { continue }
+            match p.what {
+                .Words { text, x, font, ink } => paint_mid(mut v, text, x, y, width - x, p.h, font, ink)
+                .Fill { x, w, ink, radius } => paint_box(mut v, x, y, w, p.h, ink, radius)
+                _ => {}
+            }
+        }
+        if most > 0.0 {
+            let thumb = std.num.max<f32>(tall * tall / whole, 24.0)
+            paint_box(mut v, width - 3.0, (tall - thumb) * top / most, 3.0, thumb, look.line, 1.5)
+        }
+        for i in 0..pieces.len() {
+            let p = pieces[i]
+            let y = p.y - top
+            if y + p.h < 0.0 || y > tall { continue }
+            match p.what {
+                .Copy(n) => v.row("copy$n", placed(0.0, y, 28.0, p.h)) { mut v => icon_button(mut v, look, "b", "copy", "Copy reply", false, .CopyText(c.messages[n].text.clone())) }
+                .Icon { name, x, ink } => v.row("icon$i", placed(x, y + (p.h - 13.0) / 2.0, 13.0, 13.0)) { mut v => glyph(mut v, "i", name, 13.0, ink) }
+                .Fold { key, x, label } => {
+                    // The outer box starts at the corner, so only the inner one may take clicks.
+                    v.row("fold$key", placed(x, y, width - x - 8.0, p.h)) { mut v =>
+                        v.row("b", ui.Box { w: .Fixed(width - x - 8.0), h: .Fixed(p.h) }) { mut v => v.on_click(.Chat(.Fold { key: key.clone(), top })) }
+                        v.describe_click_label(label)
+                    }
+                }
+                .Retry => v.row("retry", placed(width - 92.0, y, 90.0, p.h)) { mut v => chat_button(mut v, look, "b", "Try again", false, .Chat(.Retry)) }
+                _ => {}
+            }
+        }
+    }
+    v.describe_label("Conversation with ${c.agent}")
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        if e.kind is .Wheel { dy, .. } {
+            let to = std.num.clamp<f32>(top + dy, 0.0, most)
+            .Send(.Chat(.Scroll { to, end: to >= most - 1.0 }))
+        } else { .Pass }
+    }
+}
+
+priv fn chat_review(c: Chat, mut v: ui.View<Msg>, look: Look, width: f32) {
+    for i in 0..c.changes.len() {
+        let h = c.changes[i]
+        v.col("edit$i", ui.Box { gap: 7.0 }) { mut v =>
+            let title = match h.kind {
+                .Edit => "${h.path}  ·  line ${h.line + 1}"
+                .Create => "New ${if bloodmark.core.is_canvas_path(h.path) { "canvas" } else if bloodmark.core.is_base_path(h.path) { "base" } else { "note" }}  ·  ${h.path}"
+                .Folder => "New folder  ·  ${h.path}"
+                .Move => if bloodmark.core.folder_of(h.path) == bloodmark.core.folder_of(h.to) { "Rename" } else { "Move" }
+            }
+            label(mut v, "file", fit(mut v, title, 12.0, FACE_MED, width), 12.0, FACE_MED, look.text)
+            if h.kind is .Move { chat_diff(mut v, "from", h.path, "−", look.bad, width); chat_diff(mut v, "to", h.to, "+", look.good(), width) }
+            if !h.removed.is_empty() { chat_diff(mut v, "old", h.removed, "−", look.bad, width) }
+            if !h.added.is_empty() { chat_diff(mut v, "new", h.added, "+", look.good(), width) }
+            v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+                chat_button(mut v, look, "yes", "Accept", true, .Chat(.Accept(i)))
+                chat_button(mut v, look, "no", "Reject", false, .Chat(.Reject(i)))
+            }
+        }
+    }
+}
+
+priv fn chat_diff(mut v: ui.View<Msg>, key: str, text: str, sign: str, ink: ui.Color, width: f32) {
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let n: u64 = 0
+        for line in bloodmark.core.whole_lines(text) {
+            let raw = "$sign ${line.replace("\n", "").replace("\r", "")}"
+            let font = ui.Font.sized(12.0, FACE_TEXT)
+            for span in wrap_places(mut v, raw, font, width) {
+                label(mut v, "d$n", bloodmark.core.cut(raw, span.0, span.1), 12.0, FACE_TEXT, ink)
+                n += 1
+            }
+        }
+    }
+}
+
+priv fn chat_row(mut v: ui.View<Msg>, look: Look, key: str, title: str, hint: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(look.hover), bg: if on { .Some(look.hover) } else { .None } })
+    v.row(key, ui.Box { h: .Fixed(if hint.is_empty() { 32.0 } else { 48.0 }), align: .Center, style: st, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            label(mut v, "t", title, 12.5, FACE_MED, look.text)
+            if !hint.is_empty() { label(mut v, "hint", hint, 11.5, FACE_TEXT, look.muted) }
+        }
+        if on { glyph(mut v, "selected", "check", 15.0, look.accent) }
+    }
+    v.describe_click_label(title)
+}
+
+priv fn agent_rows(c: Chat, mut v: ui.View<Msg>, look: Look) {
+    let n: u64 = 0
+    for a in c.agents {
+        if !a.installed { continue }
+        n += 1
+        let current = c.agent == a.name
+        let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(look.hover), bg: if current { .Some(look.hover) } else { .None } })
+        v.row(a.name, ui.Box { h: .Fixed(40.0), pad: ui.Insets.xy(10.0, 0.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+            v.on_click(.Chat(.Connect(a.name.clone())))
+            agent_mark(mut v, a.name, 24.0)
+            label(mut v, "name", a.name, 13.0, FACE_MED, look.text)
+            v.space()
+            if current { glyph(mut v, "now", "check", 15.0, look.accent) }
+        }
+        v.describe_click_label("Chat with ${a.name}")
+    }
+    if n == 0 { label(mut v, "missing", if c.agents.is_empty() { "Looking for agents…" } else { "No agent found on this Mac" }, 12.5, FACE_TEXT, look.muted) }
+}
+
+priv fn chat_picker(s: State, mut v: ui.View<Msg>, look: Look, width: f32, most: f32) {
+    let c = s.chat
+    let st = v.style(ui.Style { bg: .Some(look.card), border_w: 1.0, border: .Some(look.line), radius: 14.0 })
+    let tall: f32 = match c.picker { "mode" => 166.0, "agent" => 232.0, _ => 300.0 }
+    v.scroll("picker${c.picker}", ui.Box { h: .Fixed(std.num.min<f32>(tall, most)), style: st, gap: 3.0, pad: ui.Insets.all(8.0) }) { mut v =>
+        match c.picker {
+            "mode" => {
+                for pair in [("Ask", "Answer without changing notes"), ("Review", "Show edits before saving"), ("Auto", "Save edits without asking")] {
+                    chat_row(mut v, look, pair.0, pair.0, pair.1, c.mode == pair.0, .Chat(.Mode(pair.0.clone())))
+                }
+            }
+            "agent" => {
+                agent_rows(c, mut v, look)
+                chat_button(mut v, look, "manage", "Manage agents", false, .Settings(.ChatSettings))
+            }
+            "notes" => {
+                let spec = field_style(mut v, look, c.filter.is_empty())
+                v.field("filter", "Find a file or folder to mention…", c.filter, spec) { move q => .Chat(.Filter(move q)) }
+                let chosen = c.mentioned()
+                let filter = std.text.ascii_lower_str(c.filter.trim())
+                let count: u64 = 0
+                let path = s.tabs[s.active].path.clone()
+                if filter.is_empty() && bloodmark.core.is_text_path(path) { chat_row(mut v, look, "attach", fit(mut v, path, 12.5, FACE_MED, width - 72.0), "The file that is open", chosen.contains(path), .Chat(.Attach(path.clone()))) }
+                let all = ["$d/" for d in s.all_folders()]
+                for f in s.index.files { all.push(f.path.clone()) }
+                for i in 0..all.len() {
+                    let p = all[i]
+                    if (filter.is_empty() && p == path) || !(p.ends_with("/") || bloodmark.core.is_text_path(p)) { continue }
+                    if !filter.is_empty() && !std.text.ascii_lower_str(p).contains(filter) { continue }
+                    if count == 40 { label(mut v, "more", "Type more to narrow the list.", 11.5, FACE_TEXT, look.muted); break }
+                    count += 1
+                    chat_row(mut v, look, "n$i", fit(mut v, p, 12.5, FACE_MED, width - 72.0), "", chosen.contains(p), .Chat(.Attach(p.clone())))
+                }
+                if count == 0 && !filter.is_empty() { label(mut v, "empty", "Nothing has that in its name.", 12.0, FACE_TEXT, look.muted) }
+            }
+            _ => {
+                if c.options.is_empty() { label(mut v, "wait", if c.busy() { "Starting ${c.agent}…" } else { "${c.agent} offers no models to choose from." }, 12.5, FACE_TEXT, look.muted) }
+                for category in ["thought_level", "model"] {
+                    for o in c.options {
+                        if o.category != category { continue }
+                        label(mut v, "title$category", if category == "model" { "Model" } else { "Thinking effort" }, 12.0, FACE_MED, look.muted)
+                        for i in 0..o.items.len() {
+                            let a = o.items[i]
+                            chat_row(mut v, look, "$category$i", fit(mut v, a.name, 12.5, FACE_MED, width - 72.0), "", a.value == o.current, .Chat(.Choose { key: o.key.clone(), value: a.value.clone() }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The earlier conversations, the newest first.
+priv fn chat_list(s: State, mut v: ui.View<Msg>, look: Look, width: f32) {
+    let c = s.chat
+    v.scroll("sessions", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+        if c.sessions.is_empty() { label(mut v, "none", "No chats in this vault yet.", 12.5, FACE_TEXT, look.muted) }
+        for i in 0..c.sessions.len() {
+            let one = c.sessions[i]
+            let on = one.id == c.session
+            let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(look.hover), bg: if on { .Some(look.hover) } else { .None } })
+            v.row("s$i", ui.Box { h: .Fixed(50.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                v.row("open", ui.Box { h: .Fixed(50.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.on_click(.Chat(.Open(one.id.clone())))
+                    agent_mark(mut v, one.agent, 24.0)
+                    v.col("words", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+                        label(mut v, "t", fit(mut v, one.title, 12.5, FACE_MED, width - 92.0), 12.5, FACE_MED, look.text)
+                        let at = if one.at == 0 { "" } else { "  ${bloodmark.core.moment_text(one.at * 1000 + s.shift, true)}" }
+                        label(mut v, "at", "${one.agent}$at", 11.5, FACE_TEXT, look.muted)
+                    }
+                }
+                v.describe_click_label("Open the chat ${one.title}")
+                icon_button(mut v, look, "forget", "x", "Delete this chat", false, .Chat(.Forget(one.id.clone())))
+            }
+        }
+    }
+}
+
+/// What can follow an `@`, over the message box.
+priv fn chat_hint_list(s: State, mut v: ui.View<Msg>, look: Look, width: f32, hints: Vec<str>) {
+    let st = v.style(ui.Style { bg: .Some(look.card), border_w: 1.0, border: .Some(look.line), radius: 12.0 })
+    v.col("hints", ui.Box { style: st, gap: 2.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        for i in 0..hints.len() {
+            let p = hints[i]
+            let on = i == std.num.min(s.chat.pick, hints.len() - 1)
+            let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(look.hover), bg: if on { .Some(look.hover) } else { .None } })
+            v.row("h$i", ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, style: row, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.Chat(.Mention(p.clone())))
+                let bare = if p.ends_with("/") { bloodmark.core.cut(p, 0, p.len() - 1) } else { bloodmark.core.strip_md(p) }
+                glyph(mut v, "kind", pill_icon(p), 14.0, look.muted)
+                label(mut v, "t", fit(mut v, bloodmark.core.base_name(bare), 12.5, FACE_MED, width * 0.6), 12.5, FACE_MED, look.text)
+                v.space()
+                label(mut v, "in", fit(mut v, bloodmark.core.folder_of(bare), 11.5, FACE_TEXT, width * 0.25), 11.5, FACE_TEXT, look.faint)
+            }
+            v.describe_click_label("Mention $p")
+        }
+    }
+}
+
+/// A message that waits, above the message box, with a button to take it out.
+priv fn chat_chip(mut v: ui.View<Msg>, look: Look, key: str, words: str, name: str, width: f32, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(look.hover), radius: 7.0 })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 2.0, style: st, pad: ui.Insets { left: 9.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        label(mut v, "t", fit(mut v, words, 11.5, FACE_MED, width), 11.5, FACE_MED, look.text)
+        icon_button(mut v, look, "off", "x", name, false, move msg)
+    }
+}
+
+priv fn chat_circle(mut v: ui.View<Msg>, key: str, symbol: str, title: str, bg: ui.Color, ink: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 16.0, hover_bg: .Some(ui.Color.with_alpha(ink, 0.2)) })
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), justify: .Center, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        glyph(mut v, "icon", symbol, 16.0, ink)
+    }
+    v.describe_click_label(title)
+}
+
+/// How many rows of the message show at once.
+priv fn draft_rows(c: Chat, mut v: ui.View<Msg>, width: f32) -> u64 {
+    std.num.clamp(wrap_places(mut v, c.draft.text, ui.Font.sized(14.0, FACE_TEXT), width - 16.0).len(), 1, 8)
+}
+
+priv fn composer(s: State, mut v: ui.View<Msg>, look: Look, width: f32) {
+    let c = s.chat
+    let busy = c.busy()
+    let room = width - 24.0
+    let box = v.style(ui.Style { bg: .Some(look.card), border_w: 1.0, border: .Some(if c.typing { look.faint } else { look.line }), radius: 16.0 })
+    v.col("composer", ui.Box { gap: 8.0, style: box, pad: ui.Insets.all(11.0) }) { mut v =>
+        for i in 0..std.num.min(c.queue.len(), 3) { chat_chip(mut v, look, "next$i", "Next: ${c.queue[i].text.replace("\n", " ")}", "Don't send this", room - 50.0, .Chat(.Unqueue(i))) }
+        let tall = draft_rows(c, mut v, room).to_f32() * LINE_H + 9.0
+        v.stack("input", ui.Box { w: .Fixed(room), h: .Fixed(tall) }) { mut v => text_area(s, c.draft, mut v, look, room, tall, 1.0, .Some((c.draft_scroll, c.draft_follow)), .Message) }
+        let tight = width < 480.0
+        v.row("tools", ui.Box { h: .Fixed(32.0), gap: 5.0, align: .Center }) { mut v =>
+            chat_circle(mut v, "plus", "plus", "Mention a file or folder", look.hover, look.text, .Chat(.Pick("notes")))
+            let hover = v.style(ui.Style { hover_bg: .Some(look.hover), radius: 8.0 })
+            v.row("mode", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 5.0, style: hover, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(.Chat(.Pick("mode")))
+                if !tight { glyph(mut v, "shield", "shield", 15.0, look.muted) }
+                label(mut v, "name", c.mode, 12.0, FACE_MED, if c.mode == "Auto" { look.accent } else { look.text })
+            }
+            v.describe_click_label("Edits: ${c.mode}")
+            v.space()
+            v.row("agent", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 5.0, align: .Center, style: hover, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.on_click(.Chat(.Pick("agent")))
+                if !c.agent.is_empty() { agent_mark(mut v, c.agent, 18.0) }
+                if !tight || c.agent.is_empty() { label(mut v, "name", if c.agent.is_empty() { "Agent" } else { c.agent.clone() }, 11.5, FACE_MED, look.text) }
+                glyph(mut v, "down", "chevron-down", 12.0, look.muted)
+            }
+            v.describe_click_label("Choose an agent. Now: ${c.agent}")
+            if !c.agent.is_empty() {
+                let model = ""
+                let effort = ""
+                for o in c.options {
+                    let name = o.current.clone()
+                    for a in o.items { if a.value == o.current { name = a.name.clone() } }
+                    if o.category == "model" { model = move name } else { effort = move name }
+                }
+                // "Default" says nothing beside the model.
+                if effort == "Default" && !model.is_empty() { effort = "" }
+                if model.starts_with("Default") { model = "Default model" }
+                // The effort gets its room first, so that a long model name never hides it.
+                let suffix = if effort.is_empty() || model.is_empty() { "" } else { "· $effort" }
+                let taken = if tight { 206.0 } else { 224.0 + v.measure_text(c.agent, ui.Font.sized(11.5, FACE_MED)) }
+                let available = width - taken - v.measure_text(suffix, ui.Font.sized(11.5, FACE_MED))
+                let name = if model.is_empty() && effort.is_empty() { "Model" } else if model.is_empty() { effort.clone() } else { fit(mut v, model, 11.5, FACE_MED, std.num.max<f32>(available, 24.0)) }
+                v.row("model", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0), style: hover }) { mut v =>
+                    v.on_click(.Chat(.Pick("model")))
+                    label(mut v, "name", name, 11.5, FACE_MED, if c.options.is_empty() { look.muted } else { look.text })
+                    if !suffix.is_empty() { label(mut v, "effort", suffix, 11.5, FACE_MED, look.text) }
+                    glyph(mut v, "down", "chevron-down", 12.0, look.muted)
+                }
+                v.describe_click_label("Model and thinking effort: $model $effort")
+            }
+            // While a reply comes, Return still queues what was written.
+            let stops = busy && c.draft.text.trim().is_empty()
+            let active = stops || !c.draft.text.trim().is_empty()
+            chat_circle(mut v, "send", if stops { "square" } else { "arrow-up" }, if stops { "Stop" } else if busy { "Send after this reply" } else { "Send" }, if active { look.text } else { look.hover }, if active { look.bg } else { look.faint }, if stops { .Chat(.Stop) } else { .Chat(.Send) })
+        }
+    }
+}
+
+/// An empty conversation, or what to do before there can be one.
+priv fn chat_start(c: Chat, mut v: ui.View<Msg>, look: Look, width: f32) {
+    let none = !c.agents.is_empty() && !([a.installed for a in c.agents].contains(true))
+    v.col("start", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(2.0, 16.0) }) { mut v =>
+        let words = ""
+        if none {
+            label(mut v, "title", "No agent found on this Mac", 14.0, FACE_MED, look.text)
+            words = "bloodmark chats through Claude Code, Codex, OpenCode or Command Code. Install one and sign in to it in Terminal."
+        } else if c.agent.is_empty() { label(mut v, "title", "Looking for agents…", 14.0, FACE_MED, look.muted) } else {
+            v.row("who", ui.Box { h: .Fixed(32.0), gap: 9.0, align: .Center }) { mut v =>
+                agent_mark(mut v, c.agent, 28.0)
+                label(mut v, "name", c.agent, 14.0, FACE_MED, look.text)
+            }
+            words = "Ask about your notes, or ask for a change. The agent can look through this vault by itself. Type @ to point it at a file or folder.\n\nYour messages and what it reads go to ${c.agent} and the company that runs its model."
+        }
+        let n: u64 = 0
+        for row in wrap(mut v, words, ui.Font.sized(12.5, FACE_TEXT), width - 12.0, 0) { label(mut v, "w$n", if row.is_empty() { " " } else { row.clone() }, 12.5, FACE_TEXT, look.muted); n += 1 }
+        if none { chat_button(mut v, look, "setup", "Set up an agent", true, .Settings(.ChatSettings)) }
+    }
+}
+
+fn draw_chat(s: State, mut v: ui.View<Msg>, look: Look) {
+    let c = s.chat
+    let width = s.right_span(v.vp().w) - 28.0
+    let review = !c.changes.is_empty()
+    let listing = c.picker == "sessions"
+    v.col("chat", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        let title = if review { "Review changes" } else if listing { "Chats" } else { "Chat" }
+        for one in c.sessions { if !review && !listing && one.id == c.session { title = one.title.clone() } }
+        v.row("head", ui.Box { h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+            label(mut v, "title", fit(mut v, title, 14.0, FACE_STRONG, width - 110.0), 14.0, FACE_STRONG, look.text)
+            v.space()
+            if !review {
+                icon_button(mut v, look, "earlier", "history", "Earlier chats", listing, .Chat(.Pick("sessions")))
+                icon_button(mut v, look, "new", "square-pen", "New chat", false, .Chat(.New))
+            }
+            icon_button(mut v, look, "settings", "settings", "Agent settings", false, .Settings(.ChatSettings))
+        }
+        if review {
+            v.scroll("review", ui.Box { h: .Fill, gap: 18.0 }) { mut v => chat_review(c, mut v, look, width - 8.0) }
+            if c.changes.len() > 1 {
+                v.row("bulk", ui.Box { gap: 8.0 }) { mut v =>
+                    chat_button(mut v, look, "yes", "Accept all (${c.changes.len()})", true, .Chat(.Accept(std.u64.MAX)))
+                    chat_button(mut v, look, "no", "Reject all", false, .Chat(.Reject(std.u64.MAX)))
+                }
+            }
+            if !c.detail.is_empty() { label(mut v, "notice0", fit(mut v, c.detail, 12.0, FACE_TEXT, width), 12.0, FACE_TEXT, look.muted) }
+            return
+        }
+        if listing { chat_list(s, mut v, look, width) } else {
+            let hints = if c.typing { s.chat_hints() } else { [] }
+            let picking = !c.picker.is_empty() || !hints.is_empty()
+            // The column gives this what the rest leaves, and the transcript has to know how much that is.
+            let room = chat_room(c, mut v, width)
+            if picking {
+                let over = std.num.max<f32>(room - 20.0, 90.0)
+                v.col("gap", ui.Box { h: .Fill }) { _v => }
+                if c.picker.is_empty() { chat_hint_list(s, mut v, look, width, hints.slice(0, std.num.min(hints.len(), std.num.max<f32>((over - 12.0) / 32.0, 1.0).to_u64()))) }
+                else { chat_picker(s, mut v, look, width, over) }
+            } else if c.messages.is_empty() && !c.busy() { chat_start(c, mut v, look, width) }
+            else { v.col("body", ui.Box { h: .Fill }) { mut v => transcript(c, mut v, look, width, room) } }
+        }
+        let notice = chat_notice(c, mut v, width)
+        if !notice.is_empty() {
+            v.col("notice", ui.Box { h: .Fixed(notice.len().to_f32() * NOTICE_H) }) { mut v =>
+                for i in 0..notice.len() { v.row("l$i", ui.Box { h: .Fixed(NOTICE_H), align: .Center }) { mut v => label(mut v, "t", notice[i], 12.0, FACE_TEXT, look.muted) } }
+            }
+            v.describe_live_polite()
+        }
+        composer(s, mut v, look, width)
+    }
+}
+
+/// What happened last, or else how much of the model's room is used.
+priv fn chat_notice(c: Chat, mut v: ui.View<Msg>, width: f32) -> Vec<str> {
+    if !c.detail.is_empty() { wrap(mut v, c.detail, ui.Font.sized(12.0, FACE_TEXT), width - 8.0, 4) } else if c.usage.is_empty() { [] } else { [c.usage.clone()] }
+}
+
+const NOTICE_H: f32 = 17.0
+
+/// How tall the transcript is: what the header, the notice and the message box leave of the column.
+priv fn chat_room(c: Chat, mut v: ui.View<Msg>, width: f32) -> f32 {
+    let inner = width - 24.0
+    // The column's edges, the header, and the gaps around the transcript.
+    let used: f32 = 28.0 + 30.0 + 20.0
+    let notice = chat_notice(c, mut v, width).len()
+    if notice > 0 { used += notice.to_f32() * NOTICE_H + 10.0 }
+    used += 22.0 + draft_rows(c, mut v, inner).to_f32() * LINE_H + 9.0 + 8.0 + 32.0
+    used += std.num.min(c.queue.len(), 3).to_f32() * 34.0
+    std.num.max<f32>(v.vp().h - DOCK_H - used, 60.0)
+}
