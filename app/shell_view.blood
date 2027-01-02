@@ -787,7 +787,11 @@ priv fn dock(s: State, mut v: ui.View<Msg>, look: Look, w: f32) {
         dock_item(mut v, look, "graph", "git-fork", "graph", "Open graph view", "", wide, t.graph, .Graph)
         dock_item(mut v, look, "tmpl", "files", "template", "Insert template", "", wide, false, .Show(.Templates))
         v.space()
-        v.row("status", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => status(s, mut v, look, wide, std.num.max<f32>(w - (if wide { 760.0 } else { 390.0 }) - (if s.updates.newer.is_empty() { 0.0 } else if wide { 110.0 } else { 33.0 }), 80.0)) }
+        v.row("status", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => status(s, mut v, look, wide, std.num.max<f32>(w - (if wide { 760.0 } else { 390.0 }) - (if s.updates.newer.is_empty() { 0.0 } else if wide { 110.0 } else { 33.0 }) - (if s.agents.is_empty() { 0.0 } else if wide { 170.0 } else { 33.0 }), 80.0)) }
+        if !s.agents.is_empty() {
+            let words = if s.agents.len() == 1 { "agent connected" } else { "${s.agents.len()} agents connected" }
+            dock_item(mut v, look, "agents", "bot", words, "Connected: ${std.text.join([a.name.clone() for a in s.agents], ", ")}. Open the agent settings", "", wide, true, .Settings(.ShowAgents))
+        }
         if !s.updates.newer.is_empty() {
             dock_item(mut v, look, "update", "arrow-up-right", s.updates.short(), "Update bloodmark to ${s.updates.newer}", "", wide, true, .About { check: false })
         }

@@ -1,0 +1,73 @@
+/// Which vault an agent ends up in.
+namespace bloodmark.app
+
+/// Remembers `vault` as opened in bloodmark.
+priv fn opened(vault: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/vaults")?
+    std.sys.Fs.write_atomic(memory_file("/home", vault), std.bytes.of_str("{\"vault\": ${std.json.encode<str>(vault)}}"))?
+}
+
+/// What the tool says, with the vault after it, and whether it went well.
+priv fn ask_reach(mut r: Reach, name: str, args: str) -> (str, bool) needs { std.sys.Fs } {
+    let got = r.answer(name, args, 1_000_000_000)
+    let text: Vec<str> = []
+    for c in got.content { if c is .Text { text: t, .. } { text.push(t.clone()) } }
+    (std.text.join(text, " "), !got.is_error())
+}
+
+test "an agent for every vault picks one by name and keeps its usual one" {
+    provide { std.sys.MemFs } {
+        put("/a/Notes", "N.md", "first")?
+        put("/b/Work", "N.md", "second")?
+        put("/c/Secret", "N.md", "not opened here")?
+        opened("/a/Notes")?
+        let r = Reach.new("/home", "", true)
+        opened("/b/Work")?
+        opened("/gone")?
+        let (list, _) = ask_reach(mut r, "list_vaults", "{}")
+        assert list.contains("Notes: /a/Notes (the usual one)") && list.contains("Work: /b/Work") && !list.contains("gone") && !list.contains("Secret")
+        // Another vault was opened since, which doesn't change where the agent writes.
+        assert ask_reach(mut r, "read_note", r#"{"path":"N"}"#) == ("first (Vault: Notes)", true)
+        assert ask_reach(mut r, "read_note", r#"{"path":"N","vault":"work"}"#) == ("second (Vault: Work)", true)
+        assert r.last == "/b/Work"
+        assert ask_reach(mut r, "read_note", r#"{"path":"N","vault":"/b/Work/"}"#) == ("second (Vault: Work)", true)
+        assert ask_reach(mut r, "append_to_note", r#"{"path":"N","text":"!","vault":"Work"}"#).1
+        assert std.sys.Fs.read_text("/b/Work/N.md")? == "second\n!" && std.sys.Fs.read_text("/a/Notes/N.md")? == "first"
+        for vault in ["Secret", "/c/Secret", "/c", "/b/Work/../../c/Secret", "gone"] { assert !ask_reach(mut r, "read_note", "{\"path\":\"N\",\"vault\":\"$vault\"}").1 }
+        // Two of a name have to be told apart.
+        put("/c/Notes", "N.md", "third")?
+        opened("/c/Notes")?
+        assert !ask_reach(mut r, "read_note", r#"{"path":"N","vault":"Notes"}"#).1
+        assert ask_reach(mut r, "read_note", r#"{"path":"N","vault":"/c/Notes"}"#).0.starts_with("third")
+        // The usual one is never swapped for another in silence.
+        std.sys.Fs.remove_tree("/a/Notes")?
+        assert !ask_reach(mut r, "read_note", r#"{"path":"N"}"#).1
+    }
+}
+
+test "an agent for one vault can't name another" {
+    provide { std.sys.MemFs } {
+        put("/a/Notes", "N.md", "first")?
+        put("/b/Work", "N.md", "second")?
+        opened("/b/Work")?
+        let r = Reach.new("/home", "/a/Notes", true)
+        assert ask_reach(mut r, "read_note", r#"{"path":"N"}"#) == ("first", true)
+        // It is told so, rather than given the same path in its own vault.
+        assert ask_reach(mut r, "read_note", r#"{"path":"N","vault":"Work"}"#) == ("You can only use the vault Notes.", false)
+        assert !ask_reach(mut r, "list_vaults", "{}").1
+    }
+}
+
+test "without any vault the agent is told to wait for one" {
+    provide { std.sys.MemFs } {
+        let r = Reach.new("/home", "", false)
+        assert r.last.is_empty() && !ask_reach(mut r, "list_tags", "{}").1
+        put("/a/Notes", "N.md", "#x")?
+        opened("/a/Notes")?
+        assert ask_reach(mut r, "list_tags", "{}") == ("#x (1) (Vault: Notes)", true)
+        assert !ask_reach(mut r, "create_note", r#"{"path":"B","text":""}"#).1
+        // Every schema still is one with the vault in it.
+        let _ = r.session("")?
+        for t in AGENT_TOOLS { assert with_vault(t.3).contains("\"vault\"") }
+    }
+}

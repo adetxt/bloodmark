@@ -234,6 +234,13 @@ pub struct State {
     /// bloodmark's own settings for this vault.
     pub prefs: Prefs
     pub settings: SettingsTab
+    /// Where this program is, for an agent to start, the folder that tells of connected agents, and
+    /// those connected to this vault.
+    pub program: str = ""
+    pub agents_room: str = ""
+    pub agents: Vec<Agent> = []
+    /// The agent setup in the settings is for this vault only, and not for all of them.
+    pub agents_one: bool = false
     /// The command the settings dialog waits for keys for.
     pub listening: Option<u64>
     /// Where the open tabs and settings are remembered, or empty to forget them, and what was last written.

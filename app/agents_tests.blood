@@ -1,0 +1,227 @@
+/// What an agent may do in a vault, and what it is kept from.
+namespace bloodmark.app
+
+priv fn visited() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/v", "Home.md", "See [[Plan]] and [[Nowhere]]\n#ink")?
+    put("/v", "Works/Plan.md", "# Goals\nBack [[Home]]\nred red")?
+    put("/v", "Win.md", "one\r\ntwo\r\n")?
+    put("/v", "Board.canvas", "{\"nodes\":[],\"edges\":[]}")?
+    put("/v", ".obsidian/app.json", "{}")?
+    put("/v", ".hidden/Secret.md", "secret")?
+    put("/out", "Other.md", "outside")?
+    let s = State.new("/v")
+    s.past = "/past"
+    s.safety = "/safety"
+    s.clock = 1_000_000_000
+    s
+}
+
+/// What the tool says, and whether it went well.
+priv fn call_tool(mut s: State, mut g: Visit, name: str, args: str) -> (str, bool) needs { std.sys.Fs } {
+    let r = serve_tool(mut s, mut g, name, args)
+    let text = if r.content[0] is .Text { text, .. } { text.clone() } else { "" }
+    (move text, !r.is_error())
+}
+
+test "an agent finds and reads notes" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(false))
+        assert call_tool(mut s, mut g, "search_notes", r#"{"query":"back"}"#) == ("Works/Plan.md\n  2: Back [[Home]]", true)
+        assert call_tool(mut s, mut g, "search_notes", r#"{"query":"secret"}"#) == ("No note matches.", true)
+        assert call_tool(mut s, mut g, "read_note", r#"{"path":"Plan"}"#) == ("# Goals\nBack [[Home]]\nred red", true)
+        assert call_tool(mut s, mut g, "read_note", r#"{"path":"Plan","from_line":3}"#) == ("red red", true)
+        assert !call_tool(mut s, mut g, "read_note", r#"{"path":"Plan","from_line":4}"#).1
+        assert call_tool(mut s, mut g, "list_files", r#"{"folder":"Works/"}"#) == ("Works/Plan.md", true)
+        assert call_tool(mut s, mut g, "list_files", r#"{"limit":1}"#) == ("Board.canvas\n(3 more files)", true)
+        assert call_tool(mut s, mut g, "list_tags", "{}") == ("#ink (1)", true)
+        assert call_tool(mut s, mut g, "note_links", r#"{"path":"Home.md"}"#) == ("Home.md\nLinks to:\n  Works/Plan.md\nLinks that lead nowhere yet:\n  Nowhere\nLinked from:\n  Works/Plan.md:2: Back [[Home]]", true)
+        // What another program writes is seen by the next call.
+        put("/v", "New.md", "fresh")?
+        assert call_tool(mut s, mut g, "read_note", r#"{"path":"New.md"}"#) == ("fresh", true)
+    }
+}
+
+test "a long note is read in parts that make up the whole" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(false))
+        let long = ""
+        for i in 0..20_000 { long.push("line $i é\n") }
+        put("/v", "Long.md", long)?
+        let (first, ok) = call_tool(mut s, mut g, "read_note", r#"{"path":"Long.md"}"#)
+        let .Some(mark) = bloodmark.core.find_at(first, "\n(There is more. Read on with from_line ", 0) else { assert false; return }
+        assert ok && long.starts_with(bloodmark.core.cut(first, 0, mark))
+        let from = bloodmark.core.cut(first, mark + 40, first.len() - 2)
+        let (second, _) = call_tool(mut s, mut g, "read_note", "{\"path\":\"Long.md\",\"from_line\":$from}")
+        let stop = bloodmark.core.find_at(second, "\n(There is more.", 0) ?? second.len()
+        assert long.starts_with("${bloodmark.core.cut(first, 0, mark)}${bloodmark.core.cut(second, 0, stop)}")
+        // One line longer than a part ends between two characters.
+        put("/v", "Line.md", "é".repeat(80_000))?
+        assert call_tool(mut s, mut g, "read_note", r#"{"path":"Line.md"}"#).0.contains("too long to read whole")
+    }
+}
+
+test "an agent writes, and what was there is kept" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(true))
+        assert call_tool(mut s, mut g, "create_note", r#"{"path":"Ideas/Ink","text":"wet"}"#) == ("Created Ideas/Ink.md.", true)
+        assert std.sys.Fs.read_text("/v/Ideas/Ink.md")? == "wet"
+        assert !call_tool(mut s, mut g, "create_note", r#"{"path":"Home.md","text":"gone"}"#).1
+        assert call_tool(mut s, mut g, "edit_note", r##"{"path":"Home.md","old_text":"#ink","new_text":"#blood"}"##).1
+        assert std.sys.Fs.read_text("/v/Home.md")? == "See [[Plan]] and [[Nowhere]]\n#blood"
+        show_past(mut s, "Home.md")
+        assert s.versions.len() == 1 && s.versions[0].text.ends_with("#ink")
+        // Text that isn't there, or is there twice, changes nothing.
+        assert !call_tool(mut s, mut g, "edit_note", r#"{"path":"Plan","old_text":"blue","new_text":"x"}"#).1
+        assert !call_tool(mut s, mut g, "edit_note", r#"{"path":"Plan","old_text":"red","new_text":"x"}"#).1
+        assert !call_tool(mut s, mut g, "edit_note", r#"{"path":"Plan","old_text":"","new_text":"x"}"#).1
+        assert std.sys.Fs.read_text("/v/Works/Plan.md")?.ends_with("red red")
+        assert !call_tool(mut s, mut g, "edit_note", r#"{"path":"Board.canvas","old_text":"{","new_text":""}"#).1
+        // A file keeps its own line ends.
+        assert call_tool(mut s, mut g, "edit_note", r#"{"path":"Win.md","old_text":"one\ntwo","new_text":"1\n2"}"#).1
+        assert call_tool(mut s, mut g, "append_to_note", r#"{"path":"Win.md","text":"3\n"}"#).1
+        assert std.sys.Fs.read_text("/v/Win.md")? == "1\r\n2\r\n3\r\n"
+        assert call_tool(mut s, mut g, "append_to_note", r#"{"path":"Ideas/Ink.md","text":"dry"}"#).1
+        assert std.sys.Fs.read_text("/v/Ideas/Ink.md")? == "wet\ndry"
+    }
+}
+
+priv fn show_past(mut s: State, path: str) needs { std.sys.Fs } {
+    ask_versions(mut s, path)
+    show_versions(mut s, path)
+}
+
+test "a move takes the links along and a deleted file can be had back" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(true))
+        assert !call_tool(mut s, mut g, "move_file", r#"{"path":"Plan","to":"Home.md"}"#).1
+        assert !call_tool(mut s, mut g, "move_file", r#"{"path":"Plan","to":"Scheme"}"#).1
+        assert call_tool(mut s, mut g, "move_file", r#"{"path":"Plan","to":"Done/Scheme.md"}"#).1
+        assert std.sys.Fs.read_text("/v/Home.md")?.starts_with("See [[Scheme]]")
+        assert call_tool(mut s, mut g, "trash_file", r#"{"path":"Done/Scheme.md"}"#) == ("Moved Scheme.md to .trash.", true)
+        assert std.sys.Fs.exists("/v/.trash/Scheme.md")? && !std.sys.Fs.exists("/v/Done/Scheme.md")?
+    }
+}
+
+test "an agent stays in the vault and out of hidden folders" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(true))
+        for path in ["../out/Other.md", "/out/Other.md", ".hidden/Secret.md", ".obsidian/app.json", ""] {
+            assert !call_tool(mut s, mut g, "read_note", "{\"path\":\"$path\"}").1
+            assert !call_tool(mut s, mut g, "trash_file", "{\"path\":\"$path\"}").1
+        }
+        for path in ["../out/New.md", "/out/New.md", "Works/../../out/New.md", ".hidden/New.md", ".obsidian/New.md", "Works//New.md", "a\\nb.md", ""] {
+            assert !call_tool(mut s, mut g, "create_note", "{\"path\":\"$path\",\"text\":\"x\"}").1
+            assert !call_tool(mut s, mut g, "move_file", "{\"path\":\"Home.md\",\"to\":\"$path\"}").1
+        }
+        assert std.sys.Fs.exists("/v/Home.md")? && std.sys.Fs.list("/out")?.len() == 1 && std.sys.Fs.list("/v/.hidden")?.len() == 1
+    }
+}
+
+test "a visit that only reads is offered no way to write" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(false))
+        let changes: u64 = 0
+        for t in AGENT_TOOLS {
+            if !t.4 { continue }
+            changes += 1
+            assert call_tool(mut s, mut g, t.0, r#"{"path":"Home.md","text":"x","to":"B.md","old_text":"See","new_text":"x"}"#) == ("This vault is open for reading only.", false)
+        }
+        assert changes == 5 && std.sys.Fs.read_text("/v/Home.md")?.starts_with("See")
+        for writes in [false, true] {
+            let session = Reach.new("", "/v", writes).session("1.0.0")?
+            let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#))
+            let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+            let _ = session.take_outbound()
+            let _ = session.feed(std.bytes.of_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+            let out = session.take_outbound()
+            assert out.len() == 1
+            let listed = out[0].bytes.to_str()?
+            assert listed.contains("search_notes") && listed.contains("edit_note") == writes && !listed.contains("list_vaults")
+        }
+    }
+}
+
+test "arguments that don't fit are refused" {
+    provide { std.sys.MemFs } {
+        let (s, g) = (visited()?, Visit.new(true))
+        assert !call_tool(mut s, mut g, "read_note", "{}").1
+        assert !call_tool(mut s, mut g, "read_note", r#"{"path":3}"#).1
+        assert !call_tool(mut s, mut g, "no_such_tool", "{}").1
+    }
+}
+
+test "the settings show what an agent needs and copy it" {
+    let r = rig("x")
+    r.s.vault = "/My 'v' \"w\""
+    update(mut r.s, .Settings(.ShowAgents))
+    assert r.s.modal == .Settings && r.s.settings == .Agents
+    // Without a place to start it from there is nothing to copy.
+    update(mut r.s, .Settings(.CopySetup(.Other)))
+    assert r.s.jobs.is_empty()
+    r.s.program = "/Applications/bloodmark.app/Contents/MacOS/bloodmark"
+    r.show()
+    r.press(section_id(.Agents).child("claude").child("head").child("copy"))
+    assert r.s.jobs == [Job.Copy { text: "claude mcp add --scope user bloodmark -- '/Applications/bloodmark.app/Contents/MacOS/bloodmark' --mcp" }]
+    r.s.jobs = []
+    r.press(section_id(.Agents).child("reach").child("c1"))
+    r.show()
+    r.press(section_id(.Agents).child("claude").child("head").child("copy"))
+    assert r.s.jobs == [Job.Copy { text: "claude mcp add --scope user bloodmark -- '/Applications/bloodmark.app/Contents/MacOS/bloodmark' --mcp '/My '\\''v'\\'' \"w\"'" }]
+    r.s.jobs = []
+    update(mut r.s, .Settings(.CopySetup(.Other)))
+    let .Copy { text } = r.s.jobs[0].clone() else { assert false; return }
+    let doc = std.json.Value.parse(text)?
+    let .Some(servers) = doc.get_view("mcpServers") else { assert false; return }
+    let .Some(own) = servers.get_view("bloodmark") else { assert false; return }
+    assert member(own, "command", "") == r.s.program
+    assert text.contains("[\"--mcp\", \"/My 'v' \\\"w\\\"\"]")
+    r.s.jobs = []
+    update(mut r.s, .Settings(.OneVault(false)))
+    update(mut r.s, .Settings(.CopySetup(.Other)))
+    let .Copy { text: open } = r.s.jobs[0].clone() else { assert false; return }
+    assert open.contains("[\"--mcp\"]") && std.json.Value.parse(open)?.get_view("mcpServers") is .Some(_)
+}
+
+test "a path broken over two rows keeps its color, and no text is lost" {
+    let text = agent_setup(.Other, "/Applications/bloodmark.app/Contents/MacOS/bloodmark", "/My é notes")
+    let at = bloodmark.core.find_at(text, "Contents", 0) ?? 0
+    let tones = row_tones(text, "json", [(0, at), (at, text.len())])
+    assert tones[0][tones[0].len() - 1].tone == .StringLit && tones[1][0].tone == .StringLit
+    let whole = ""
+    for row in tones { for p in row { whole.push(bloodmark.core.cut(text, p.start, p.end)) } }
+    assert whole == text.replace("\n", "")
+}
+
+test "the bar tells of connected agents and leads to them" {
+    let r = rig("x")
+    let at = ui.key("window").child("foot").child("dock").child("agents")
+    r.show()
+    assert r.w.rect_of(at) is .None
+    r.s.agents = [Agent { folder: "", name: "claude-code", writes: true }]
+    r.show()
+    r.press(at)
+    assert r.s.modal == .Settings && r.s.settings == .Agents
+}
+
+test "an agent is seen while it is connected, and only in its own vault" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.make_dir_all("/other")?
+        let s = State.new("/v")
+        s.agents_room = "/room"
+        assert !see_agents(mut s)
+        let one = Presence.new()
+        let two = Presence.new()
+        one.announce("/room", 5, "/v", "claude-code", true) catch { std.sys.IoError { .. } => assert false }
+        two.announce("/room", 5, "/other", " ", false) catch { std.sys.IoError { .. } => assert false }
+        assert see_agents(mut s) && !see_agents(mut s)
+        assert s.agents.len() == 1 && s.agents[0].name == "claude-code" && s.agents[0].writes
+        Presence.close(move one)
+        assert see_agents(mut s) && s.agents.is_empty()
+        Presence.close(move two)
+        assert std.sys.Fs.list("/room")?.is_empty()
+        // What a server that was killed leaves behind has no lock.
+        put("/room", "9.json", std.json.encode(Agent { folder: folder_mark("/v")?, name: "gone", writes: true }))?
+        assert !see_agents(mut s) && std.sys.Fs.list("/room")?.is_empty()
+    }
+}

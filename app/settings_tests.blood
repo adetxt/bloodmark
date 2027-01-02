@@ -16,7 +16,7 @@ test "every section opens from its name, in a wide window and a small one" {
         update(mut r.s, .Show(.Settings))
         r.show()
         let tabs = ui.key("window").child("modal").child("card").child("body").child("tabs")
-        for t in [("look", SettingsTab.Look), ("editor", SettingsTab.Editor), ("notes", SettingsTab.Notes), ("hotkeys", SettingsTab.Hotkeys), ("general", SettingsTab.General)] {
+        for t in [("look", SettingsTab.Look), ("editor", SettingsTab.Editor), ("notes", SettingsTab.Notes), ("hotkeys", SettingsTab.Hotkeys), ("agents", SettingsTab.Agents), ("general", SettingsTab.General)] {
             r.press(tabs.child(t.0))
             assert r.s.settings == t.1
             let at = r.w.rect_of(section_id(t.1)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
