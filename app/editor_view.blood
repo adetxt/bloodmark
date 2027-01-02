@@ -748,7 +748,7 @@ priv fn code_tones(text: str, note: bloodmark.core.Note) -> Map<u64, Vec<syntax.
 }
 
 /// The colours of code: bloodmark's own, or Obsidian's default ones.
-priv fn tone_color_of(look: Look, dark: bool, blood: bool, tone: syntax.Tone) -> ui.Color {
+fn tone_color_of(look: Look, dark: bool, blood: bool, tone: syntax.Tone) -> ui.Color {
     if blood {
         let (d, l): (u32, u32) = match tone {
             .Keyword => (0xf4475f, 0xb8142c)

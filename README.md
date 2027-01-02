@@ -4,7 +4,7 @@
 
 bloodmark is a native notes app for the Mac. Point it at a folder of plain Markdown files and it gives you links and backlinks, search, a graph, canvases, tables, maps and daily notes. The files stay yours, readable in any text editor.
 
-It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song. The whole app is 6.7 MB, and its window opens in about 0.3 seconds.
+It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less than a song. Its window opens in about 0.3 seconds.
 
 <p align="center">
   <img src="docs/images/dark.png" alt="A note called Red ink in the dark look: white text on black, tags and the open file stamped in red" width="49%">
@@ -14,14 +14,14 @@ It's written in [Blood](https://github.com/anomalyco/blood), and it weighs less 
 ## Less than a song
 
 <p align="center">
-  <img src="docs/images/size.svg" alt="bloodmark, the whole app: 6.7 MB. One 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
+  <img src="docs/images/size.svg" alt="bloodmark, the whole app, is smaller than one 4-minute MP3: 9.6 MB. One minute of CD audio: 10.6 MB. One uncompressed 4K picture: 33.2 MB." width="720">
 </p>
 
 Fonts, icons and a world map are included.
 
 | | bloodmark | which is about |
 |---|---|---|
-| App on disk | **6.7 MB** | 2 min 47 s of MP3 |
+| App on disk | **about 7 MB** | 3 minutes of MP3 |
 | Window on screen | **0.3 s** | a blink |
 | Memory with 1,000 notes | **59 MB** | two uncompressed 4K pictures |
 | Memory with 10,000 notes | **159 MB** | five of them |
@@ -48,6 +48,7 @@ The MP3 is at 320 kbit/s, the CD audio is 16-bit stereo at 44.1 kHz, the picture
 - **PDF export**, pictures, sound and video.
 - **Daily notes and templates.** A calendar shows the days that have a note. Click a day to open it or write a new one.
 - **Plugins in Lua** that work with your notes and can't reach the network or other programs.
+- **AI agents** can search, read and edit a vault through the built-in [MCP server](docs/manual.md#ai-agents), once you set one up.
 - **Obsidian vaults.** Already use Obsidian? Open your vault as it is. bloodmark reads its theme, hotkeys, bookmarks, canvases and bases, and never writes to `.obsidian`. Obsidian's own plugins don't run here.
 
 Every feature is described in the [manual](docs/manual.md).

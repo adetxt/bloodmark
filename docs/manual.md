@@ -109,13 +109,14 @@ Search takes words, `"a phrase"`, `/a pattern/`, `OR`, `-` and brackets, and the
 
 ## Settings
 
-⌘, opens the settings. They are kept for each vault, in five sections:
+⌘, opens the settings. They are kept for each vault, in six sections:
 
 - General: checking for updates, web pages on a canvas and version history.
 - Appearance: colors, light or dark, zoom, text size, pinching and line length.
 - Editor: the name and properties in the page, and slash commands.
 - Notes: daily notes, templates and the first note to open. Folders and notes are picked from a list. Daily notes can also go to a new folder: type its name there.
 - Hotkeys: the keys for every command. Find one by its name or its keys. Giving a command keys that another one has takes them from it, and says so.
+- Agents: the AI agents connected to the vault, and [how to connect one](#ai-agents).
 
 A setting you changed has an arrow beside it that undoes that: it goes back to what the vault has in Obsidian, or to what bloodmark comes with.
 If bloodmark can't save the settings, it says so and keeps trying. If it can't read the file they are in, it keeps that file, with `.damaged` after its name, and uses the settings it can still make out.
@@ -228,10 +229,66 @@ end)
 apply only if the command finishes without an error. Plugins can't reach files, the network or
 other programs.
 
+## AI agents
+
+An AI agent that speaks MCP (Model Context Protocol), such as Claude Code or Claude Desktop, can work in your vaults. bloodmark is the server itself.
+"Agents" in the settings shows how to set one up, with the paths filled in and a button to copy it. "Set up for" has two versions:
+
+- Every vault: the agent can use any vault you have opened in bloodmark, also ones you open later. It sees them with `list_vaults`, and every answer says which one it is about.
+  When it names none, it gets the one you had opened last when it started. Vaults that only Obsidian knows are left out.
+- Only this one: the agent can't leave the vault, or see that there are others.
+
+For Claude Code the setup is a command to run in a terminal:
+
+```sh
+claude mcp add --scope user bloodmark -- '/Applications/bloodmark.app/Contents/MacOS/bloodmark' --mcp
+```
+
+Other agents take it in their MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "bloodmark": {
+      "command": "/Applications/bloodmark.app/Contents/MacOS/bloodmark",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+For one vault, its folder comes after `--mcp`: `--mcp '/Users/you/Notes'`, or `["--mcp", "/Users/you/Notes"]`.
+
+The agent starts this bloodmark itself, without a window, and it stops when the agent does. The app needn't be open, but can be. To keep an agent to two
+vaults out of several, add an entry for each, under different names.
+
+While an agent is connected, the bar at the bottom of the window of the vault it last used says so. Click it for the agents' names and whether they can edit.
+
+| Tool | What it does |
+|---|---|
+| `list_vaults` | lists the vaults it can use, if it was set up for every vault |
+| `search_notes` | finds notes, with everything [search](#search) takes |
+| `read_note` | reads a note, canvas or base |
+| `list_files`, `list_tags` | list the vault's files and tags |
+| `note_links` | lists a note's links, and the notes that link to it |
+| `create_note` | makes a note, and never replaces one |
+| `edit_note` | replaces one piece of a file's text |
+| `append_to_note` | adds text at the end of a note |
+| `move_file` | moves or renames a file, and rewrites the links to it |
+| `trash_file` | moves a file to `.trash` in the vault |
+
+To let an agent read and nothing else, add `--read-only`: at the end of the command, or as `"--read-only"` in `args`.
+
+An agent's changes are saved like your own. They are merged with what you are writing in the window, and the text a note had before the agent first changed it is kept as
+an earlier version, if version history is on. Agents can't reach files outside their vaults, or hidden folders such as `.obsidian`.
+
+bloodmark talks only to the program that started it and opens no connection. What the agent reads, though, goes wherever the agent sends it, which for
+most of them is a company's servers. Notes can also hold text from others that tries to steer an agent, so look at what it asks to do.
+
 ## Work on it
 
 `blood check && blood test && blood lint`. `core/` is the note format, index and text editing;
-`app/` is state, disk and views; `main.blood` is the window loop, `mac/menu.m` adds to the app menu, and `listen.blood` the background reader.
+`app/` is state, disk and views; `main.blood` is the window loop, `mac/menu.m` adds to the app menu, `listen.blood` the background reader, and `serve.blood` the server for AI agents.
 
 `bloodmark VAULT --shot FILE.png [STEP...]` runs steps such as `open:Note.md`, `type:text`,
 `wait:5`, `find:replace`, `seek:text`, `rclick:X,Y`, `hover:X,Y` (with ⌘ held), `drag:X,Y,X,Y`, `view:N`, `keys:WORDS`, `cam:X,Y,ZOOM`, `pinch:X,Y,PERCENT`, `print:/path/File.pdf`, `attach:/path/File.png` or `graph`, writes a screenshot and quits.

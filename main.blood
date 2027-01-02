@@ -25,7 +25,7 @@ priv fn ask_folder() -> str needs { ui.desktop.Host } fails { ui.desktop.Error }
 }
 
 /// `path` without the slashes it may end with.
-priv fn bare_folder(path: str) -> str {
+fn bare_folder(path: str) -> str {
     let to = path.clone()
     while to.len() > 1 && to.ends_with("/") { to = bloodmark.core.cut(to, 0, to.len() - 1) }
     to
@@ -572,7 +572,7 @@ priv fn window(mut r: ui.app.Runner<Win, bloodmark.app.Msg>, mut s: bloodmark.ap
             }
         }
         s.sync()
-        if s.ticks != noted { noted = s.ticks; bloodmark.app.remember(mut s) }
+        if s.ticks != noted { noted = s.ticks; bloodmark.app.remember(mut s); if bloodmark.app.see_agents(mut s) { r.invalidate(.Main) } }
         if measure_words(mut s, mut r) { r.invalidate(.Main) }
         if s.pours && s.pour is .Some(_) {
             if !shot.is_empty() { pace.mark(r.now_ns()) }
@@ -638,6 +638,7 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let home = std.sys.Env.var("HOME") ?? ""
         let library = "$home/Library/Application Support"
+        if args.len() > 0 && args[0] == SERVE { return serve(args, if home.is_empty() { "" } else { "$library/bloodmark" }) }
         let own = bloodmark.app.known_vaults("$library/bloodmark")
         let theirs = bloodmark.app.obsidian_vaults(library)
         // `--shot FILE [STEP...]` draws a settled frame to a PNG and quits.
@@ -663,10 +664,12 @@ pub fn main() -> u8 {
         if !home.is_empty() {
             s.safety = "$library/bloodmark/recovery"
             s.past = "$library/bloodmark/history"
+            s.agents_room = "$library/bloodmark/$AGENTS"
         }
         s.dates = bloodmark.core.date_order(locale())
         s.fonts = move fonts
         s.updates.app = bloodmark.app.own_app()
+        s.program = std.sys.Process.self_path() ?? ""
         s.updates.own = bloodmark.app.app_version(s.updates.app)
         bloodmark.app.recover(mut s)
         // A screenshot starts clean and leaves nothing behind, unless it is about just that.

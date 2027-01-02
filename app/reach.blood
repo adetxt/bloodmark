@@ -1,0 +1,127 @@
+/// The vaults one agent can get at: a single one, or every vault that was opened in bloodmark. Ones
+/// that only Obsidian knows are left out, as nobody has opened them here.
+namespace bloodmark.app
+
+pub struct Reach {
+    /// The agent may change files, and not only read them.
+    pub writes: bool
+    /// The vault it was last busy in, or empty.
+    pub last: str
+    /// The only vault it may use, or empty for all of them.
+    priv only: str
+    /// bloodmark's own folder, or empty.
+    priv home: str
+    /// What a call that names no vault is about. It stays the same for the whole visit, whatever the
+    /// user opens meanwhile.
+    priv usual: str
+    priv open: Vec<Stay>
+}
+
+/// A vault the agent has used, as it was last read.
+priv struct Stay { s: State, g: Visit }
+
+/// `only` is the one vault to keep to, or empty.
+pub fn Reach.new(home: str, only: str, writes: bool) -> Reach needs { std.sys.Fs } {
+    let r = Reach { writes, last: "", only: only.clone(), home: home.clone(), usual: only.clone(), open: [] }
+    let all = r.vaults()
+    if r.usual.is_empty() && !all.is_empty() { r.usual = all[0].clone() }
+    r.last = r.usual.clone()
+    r
+}
+
+/// The vaults it may use now, the last opened first.
+priv fn Reach.vaults(r: Reach) -> Vec<str> needs { std.sys.Fs } {
+    if !r.only.is_empty() { return [r.only.clone()] }
+    if r.home.is_empty() { return [] }
+    [p.clone() for p in known_vaults(r.home) if is_there(p)]
+}
+
+const LIST_VAULTS: str = "list_vaults"
+const VAULT_FIELD: str = r#""vault":{"type":"string","description":"The vault's name or folder, from list_vaults. If left out, the one list_vaults marks as the usual one."}"#
+const REACH_INTRO: str = " There can be several vaults: list_vaults tells which. Every answer ends with the vault it is about. Name the vault when you change something and there is more than one."
+
+/// The server's side of a conversation, with the tools this agent may use.
+pub fn Reach.session(r: Reach, version: str) -> mcp.Session fails { mcp.Error } {
+    let roams = r.only.is_empty()
+    let tools: Vec<mcp.Tool> = []
+    if roams {
+        let hints = mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+        tools.push(mcp.Tool.new(LIST_VAULTS.clone(), "Lists the vaults you can work in, with their folders, and which is the usual one.", mcp.Schema.parse(r#"{"type":"object","properties":{}}"#)?).with_title("List vaults").with_annotations(move hints))
+    }
+    for t in AGENT_TOOLS {
+        if t.4 && !r.writes { continue }
+        let hints = mcp.Tool.Annotations { read_only_hint: .Some(!t.4), destructive_hint: .Some(t.0 == "edit_note" || t.0 == "trash_file"), open_world_hint: .Some(false) }
+        let schema = mcp.Schema.parse(if roams { with_vault(t.3) } else { t.3.clone() })?
+        tools.push(mcp.Tool.new(t.0.clone(), t.2.clone(), move schema).with_title(t.1.clone()).with_annotations(move hints))
+    }
+    let config = mcp.Session.Config.new("bloodmark", if version.is_empty() { "dev" } else { version.clone() })
+    config.instructions = .Some(if roams { "$AGENT_INTRO$REACH_INTRO" } else { AGENT_INTRO.clone() })
+    mcp.Session.new(move config, mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?)?
+}
+
+/// A tool's schema that also takes a vault.
+priv fn with_vault(schema: str) -> str {
+    let head = r#""properties":{"#
+    let .Some(at) = bloodmark.core.find_at(schema, head, 0) else { return schema.clone() }
+    let rest = bloodmark.core.cut(schema, at + head.len(), schema.len())
+    "${bloodmark.core.cut(schema, 0, at + head.len())}$VAULT_FIELD${if rest.starts_with("}") { "" } else { "," }}$rest"
+}
+
+@derive(std.Json)
+priv struct VaultArgs { vault: str = "" }
+
+/// Does what the tool `name` is for, with `args` in JSON, in the vault they name. `now` is the local
+/// time in milliseconds, which versions are dated by.
+pub fn Reach.answer(mut r: Reach, name: str, args: str, now: i64) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if name == LIST_VAULTS && r.only.is_empty() { return mcp.Tool.Result.text(r.listed()) }
+    let vault = try { r.pick(std.json.decode<VaultArgs>(args)?.vault)? } catch {
+        Refused { why } => return mcp.Tool.Result.error(why.clone())
+        std.json.Bad { .. } => return mcp.Tool.Result.error("The arguments don't fit $name. Its schema says what it takes.")
+    }
+    let at = r.stay(vault)
+    r.open[at].s.clock = now
+    r.last = vault.clone()
+    let out = serve_tool(mut r.open[at].s, mut r.open[at].g, name, args)
+    // Apart from the answer itself, which can be the text of a note.
+    if r.only.is_empty() { out.content.push(.Text { text: "(Vault: ${bloodmark.core.base_name(vault)})" }) }
+    out
+}
+
+priv fn Reach.listed(r: Reach) -> str needs { std.sys.Fs } {
+    let all = r.vaults()
+    if all.is_empty() { return "There are none yet. A vault counts once the user has opened it in bloodmark." }
+    std.text.join(["${bloodmark.core.base_name(p)}: $p${if p == r.usual { " (the usual one)" } else { "" }}" for p in all], "\n")
+}
+
+/// The folder of the vault called `want`, or of the usual one.
+priv fn Reach.pick(mut r: Reach, want: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let all = r.vaults()
+    if all.is_empty() { fail Refused { why: if r.only.is_empty() { "There is no vault yet. The user has to open one in bloodmark first." } else { "There is no folder ${r.only}." } } }
+    if want.trim().is_empty() {
+        // The first vault may have been opened since the agent came.
+        if r.usual.is_empty() { r.usual = all[0].clone() }
+        if !all.contains(r.usual) { fail Refused { why: "The usual vault, ${r.usual}, isn't there any more. Name another: list_vaults tells which there are." } }
+        return r.usual.clone()
+    }
+    let path = want.trim()
+    while path.len() > 1 && path.ends_with("/") { path = bloodmark.core.cut(path, 0, path.len() - 1) }
+    if all.contains(path) { return path }
+    let same: Vec<str> = [p.clone() for p in all if bloodmark.core.folded(bloodmark.core.base_name(p)) == bloodmark.core.folded(path)]
+    if same.is_empty() { fail Refused { why: if r.only.is_empty() { "There is no vault $want. list_vaults tells which there are." } else { "You can only use the vault ${bloodmark.core.base_name(r.only)}." } } }
+    if same.len() > 1 { fail Refused { why: "Several vaults are called $want. Give the folder of the one you mean: ${std.text.join(same, ", ")}" } }
+    same[0].clone()
+}
+
+/// The vault as this agent has it, read for the first time if need be.
+priv fn Reach.stay(mut r: Reach, vault: str) -> u64 needs { std.sys.Fs } {
+    for i in 0..r.open.len() { if r.open[i].s.vault == vault { return i } }
+    let s = State.new(vault)
+    if !r.home.is_empty() {
+        s.safety = "${r.home}/recovery"
+        s.past = "${r.home}/history"
+        s.memory_path = memory_file(r.home, vault)
+        borrow_prefs(mut s)
+    }
+    r.open.push(Stay { s: move s, g: Visit.new(r.writes) })
+    r.open.len() - 1
+}

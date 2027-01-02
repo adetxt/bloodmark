@@ -1,0 +1,50 @@
+/// bloodmark without a window: an MCP server for one vault or for all of them. The agent starts it and talks to it over
+/// standard input and output, so nothing listens on the network.
+namespace bloodmark
+
+/// This argument asks for the server. The folder of a vault after it keeps the agent to that one.
+const SERVE: str = "--mcp"
+/// This one keeps the agent from changing anything.
+const READ_ONLY: str = "--read-only"
+/// Where in bloodmark's folder the connected agents are told of.
+const AGENTS: str = "agents"
+
+/// Serves the vault that `args` name, or all that were opened in bloodmark, until the agent hangs up.
+/// Returns the exit code.
+fn serve(args: Vec<str>, library: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let (vault, writes) = ("", true)
+    for i in 1..args.len() {
+        if args[i] == READ_ONLY { writes = false; continue }
+        // An empty folder is a slip, such as a variable that isn't set, and mustn't open every vault.
+        if args[i].is_empty() || args[i].starts_with("--") || !vault.is_empty() { std.sys.Stdio.eprintln("usage: bloodmark $SERVE [VAULT] [$READ_ONLY]"); return 2 }
+        vault = bare_folder(args[i])
+    }
+    if !vault.is_empty() && !bloodmark.app.is_there(vault) { std.sys.Stdio.eprintln("bloodmark: there is no folder $vault"); return 1 }
+    let reach = bloodmark.app.Reach.new(library, vault, writes)
+    let here = bloodmark.app.Presence.new()
+    defer bloodmark.app.Presence.close(move here)
+    // Who the agent is, and the vault its file says it is in.
+    let (name, told): (Option<str>, str) = (.None, "")
+    try {
+        let session = reach.session(bloodmark.app.app_version(bloodmark.app.own_app()))?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            // Older agents say who they are at the start, newer ones with every call.
+            let who: Option<mcp.Implementation> = match event { .Initialized { client, .. } => .Some(client.clone()), .CallTool { call } => call.meta.client_info.clone(), _ => .None }
+            if name is .None { if who is .Some(w) { name = .Some(w.title ?? w.name.clone()) } else if event is .CallTool { .. } { name = .Some("") } }
+            if event is .CallTool { call } {
+                let (now, _): (i64, i64) = bloodmark.app.clock() catch { std.sys.IoError { .. } => (0, 0) }
+                let _ = session.reply_tool(call.id, reach.answer(call.name, call.arguments_raw, now))
+            }
+            if library.is_empty() || reach.last.is_empty() || reach.last == told { continue }
+            if name is .Some(n) {
+                told = reach.last.clone()
+                here.announce("$library/$AGENTS", std.time.wall_ns(), told, n, writes) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodmark: its windows can't be told of this agent") }
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodmark: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodmark: $message"); 1 }
+    }
+}
