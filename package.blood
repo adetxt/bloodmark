@@ -1,6 +1,6 @@
 Package {
     name: "bloodmark"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "bloodmark.main"
     ffi: Ffi {
         symbols: [
